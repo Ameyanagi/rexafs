@@ -62,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           rust-version: '1.98.1'
           command: check licenses advisories
@@ -196,7 +196,7 @@ jobs:
       - name: Verify the same wheel with the latest compatible NumPy
         run: python scripts/check-python-wheels.py dist --platform ${{ matrix.os }} --installed
       - run: python py-rexafs/tests/test_api.py
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.os == 'ubuntu-24.04' && matrix.runtime.python == '3.12'
         with:
           node-version: '24'
@@ -253,7 +253,7 @@ jobs:
         with:
           toolchain: 1.98.1
           targets: wasm32-unknown-unknown
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           # Always the newest 24.x: the runner's cached Node can lag behind
@@ -398,7 +398,7 @@ jobs:
           name: linux-gui-smoke-${{ matrix.target }}
           path: target/linux-gui-smoke-${{ matrix.target }}.tar.gz
           if-no-files-found: warn
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: runner.os == 'Windows'
         with:
           version: '0.12.3'
