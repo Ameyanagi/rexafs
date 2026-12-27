@@ -1,4 +1,4 @@
-use super::geometry::{distance, image_bounds};
+use super::geometry::{centered_image_bounds, distance, image_bounds};
 use super::*;
 
 /// Coordinate frame sampled after an attempted move, including rejected moves.
@@ -201,6 +201,7 @@ pub(super) fn visit_neighbors(
                 <= 10_000_000,
             "neighbor enumeration exceeds ten million candidate images per absorber",
         )?;
+        let bounds = centered_image_bounds(&lattice, cutoff, bounds);
         for (j, b) in configuration.atoms.iter().enumerate() {
             let frac = lattice
                 .to_frac(std::array::from_fn(|axis| b.position[axis] - a[axis]))

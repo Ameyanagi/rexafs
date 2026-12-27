@@ -455,14 +455,18 @@ pub struct CacheStats {
     pub contexts: usize,
 }
 impl CacheStats {
+    /// Round up to a limit the user can enter in whole MiB.
+    pub fn minimum_mib(&self) -> usize {
+        self.minimum_bytes.div_ceil(memory::MIB)
+    }
+
     /// Warn about current capacity, not normal cold preparation or low reuse
     /// caused by moving many atoms. Historical misses remain visible in details.
     pub fn warning(&self) -> Option<String> {
         (self.minimum_bytes > self.limit_bytes).then(|| format!(
-            "Cache capacity is too small to retain one snapshot per absorber: {:.0} MiB limit, about {:.0} MiB needed. {} repeated cache misses have required recalculation. Use Auto or raise the memory limit if memory is available.",
-            self.limit_bytes as f64 / memory::MIB as f64,
-            self.minimum_bytes as f64 / memory::MIB as f64,
-            self.repeat_misses,
+            "The fit can continue with the current {} MiB cache. Keeping one snapshot per absorber needs about {} MiB. Raise the limit only if memory is available.",
+            self.limit_bytes / memory::MIB,
+            self.minimum_mib(),
         ))
     }
     pub fn active_reuse(&self) -> Option<f64> {
@@ -1815,6 +1819,22 @@ pub fn export(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn cache_advice_rounds_up_and_clears_when_the_limit_is_sufficient() {
+        let mut cache = CacheStats {
+            minimum_bytes: 38 * memory::MIB + 1,
+            limit_bytes: 38 * memory::MIB,
+            ..Default::default()
+        };
+        let advice = cache.warning().unwrap();
+        assert!(advice.contains("39 MiB"));
+        cache.repeat_misses = 5;
+        assert_eq!(cache.warning().unwrap(), advice);
+        cache.limit_bytes = 39 * memory::MIB;
+        assert!(cache.warning().is_none());
+    }
+
     pub(crate) fn spectrum() -> Spectrum {
         let energy: Vec<_> = (0..=650).map(|i| 8800. + 2. * i as f64).collect();
         let mu: Vec<_> = energy

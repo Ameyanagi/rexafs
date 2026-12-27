@@ -6,8 +6,8 @@ use core::{GenfmtDriverSetup, TransitionBMatrix};
 use ndarray::{Array1, Array2, Array3};
 use num_complex::Complex64;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 fn backend(e: impl std::fmt::Display) -> RmcError {
     RmcError::Calculator(e.to_string())
@@ -141,6 +141,7 @@ struct ElectronicContext {
     phase: io::PhaseBinData,
     tables: io::PhaseBinGenfmtData,
     setup: GenfmtDriverSetup,
+    output_k: Vec<f64>,
     bmatrix: TransitionBMatrix,
     angular_momenta: Array1<i32>,
     radial: Array3<Complex64>,
@@ -150,50 +151,108 @@ struct ElectronicContext {
     identity: String,
     stats: RefeffCacheStats,
 }
-// Batch-local only. The calculator holds every electronic Arc alive for the
-// entire batch. Never persist this in-process key or round coordinates for it.
-// At most five scatterers precede the final return to the origin.
+
+// All lookups use one sampling grid and the calculator keeps each electronic
+// context alive. Weak entries never retain an evicted curve. Only workers
+// evaluating the same key wait for one another's serial GENFMT calculation.
+const MAX_SHARED_CURVES: usize = 8192;
+type CurveSlot = Arc<Mutex<Weak<Vec<f64>>>>;
+pub(super) struct CurveIndex {
+    pub k: Arc<[f64]>,
+    entries: Mutex<HashMap<ExactPathKey, CurveSlot>>,
+}
+
+impl CurveIndex {
+    pub fn for_grid(k: &[f64], previous: Option<Self>) -> Self {
+        if let Some(mut index) = previous {
+            // Start fresh once the index fills so long runs can keep sharing
+            // new paths without any unbounded growth or per-move scans.
+            let count = index
+                .entries
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if count < MAX_SHARED_CURVES
+                && k.len() == index.k.len()
+                && k.iter()
+                    .zip(index.k.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return index;
+            }
+        }
+        Self {
+            k: Arc::from(k),
+            entries: Mutex::default(),
+        }
+    }
+}
+
 #[derive(Eq, PartialEq, Hash)]
-pub(super) struct ExactPathKey {
+struct ExactPathKey {
     electronics: usize,
-    half_length: u64,
-    species: [u8; 5],
-    positions: [[u64; 3]; 5],
-    count: usize,
+    potentials: Vec<usize>,
+    geometry: Vec<u64>,
 }
 
 impl PreparedRefeffContext {
-    // Keep propagation order. Equal relative positions in Å yield the same
-    // Bohr conversion, canonical direction and polarization inputs as scattering().
-    pub(super) fn exact_key(
+    // Use every geometry input to ReFEFF's ordinary GENFMT kernel after
+    // canonicalization. Its effective length comes from these Bohr leg lengths.
+    // The ordered potentials fix the number of legs. The electronic context
+    // fixes the polarization, including the extra rotation and both end angles.
+    fn exact_key(&self, path: &io::PathsDatGenfmtPath) -> Result<ExactPathKey, RmcError> {
+        let angles = core::path_rotation_angles(core::PathRotationInput {
+            positions: path.positions_bohr.view(),
+            polarized: self.electronic.global.control.ipol > 0,
+        })
+        .map_err(backend)?;
+        Ok(ExactPathKey {
+            electronics: Arc::as_ptr(&self.electronic).addr(),
+            potentials: path.potential_indices.to_vec(),
+            geometry: angles
+                .leg_lengths
+                .iter()
+                .chain(&angles.beta_angles)
+                .chain(&angles.eta_values)
+                .map(|x| x.to_bits())
+                .collect(),
+        })
+    }
+
+    // The catalogue has already validated the absorber, topology, leg count
+    // and displacement envelope. Return whether a sampled curve was reused.
+    pub(super) fn sample_catalogue_path(
         &self,
         path: &ScatteringPath,
-        configuration: &Configuration,
+        c: &Configuration,
         length: f64,
-    ) -> Result<ExactPathKey, RmcError> {
-        let origin = AtomImage {
-            atom: self.absorber,
-            image: [0; 3],
-        }
-        .position(configuration)?;
-        let mut key = ExactPathKey {
-            electronics: Arc::as_ptr(&self.electronic).addr(),
-            half_length: length.to_bits(),
-            count: path.scatterers.len(),
-            species: [0; 5],
-            positions: [[0; 3]; 5],
-        };
-        for (i, vertex) in path.scatterers.iter().enumerate() {
-            let position = vertex.position(configuration)?;
-            key.positions[i] =
-                std::array::from_fn(|axis| (position[axis] - origin[axis]).to_bits());
-            // Returning to the central atom uses potential zero. A periodic
-            // image of that atom uses the ordinary scattering potential.
-            if vertex.atom != self.absorber || vertex.image != [0; 3] {
-                key.species[i] = configuration.atoms[vertex.atom].atomic_number;
+        k: &[f64],
+        curves: Option<&CurveIndex>,
+    ) -> Result<(Arc<Vec<f64>>, bool), RmcError> {
+        let data = self.path_data(path, c, length)?;
+        let slot = if let Some(index) = curves {
+            let key = self.exact_key(&data)?;
+            let mut entries = index.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if entries.len() < MAX_SHARED_CURVES {
+                Some(Arc::clone(entries.entry(key).or_default()))
+            } else {
+                entries.get(&key).cloned()
             }
+        } else {
+            None
+        };
+        // The map lock is released before the serial ReFEFF calculation.
+        let entry = slot
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(chi) = entry.as_ref().and_then(|weak| weak.upgrade()) {
+            return Ok((chi, true));
         }
-        Ok(key)
+        let chi = Arc::new(self.scattering_data(data)?.sample(k)?);
+        if let Some(mut weak) = entry {
+            *weak = Arc::downgrade(&chi);
+        }
+        Ok((chi, false))
     }
 
     /// Run electronic setup once. Copies the reference and settings; failed
@@ -314,8 +373,36 @@ impl PreparedRefeffContext {
         )?;
         genfmt.control.critcw = 0.;
         let tables = phase.to_genfmt_data().map_err(backend)?;
-        let setup = io::genfmt_driver_setup_from_handoffs("refeff-rust", &genfmt, &global, &phase)
-            .map_err(backend)?;
+        let mut setup =
+            io::genfmt_driver_setup_from_handoffs("refeff-rust", &genfmt, &global, &phase)
+                .map_err(backend)?;
+        // Keep the complete contour for electronic preparation. GENFMT evaluates
+        // energies independently and unwraps phases forwards. The returned EXAFS
+        // curve ends at the first non-increasing k, and path importance still
+        // needs every main energy. Later contour points affect neither result.
+        let grid = &setup.header.wave_numbers;
+        let n = grid
+            .windows(2)
+            .into_iter()
+            .position(|w| w[1] <= w[0])
+            .map_or(grid.len(), |i| i + 1);
+        require(n >= 2, "prepared phase has no increasing EXAFS grid")?;
+        let output_k = grid
+            .iter()
+            .take(n)
+            .map(|v| v / core::FEFF_BOHR_ANGSTROM)
+            .collect();
+        let end = n.max(phase.main_energy_count);
+        let spin = &mut setup.spin_momentum_grid;
+        if end < spin.complex_momenta.nrows() {
+            let prefix = ndarray::Slice::from(..end);
+            spin.complex_momenta
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+            spin.complex_momentum_magnitudes
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+            spin.wave_numbers
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+        }
         let bmatrix = io::genfmt_ordinary_transition_b_matrix_from_handoffs(&global, &phase)
             .map_err(backend)?;
         let angular_momenta = Array1::from_vec(bmatrix.orbital_momenta.to_vec());
@@ -351,6 +438,7 @@ impl PreparedRefeffContext {
                 phase,
                 tables,
                 setup,
+                output_k,
                 bmatrix,
                 angular_momenta,
                 radial,
@@ -401,9 +489,17 @@ impl PreparedRefeffContext {
             (1..=5).contains(&path.scatterers.len()),
             "prepared path requires 2..=6 legs",
         )?;
+        self.scattering_data(self.path_data(path, c, path.half_length(c)?)?)
+    }
+    fn path_data(
+        &self,
+        path: &ScatteringPath,
+        c: &Configuration,
+        length: f64,
+    ) -> Result<io::PathsDatGenfmtPath, RmcError> {
         let positions = path.positions(c)?;
         let origin = positions[0];
-        let mut potentials = Vec::new();
+        let mut potentials = Vec::with_capacity(path.scatterers.len() + 1);
         for vertex in &path.scatterers {
             potentials.push(if vertex.atom == self.absorber && vertex.image == [0; 3] {
                 0
@@ -432,12 +528,12 @@ impl PreparedRefeffContext {
         let mut path_data = io::PathsDatGenfmtPath {
             index: 1,
             degeneracy: 1.,
-            effective_half_path_length_bohr: path.half_length(c)? / core::FEFF_BOHR_ANGSTROM,
+            effective_half_path_length_bohr: length / core::FEFF_BOHR_ANGSTROM,
             potential_indices: Array1::from_vec(potentials),
             positions_bohr,
         };
         self.canonicalize(&mut path_data)?;
-        self.scattering_data(path_data)
+        Ok(path_data)
     }
     // ReFEFF's path search chooses one canonical time direction before GENFMT.
     // The two raw directions differ numerically in the backend; evaluating both
@@ -542,25 +638,15 @@ impl PreparedRefeffContext {
             .output_decision
             .retained_output
             .ok_or_else(|| backend("unscreened ReFEFF path was not retained"))?;
-        let grid = &self.electronic.setup.header.wave_numbers;
-        let n = grid
-            .windows(2)
-            .into_iter()
-            .position(|w| w[1] <= w[0])
-            .map_or(grid.len(), |i| i + 1);
-        require(n >= 2, "prepared phase has no increasing EXAFS grid")?;
-        let mut phase = retained.phases.to_vec();
+        let n = self.electronic.output_k.len();
+        let mut phase: Vec<_> = retained.phases.iter().take(n).copied().collect();
         for i in 1..phase.len() {
             phase[i] = core::remove_phase_jump(phase[i], phase[i - 1]).map_err(backend)?;
         }
         Ok(PathScattering {
-            k: grid
-                .iter()
-                .take(n)
-                .map(|v| v / core::FEFF_BOHR_ANGSTROM)
-                .collect(),
+            k: self.electronic.output_k.clone(),
             amplitude: retained.amplitudes.iter().take(n).copied().collect(),
-            phase: phase[..n].to_vec(),
+            phase,
             half_length: retained.effective_half_path_length_bohr * core::FEFF_BOHR_ANGSTROM,
         })
     }
@@ -569,6 +655,106 @@ impl PreparedRefeffContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_curves_match_full_energy_grid_for_directed_paths() {
+        // Compare every sampled value with an independent calculation on the
+        // original driver grid, including its descending complex-energy tail.
+        let c = Configuration {
+            cell: None,
+            atoms: [[0.; 3], [2.5, 0., 0.], [0., 2.5, 0.], [0., 0., 2.5]]
+                .map(|position| Atom {
+                    atomic_number: 29,
+                    position,
+                })
+                .to_vec(),
+        };
+        let mut trial = c.clone();
+        trial.atoms[1].position[2] += 0.025;
+        let k = [2.01, 3.7, 7.2, 10., 11.98];
+        let paths: Vec<_> = [
+            &[1][..],
+            &[2],
+            &[3],
+            &[1, 2],
+            &[2, 1],
+            &[1, 0, 2],
+            &[1, 2, 3, 1, 2],
+        ]
+        .into_iter()
+        .map(|atoms| ScatteringPath {
+            absorber: 0,
+            scatterers: atoms
+                .iter()
+                .map(|&atom| AtomImage {
+                    atom,
+                    image: [0; 3],
+                })
+                .collect(),
+        })
+        .collect();
+        for polarization in [None, Some([1., 0., 0.])] {
+            let mut context = PreparedRefeffContext::prepare(
+                c.clone(),
+                0,
+                Edge::K,
+                RefeffOptions {
+                    polarization,
+                    path_criteria: [0.; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let curves = CurveIndex::for_grid(&k, None);
+            let mut sampled = Vec::new();
+            for (moved, geometry) in [(false, &c), (true, &trial)] {
+                for (i, path) in paths.iter().enumerate() {
+                    let length = path.half_length(geometry).unwrap();
+                    let (chi, reused) = context
+                        .sample_catalogue_path(path, geometry, length, &k, Some(&curves))
+                        .unwrap();
+                    if moved {
+                        // Only the first single-scattering path moves. The
+                        // next two still have their original geometry.
+                        match i {
+                            0 => assert!(!reused),
+                            1 | 2 => assert!(reused),
+                            _ => {}
+                        }
+                    }
+                    sampled.push((geometry, path, chi));
+                }
+            }
+            let electronic = Arc::get_mut(&mut context.electronic).unwrap();
+            let full = io::genfmt_driver_setup_from_handoffs(
+                "refeff-rust",
+                &electronic.genfmt,
+                &electronic.global,
+                &electronic.phase,
+            )
+            .unwrap();
+            assert!(
+                full.spin_momentum_grid.complex_momenta.nrows()
+                    > electronic.setup.spin_momentum_grid.complex_momenta.nrows()
+            );
+            electronic.setup = full;
+            for (geometry, path, chi) in sampled {
+                let expected = context
+                    .scattering(path, geometry)
+                    .unwrap()
+                    .sample(&k)
+                    .unwrap();
+                assert_eq!(chi.len(), expected.len());
+                for (value, reference) in chi.iter().zip(expected) {
+                    assert_eq!(
+                        value.to_bits(),
+                        reference.to_bits(),
+                        "{path:?}, {polarization:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn canonical_electronic_inputs_keep_chemistry_and_orientation() {
         use std::collections::BTreeSet;

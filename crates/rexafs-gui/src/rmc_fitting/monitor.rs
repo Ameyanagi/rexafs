@@ -66,7 +66,7 @@ impl MonitorGuard {
                 cache.limit_bytes = monitor.cache_bytes();
                 let cache_warning = cache.warning().or_else(|| {
                     last_miss.filter(|time| time.elapsed() < Duration::from_secs(30)).map(|_| {
-                        format!("Repeated cache misses are causing recalculation ({} total; {} evictions). More cache memory may help; inspect Run details before changing the limit.", cache.repeat_misses, cache.evictions)
+                        "Some site snapshots were unavailable. Check Active path reuse in Run details before raising the cache limit.".to_string()
                     })
                 });
                 let budget = memory::CacheBudget {

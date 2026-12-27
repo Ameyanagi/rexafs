@@ -2523,6 +2523,16 @@ impl StudioApp {
                 .child(detail_row(&t, "Active path reuse", reuse))
                 .child(detail_row(
                     &t,
+                    "Reused active paths",
+                    count(p.cache.reused_active as usize),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Exact path calculations",
+                    count(p.cache.exact as usize),
+                ))
+                .child(detail_row(
+                    &t,
                     "Cache limit",
                     format!(
                         "{:.0} MiB",
@@ -2532,10 +2542,7 @@ impl StudioApp {
                 .child(detail_row(
                     &t,
                     "One snapshot per absorber",
-                    format!(
-                        "{:.0} MiB estimated",
-                        p.cache.minimum_bytes as f64 / engine::memory::MIB as f64
-                    ),
+                    format!("{} MiB estimated", p.cache.minimum_mib()),
                 ))
                 .child(detail_row(
                     &t,
@@ -2547,7 +2554,7 @@ impl StudioApp {
                 ))
                 .child(detail_row(
                     &t,
-                    "Cache hits / cold misses / repeat misses",
+                    "Site hits / cold misses / repeat misses",
                     format!(
                         "{} / {} / {}",
                         p.cache.snapshot_hits, p.cache.cold_misses, p.cache.repeat_misses
@@ -2557,11 +2564,6 @@ impl StudioApp {
                     &t,
                     "Memory evictions / oversized results",
                     format!("{} / {}", p.cache.evictions, p.cache.oversized),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Exact path calculations",
-                    count(p.cache.exact as usize),
                 ))
                 .child(detail_row(
                     &t,
@@ -2646,7 +2648,7 @@ impl StudioApp {
                             .gap_2()
                             .pl_2()
                             .child(hint(&t, "Time includes preparation and calculation but excludes pauses. Inclusive time per attempt is not an isolated scattering benchmark."))
-                            .child(hint(&t, "Reuse = reused active paths / (reused active paths + exact calculations). Cache counters restart on a cold resume."))
+                            .child(hint(&t, "Active path reuse is the share of active paths served without a new calculation. Even a site miss can reuse matching paths. Cache counters restart on a cold resume."))
                             .child(hint(&t, "The objective is the normalized R-space real + imaginary residual plus a structural penalty. R magnitude and k-space curves are diagnostic views."))
                             .child(hint(&t, "Checkpoints are saved after preparation, every 30 seconds at move boundaries, and on pause, stop or completion. Resume keeps the saved spectrum, preprocessing, structure, calibration and random sequence. Draft edits apply to a new run."))
                             .child(hint(&t, "Pause before exporting the latest completed state. Export includes the checkpoint, initial/best structures, k/R curves and a convergence report.")),

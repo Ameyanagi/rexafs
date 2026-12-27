@@ -1,5 +1,5 @@
 //! Stable, explicit scattering walks; no crystal degeneracy is frozen into disorder.
-use super::geometry::{distance, image_bounds};
+use super::geometry::{centered_image_bounds, distance, image_bounds};
 use super::*;
 
 /// Stable atom and lattice-image identity, independent of neighbor sorting.
@@ -64,7 +64,8 @@ impl ScatteringPath {
             image: [0; 3],
         }
         .position(c)?;
-        let mut result = vec![origin];
+        let mut result = Vec::with_capacity(self.scatterers.len() + 2);
+        result.push(origin);
         for v in &self.scatterers {
             result.push(v.position(c)?);
         }
@@ -348,6 +349,10 @@ pub(super) fn neighbor_images(
             <= 10_000_000,
         "path neighbor search exceeds ten million images",
     )?;
+    let cutoff = radius + 1e-10;
+    let bounds = lattice
+        .as_ref()
+        .map_or(bounds, |l| centered_image_bounds(l, cutoff, bounds));
     let mut vertices = Vec::new();
     for (atom, a) in c.atoms.iter().enumerate() {
         let nearest = lattice
@@ -365,7 +370,7 @@ pub(super) fn neighbor_images(
                         continue;
                     }
                     let vertex = AtomImage { atom, image };
-                    if distance(vertex.position(c)?, origin) <= radius + 1e-10 {
+                    if distance(vertex.position(c)?, origin) <= cutoff {
                         vertices.push(vertex);
                     }
                 }
