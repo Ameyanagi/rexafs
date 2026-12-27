@@ -118,6 +118,54 @@ pub struct EvolutionCheckpoint {
     #[serde(default)]
     revisions: Vec<CalculatorRevision>,
 }
+
+/// Unreleased. These read-only accessors inspect saved data without copying
+/// the population or running calculations. Use [`EvolutionSession::resume`] to
+/// validate the population and its scores before continuing a run.
+impl EvolutionCheckpoint {
+    /// Borrow the identity of the calculator that scored the saved population.
+    pub fn calculator_identity(&self) -> &str {
+        &self.calculator
+    }
+
+    /// Borrow the original structures, measured spectra and fitting objectives.
+    pub fn problem(&self) -> &EnsembleProblem {
+        &self.problem
+    }
+
+    /// Borrow the constraints and move settings shared by all individuals.
+    pub fn session_settings(&self) -> &SessionSettings {
+        &self.session
+    }
+
+    /// Borrow the population search settings, including the generation limit.
+    pub fn settings(&self) -> &EvolutionSettings {
+        &self.settings
+    }
+
+    /// Borrow the first individual, which has the lowest score in a valid
+    /// checkpoint. An invalid checkpoint with an empty population returns `None`.
+    pub fn best(&self) -> Option<&EnsembleState> {
+        self.population.first()
+    }
+
+    /// Return the number of completed generations.
+    pub fn completed(&self) -> usize {
+        self.completed
+    }
+
+    /// Return the number of local Metropolis attempts across all children.
+    pub fn local_completed(&self) -> usize {
+        self.local_completed
+    }
+
+    /// Borrow the retained generation diagnostics in chronological order.
+    /// The session history capacity limits the number of retained generations.
+    pub fn history(&self) -> &[EvolutionGeneration] {
+        &self.history
+    }
+}
+
 /// Tournament selection, atom-wise uniform crossover, elitism and bounded
 /// mutation. A complete generation commits atomically; calculator errors leave
 /// the previous population and RNG available for checkpointing and retry.

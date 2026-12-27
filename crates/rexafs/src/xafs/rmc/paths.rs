@@ -111,7 +111,7 @@ pub struct PathCatalogue {
     reference: Configuration,
     settings: PathCatalogueSettings,
     paths: Vec<ScatteringPath>,
-    by_atom: Vec<Vec<usize>>,
+    pub(super) by_atom: Vec<Vec<usize>>,
 }
 
 /// Since 0.2.12: progress through deterministic geometric path enumeration.

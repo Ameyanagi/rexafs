@@ -692,14 +692,13 @@ pub(super) fn interpolate(
     )?;
     let mut result = Vec::with_capacity(query.len());
     for &q in query {
-        require(
-            q >= grid[0] && q <= grid[grid.len() - 1],
-            format!(
+        if !(grid[0]..=grid[grid.len() - 1]).contains(&q) {
+            return Err(RmcError::Invalid(format!(
                 "requested k={q} outside calculated support [{}, {}] Å⁻¹",
                 grid[0],
                 grid[grid.len() - 1]
-            ),
-        )?;
+            )));
+        }
         let high = grid.partition_point(|&k| k < q).clamp(1, grid.len() - 1);
         let low = high - 1;
         let t = (q - grid[low]) / (grid[high] - grid[low]);

@@ -28,7 +28,7 @@ pub struct PathScattering {
 }
 impl PathScattering {
     /// Evaluate the ReFEFF path on a requested increasing k grid in Å⁻¹. Uses
-    /// ReFEFF's cubic `terp1` amplitude/phase interpolation onto its 0.05 Å⁻¹
+    /// ReFEFF's linear `terp1` amplitude/phase interpolation onto its 0.05 Å⁻¹
     /// output grid, then the RMC calculator's linear resampling. This matches
     /// ordinary EXAFS FF2X without S₀², energy corrections or extra damping.
     /// Typed values avoid the pipeline's text/PAD rounding; expect small rounding
@@ -150,7 +150,52 @@ struct ElectronicContext {
     identity: String,
     stats: RefeffCacheStats,
 }
+// Batch-local only. The calculator holds every electronic Arc alive for the
+// entire batch. Never persist this in-process key or round coordinates for it.
+// At most five scatterers precede the final return to the origin.
+#[derive(Eq, PartialEq, Hash)]
+pub(super) struct ExactPathKey {
+    electronics: usize,
+    half_length: u64,
+    species: [u8; 5],
+    positions: [[u64; 3]; 5],
+    count: usize,
+}
+
 impl PreparedRefeffContext {
+    // Keep propagation order. Equal relative positions in Å yield the same
+    // Bohr conversion, canonical direction and polarization inputs as scattering().
+    pub(super) fn exact_key(
+        &self,
+        path: &ScatteringPath,
+        configuration: &Configuration,
+        length: f64,
+    ) -> Result<ExactPathKey, RmcError> {
+        let origin = AtomImage {
+            atom: self.absorber,
+            image: [0; 3],
+        }
+        .position(configuration)?;
+        let mut key = ExactPathKey {
+            electronics: Arc::as_ptr(&self.electronic).addr(),
+            half_length: length.to_bits(),
+            count: path.scatterers.len(),
+            species: [0; 5],
+            positions: [[0; 3]; 5],
+        };
+        for (i, vertex) in path.scatterers.iter().enumerate() {
+            let position = vertex.position(configuration)?;
+            key.positions[i] =
+                std::array::from_fn(|axis| (position[axis] - origin[axis]).to_bits());
+            // Returning to the central atom uses potential zero. A periodic
+            // image of that atom uses the ordinary scattering potential.
+            if vertex.atom != self.absorber || vertex.image != [0; 3] {
+                key.species[i] = configuration.atoms[vertex.atom].atomic_number;
+            }
+        }
+        Ok(key)
+    }
+
     /// Run electronic setup once. Copies the reference and settings; failed
     /// setup returns an error. FEFF's path amplitude criteria are deliberately
     /// disabled for explicit-path evaluation, so weak paths are not lost through

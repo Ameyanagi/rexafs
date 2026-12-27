@@ -215,6 +215,47 @@ pub struct RmcCheckpoint {
     diagnostics: SessionDiagnostics,
 }
 
+/// Unreleased. These read-only accessors inspect saved data without copying
+/// arrays or running calculations. Use [`RmcSession::resume`] to validate the
+/// checkpoint against its calculator before continuing a run.
+impl RmcCheckpoint {
+    /// Borrow the identity of the calculator that scored the saved states.
+    pub fn calculator_identity(&self) -> &str {
+        &self.calculator
+    }
+
+    /// Borrow the original structures, measured spectra and fitting objectives.
+    pub fn problem(&self) -> &EnsembleProblem {
+        &self.problem
+    }
+
+    /// Borrow the saved settings, including the total attempt limit.
+    pub fn settings(&self) -> &SessionSettings {
+        &self.settings
+    }
+
+    /// Borrow the evaluated state before the first move.
+    pub fn initial(&self) -> &EnsembleState {
+        &self.initial
+    }
+
+    /// Borrow the lowest-scoring state retained by the session.
+    pub fn best(&self) -> &EnsembleState {
+        &self.best
+    }
+
+    /// Borrow the retained attempts in chronological order. Their one-based
+    /// step numbers need not start at one when the history limit was reached.
+    pub fn history(&self) -> &[SessionStep] {
+        &self.history
+    }
+
+    /// Return the number of completed attempts, including rejected moves.
+    pub fn completed(&self) -> usize {
+        self.completed
+    }
+}
+
 /// Stateful RMC engine. Accepted state, best state and RNG are committed together
 /// only after successful evaluation. On failure the session remains resumable;
 /// a retry proposes the same move. Calculators may retain geometry-keyed caches.

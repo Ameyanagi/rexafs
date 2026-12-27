@@ -112,9 +112,9 @@ impl PreparedRefeffMonitor {
         }
     }
 
-    pub(super) fn path(&self) {
+    pub(super) fn paths(&self, count: u64) {
         if self.0.observed.load(Ordering::Relaxed) {
-            self.0.paths.fetch_add(1, Ordering::Relaxed);
+            self.0.paths.fetch_add(count, Ordering::Relaxed);
         }
     }
 

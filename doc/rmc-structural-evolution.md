@@ -47,6 +47,17 @@ estimate exceeds the limit. Recent repeated misses also produce a warning; it
 clears after 30 seconds without another miss or after a budget increase. A
 population search can benefit from additional snapshots beyond this minimum.
 
+In the unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs),
+the usual one-snapshot setting protects recently visited sites on a repeated
+miss for up to one sweep of the current batch. If the new snapshot cannot fit
+without displacing those sites, the calculator returns its result without
+caching it. This avoids repeatedly evicting the next site in a cyclic scan.
+New contexts can still displace old ones. Increasing the budget lets previously
+skipped sites enter the cache. A zero budget clears retained snapshots.
+Population searches configured with multiple snapshots per context keep their
+existing replacement policy. See the [measured example](validation/2026-12-27-rmc/README.md)
+for two fixed budgets on the same structure.
+
 A cold resume preserves its last saved result before rebuilding the calculator.
 Stopping preparation leaves that checkpoint available and reports an intentional
 stop. A new run stopped before its initial evaluation has no computed state to

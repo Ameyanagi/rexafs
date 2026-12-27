@@ -83,6 +83,11 @@ This includes calculations with a single absorbing site. The two levels do not
 multiply the thread count. Electronic preparation remains serial across contexts;
 identical electronic inputs can still share preparation.
 
+The unreleased [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) also
+allows spare workers to pick up independent path calculations when a full
+group mixes cached and changed sites. It retains the same thread limit and
+ordered sums.
+
 ```rust
 use rexafs::rmc::AccelerationSettings;
 let acceleration = AccelerationSettings {
@@ -413,6 +418,16 @@ this is not a cross-platform bitwise reproducibility promise. ReFEFF identity
 fingerprints default settings and pinned references; the checkpoint stores each
 dataset's overrides. Custom calculators must include all scientific settings in
 `identity()` and be deterministic.
+
+In the unreleased Rust API, [`RmcCheckpoint`](../crates/rexafs/src/xafs/rmc/session.rs)
+and [`EvolutionCheckpoint`](../crates/rexafs/src/xafs/rmc/evolution.rs) expose
+`problem()`, `settings()`, `calculator_identity()`, `completed()`, `best()` and
+`history()` without cloning the saved arrays. The RMC count is in attempts and
+`initial()` gives the starting state. The evolutionary count is in generations,
+`settings()` describes the population, `session_settings()` describes local
+moves and `local_completed()` counts those attempts. Evolutionary `best()`
+returns `None` for an empty population. These accessors inspect stored values.
+Use the session's validated resume operation before continuing a calculation.
 
 A failed step commits neither its RNG draws nor proposed coordinates. `best()`
 and `current()` remain available; save the checkpoint after catching the error,

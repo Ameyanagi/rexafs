@@ -299,6 +299,26 @@ fn electronic_reuse_preserves_distinct_sites_paths_and_changed_geometries() {
     for i in (0..requests.len()).rev() {
         assert_eq!(cold.calculate_request(requests[i]).unwrap(), after[i]);
     }
+    // Translated sites share only paths with identical input bits. Independent
+    // cold requests must agree on all path indices and samples, in either order.
+    assert!(shared.stats().exact_paths < cold.stats().exact_paths);
+    assert_eq!(
+        shared.stats().exact_paths + shared.stats().reused_active_paths,
+        cold.stats().exact_paths
+    );
+    let shifted = [3.1, 5.1, 8.1, 12.1];
+    let mixed = [
+        request(0),
+        CalculationRequest {
+            k: &shifted,
+            ..request(3)
+        },
+    ];
+    shared.clear_cache();
+    let mixed_result = shared.calculate_batch(&mixed).unwrap();
+    for (input, output) in mixed.into_iter().zip(mixed_result) {
+        assert_eq!(output, cold.calculate_request(input).unwrap());
+    }
     let mut changed = c.clone();
     changed.atoms[4].position[0] += 0.025;
     let moved = CalculationRequest {

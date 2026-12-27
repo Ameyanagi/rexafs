@@ -84,11 +84,42 @@ snapshots may describe a rejected trial; changed-atom comparisons update them
 correctly on the next request. Clearing or evicting caches does not change the
 chosen model. Serializing these caches is unnecessary for exact session resume.
 
+### Reuse after a move and across absorbing sites (unreleased)
+
+The [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs) first
+checks the topology and displacement envelope, even when a sum is available.
+For a matching k grid it compares atom positions with the selected snapshot.
+It marks the union of the affected entries in the
+[catalogue's atom index](../crates/rexafs/src/xafs/rmc/paths.rs) and evaluates
+each marked path once. If no path contains a moved atom, a direct calculation
+can return the previously accumulated χ(k). Individual path reports and moment
+calculations still go through their respective reductions. When enabled,
+parallel path work uses the same bounded pool as the absorber calculations.
+
+With `reuse_electronic_inputs = true` and `ScatteringBasis::Exact`, a batch
+spanning more than one worker group can share path curves during a cold
+calculation. Every request must borrow the same k slice. A
+[path key](../crates/rexafs/src/xafs/rmc/prepared.rs) matches the same
+electronic input object, number and order of scatterers, potential assignments,
+absorber-relative Cartesian coordinates and path half-length. Positions and
+lengths in Å must agree bit for bit. A return to the central absorber uses
+potential zero and its periodic images use ordinary scattering potentials.
+There is no geometry tolerance for sharing a path curve.
+
+Only completed worker groups contribute entries to the temporary index.
+It holds at most 8,192 weak references, so it cannot keep an evicted curve
+alive. The snapshot budget counts the grid, direct sum when present and
+individual curves, charging shared curves to each snapshot that uses them.
+The reported payload can therefore exceed the physical storage for these
+arrays. See the [cache policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
+and [Cu validation](validation/2026-12-27-rmc/README.md) for measured effects.
+
 `cache_bytes` bounds retained numerical snapshots, not total process memory.
 Immutable phase tensors, catalogues, representative tables and transient results
 also consume memory. `max_contexts`, `max_total_paths`, catalogue limits, and
-`workers` bound these other work dimensions. A shared cancellation token is checked between paths (even on cache hits) and
-during electronic setup; a single typed kernel cannot be interrupted mid-call.
+`workers` bound these other work dimensions. The calculator checks cancellation
+during setup, for each absorber, before changed path calculations and before
+returning a cached sum. A single typed kernel cannot be interrupted mid-call.
 Per-absorber timeouts also apply. `EvolutionSession` batches independent children
 in unchanged RNG order, limiting a transient batch to 32 candidates and roughly
 one million χ samples (or one larger candidate). Its crossover, selection and
