@@ -97,10 +97,27 @@ impl ProjectFile {
         hash.add(&(params, fit_paths, fit_vars, fit_ranges, fit_mode));
         hash.add(&(rmc, feff_workspace, derived, fit_history, fit_results));
         hash.add(&(joint, publication, extensions));
-        // Overrides can move from "waiting for the folder scan" to "resolved"
-        // without changing. Compare them by path, independent of that state.
-        let overrides: BTreeMap<_, _> = overrides.iter().map(|o| (&o.path, &o.params)).collect();
-        hash.add(&overrides.into_iter().collect::<Vec<_>>());
+        // A saved group can carry the only override for a source. Match the
+        // catalog scan, which restores group settings first and uses pending
+        // path settings only for sources without an override.
+        let mut effective = BTreeMap::new();
+        if !group_state.overrides.is_empty() {
+            let by_id: BTreeMap<_, _> = group_state
+                .overrides
+                .iter()
+                .filter(|(id, _)| !group_state.excluded.contains(id))
+                .map(|(id, params)| (id, params))
+                .collect();
+            for source in source_groups {
+                if let Some(&params) = by_id.get(&source.id) {
+                    effective.insert(&source.path, params);
+                }
+            }
+        }
+        for entry in overrides {
+            effective.entry(&entry.path).or_insert(&entry.params);
+        }
+        hash.add(&effective.into_iter().collect::<Vec<_>>());
         let colors: Vec<_> = group_state
             .colors
             .iter()
@@ -258,6 +275,74 @@ mod tests {
     }
 
     #[test]
+    fn resolving_the_embedded_copper_override_keeps_the_saved_revision() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/projects/rexafs-0.2.3-embedded.rxs");
+        let mut project = crate::project::tests::load(&path).unwrap();
+        project.assign_group_ids();
+        let copper = project.spectrum_file.clone().unwrap();
+        assert!(!project.overrides.iter().any(|entry| entry.path == copper));
+        let id = project
+            .source_groups
+            .iter()
+            .find(|s| s.path == copper)
+            .unwrap()
+            .id
+            .clone();
+        let saved = project.revision();
+        let (_, params) = project
+            .group_state
+            .overrides
+            .iter()
+            .find(|(key, _)| key == &id)
+            .unwrap();
+        // Once the catalog resolves the group, the next snapshot also has a path entry.
+        project.overrides.push(ParamOverride {
+            path: copper,
+            params: params.clone(),
+        });
+        assert_eq!(project.revision(), saved);
+        project.group_state.overrides.retain(|(key, _)| key != &id);
+        assert_eq!(project.revision(), saved);
+        project.overrides.last_mut().unwrap().params.e0 = Some(8981.);
+        assert_ne!(project.revision(), saved);
+        project.overrides.pop();
+        assert_ne!(project.revision(), saved);
+    }
+
+    #[test]
+    fn active_group_overrides_take_precedence_over_pending_paths() {
+        let mut project = fixture();
+        let path = project.raw_files[0].clone();
+        let channel = crate::params::DetectionMode::Auto;
+        let id = GroupId::source(&path, channel);
+        project.source_groups.push(SourceGroup {
+            id: id.clone(),
+            path: path.clone(),
+            channel,
+        });
+        project
+            .group_state
+            .overrides
+            .push((id.clone(), PipelineParams::default()));
+        let saved = project.revision();
+        project.overrides.push(ParamOverride {
+            path,
+            params: PipelineParams {
+                e0: Some(8979.),
+                ..Default::default()
+            },
+        });
+        assert_eq!(project.revision(), saved);
+        project.group_state.overrides[0].1.e0 = Some(8981.);
+        assert_ne!(project.revision(), saved);
+        project.group_state.excluded.insert(id);
+        let excluded = project.revision();
+        project.group_state.overrides.clear();
+        assert_eq!(project.revision(), excluded);
+    }
+
+    #[test]
     fn importing_a_removed_file_again_is_unsaved_work() {
         let mut project = fixture();
         let source = |channel| SourceGroup {
@@ -277,12 +362,27 @@ mod tests {
 
     #[test]
     fn revision_survives_save_and_reopen_in_one_session() {
-        let project = fixture();
+        let mut project = fixture();
+        project.spectrum_file = Some(project.raw_files[0].clone());
+        project.overrides.push(ParamOverride {
+            path: project.raw_files[0].clone(),
+            params: PipelineParams::default(),
+        });
+        project.assign_group_ids();
+        let saved = project.revision();
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("saved.rxs");
         crate::project::save_with_storage(&path, &project, DataStorage::Paths).unwrap();
-        let reopened = crate::project::load(&path).unwrap();
+        let mut reopened = crate::project::load(&path).unwrap();
+        // Match the desktop's open sequence. Linked paths become canonical
+        // when the session starts, including the verbatim prefix on Windows.
+        reopened.assign_group_ids();
+        assert_eq!(reopened.raw_files, project.raw_files);
+        assert_eq!(reopened.spectrum_file, project.spectrum_file);
+        assert_eq!(reopened.overrides[0].path, project.overrides[0].path);
         assert_eq!(reopened.derived[0].mu, project.derived[0].mu);
-        assert_eq!(reopened.revision(), project.revision());
+        assert_eq!(reopened.revision(), saved);
+        reopened.overrides[0].params.e0 = Some(8981.);
+        assert_ne!(reopened.revision(), saved);
     }
 }
