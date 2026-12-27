@@ -31,6 +31,7 @@ def build(output):
     # Drop only the desktop overrides. The optional plotting feature in the
     # core crate still needs the local citationberg patch during resolution.
     del manifest["patch"]["crates-io"]["gpui"]
+    del manifest["patch"]["crates-io"]["zbus"]
     del manifest["patch"]["https://github.com/zed-industries/zed"]
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary)

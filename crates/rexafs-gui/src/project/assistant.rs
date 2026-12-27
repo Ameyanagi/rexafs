@@ -78,17 +78,18 @@ pub enum SavedActivityState {
 impl Conversation {
     pub fn new(prompt: &str, edit: bool) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let now = chrono::Utc::now();
+        let now = time::UtcDateTime::now();
+        let timestamp = crate::timestamp::format_utc(now);
         Self {
             id: format!(
                 "{}-{}-{}",
-                now.timestamp_nanos_opt().unwrap_or_default(),
+                now.unix_timestamp_nanos(),
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ),
             title: conversation_title(prompt),
-            started_at: now.to_rfc3339(),
-            updated_at: now.to_rfc3339(),
+            started_at: timestamp.clone(),
+            updated_at: timestamp,
             model: None,
             effort: None,
             mode: if edit {
@@ -109,12 +110,11 @@ impl Conversation {
     }
 
     pub fn relative_time(&self) -> String {
-        let Ok(time) = chrono::DateTime::parse_from_rfc3339(&self.updated_at) else {
+        let Some(updated) = crate::timestamp::parse(&self.updated_at) else {
             return self.updated_at.clone();
         };
-        let minutes = chrono::Utc::now()
-            .signed_duration_since(time)
-            .num_minutes()
+        let minutes = (time::OffsetDateTime::now_utc() - updated)
+            .whole_minutes()
             .max(0);
         match minutes {
             0 => "just now".into(),
@@ -179,9 +179,8 @@ impl AssistantHistory {
 
     fn sort(&mut self) {
         self.conversations.sort_by(|a, b| {
-            chrono::DateTime::parse_from_rfc3339(&b.updated_at)
-                .ok()
-                .cmp(&chrono::DateTime::parse_from_rfc3339(&a.updated_at).ok())
+            crate::timestamp::parse(&b.updated_at)
+                .cmp(&crate::timestamp::parse(&a.updated_at))
                 .then_with(|| b.id.cmp(&a.id))
         });
     }

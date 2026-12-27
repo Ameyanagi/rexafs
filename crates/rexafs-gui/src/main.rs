@@ -48,6 +48,7 @@ mod storage_cleanup;
 mod structure;
 mod text;
 mod theme;
+mod timestamp;
 mod updates;
 mod wavelet_history;
 mod widgets;

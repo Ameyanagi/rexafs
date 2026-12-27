@@ -75,6 +75,8 @@ rexafs = { version = "0.2.17", path = "crates/rexafs" }
 [patch.crates-io]
 # The vendored parser uses quick-xml 0.43. See vendor/citationberg/SECURITY-PROVENANCE.md.
 citationberg = { path = "vendor/citationberg" }
+# D-Bus header compatibility for the 5.x Linux stack. See vendor/zbus/SECURITY-PROVENANCE.md.
+zbus = { path = "vendor/zbus" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "3060e4170ea5ef0e6886b9ac1853aaead9ddd59f" }
 
 # Keep the Apache-licensed sum_tree on the same GPUI revision, replacing its

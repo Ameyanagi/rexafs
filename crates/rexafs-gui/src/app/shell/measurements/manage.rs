@@ -126,7 +126,7 @@ impl StudioApp {
             let acquired_at = if fields[6].is_empty() {
                 None
             } else {
-                chrono::DateTime::parse_from_rfc3339(&fields[6]).map_err(|_|"Acquisition timestamps need a UTC offset, for example 2026-09-16T12:00:00+09:00")?;
+                crate::timestamp::parse(&fields[6]).ok_or("Acquisition timestamps need a UTC offset, for example 2026-09-16T12:00:00+09:00")?;
                 Some(fields[6].clone())
             };
             let series =

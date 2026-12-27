@@ -384,7 +384,7 @@ impl StudioApp {
                 },
                 other => other,
             },
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
         })
     }
     fn choose_live_folder(&mut self, cx: &mut Context<Self>) {

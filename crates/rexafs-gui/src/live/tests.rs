@@ -44,7 +44,7 @@ fn config(folder: &Path) -> LiveConfig {
             )
             .unwrap(),
         ],
-        created: chrono::Utc::now().to_rfc3339(),
+        created: crate::timestamp::now(),
     }
 }
 fn tick(engine: &mut LiveEngine, start: Instant) -> Vec<LiveRecord> {

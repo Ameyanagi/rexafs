@@ -214,7 +214,7 @@ impl SeriesFitRun {
             .collect();
         Self {
             id: GroupId::new_result(),
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
             software: env!("CARGO_PKG_VERSION").into(),
             series,
             model,

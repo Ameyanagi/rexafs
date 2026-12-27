@@ -1934,7 +1934,9 @@ fn metadata_records_source_comments_checksums_and_writer() {
     assert_eq!(header.software, "rexafs");
     assert_eq!(header.software_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(header.format_version, PROJECT_VERSION);
-    assert!(chrono::DateTime::parse_from_rfc3339(&header.saved_utc).is_ok());
+    assert!(crate::timestamp::parse(&header.saved_utc).is_some());
+    assert_eq!(header.saved_utc.len(), 20);
+    assert!(header.saved_utc.ends_with('Z'));
     let raw = header
         .files
         .iter()

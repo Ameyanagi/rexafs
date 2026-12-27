@@ -19,6 +19,8 @@ retained the shared Zed revision. See the [manifest](../Cargo.toml) and
 | hdf5-pure | 0.47.0 | Version 0.48 exposes large detector arrays in mixed BLISS groups and changes partial-read warnings. The BM16 file exceeds the 256 MiB decoded-data budget with that version. |
 | walkdir | 3.0 | Version 3.1 requires libc 0.2.190 or later. The 0.15 GPUI adapter requires an earlier libc. |
 | windows | 0.62 | AccessKit's Windows adapter exposes window handles from this version. |
+| time | 0.3.55 | The [desktop timestamp adapter](../crates/rexafs-gui/src/timestamp.rs) preserves UTC text, fractional precision and offset-aware input when replacing direct chrono use. |
+| zbus | 5.19.0 with a local patch | The Linux desktop stack still requires 5.x. The [backport record](../vendor/zbus/SECURITY-PROVENANCE.md) documents the upstream D-Bus header fix, tests and removal criteria. The [Python source archive](../scripts/build-python-sdist.py) omits this desktop-only patch. |
 
 On Apple Silicon, the [Cargo configuration](../.cargo/config.toml) selects
 Apple Clang for aws-lc-sys. This native dependency of ureq requires the Apple

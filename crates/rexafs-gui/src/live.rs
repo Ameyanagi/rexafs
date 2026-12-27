@@ -800,7 +800,7 @@ impl LiveEngine {
             source: snapshot.source.clone(),
             revision: snapshot.revision.clone(),
             completion: snapshot.completion.clone(),
-            completed_at: chrono::Utc::now().to_rfc3339(),
+            completed_at: crate::timestamp::now(),
             frames,
         }))
     }

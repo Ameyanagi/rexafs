@@ -167,7 +167,7 @@ impl PeakRun {
     pub fn new(name: String, model: PeakFit, inputs: &[FrameInput]) -> Self {
         Self {
             id: GroupId::new_result(),
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
             software: env!("CARGO_PKG_VERSION").into(),
             name,
             model: Arc::new(model),

@@ -679,7 +679,11 @@ pub(super) fn prepare(
         )
         .map(portable)
     })?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = time::UtcDateTime::now()
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .map_err(|error| error.to_string())?;
     out.header = Some(ProjectHeader {
         format: "rxs".into(),
         format_version: PROJECT_VERSION,

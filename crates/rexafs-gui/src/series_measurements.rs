@@ -294,7 +294,7 @@ impl SeriesRun {
             series_revision: series.revision,
             coordinate: series.coordinate.clone(),
             definition,
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
             software: env!("CARGO_PKG_VERSION").into(),
             recipe: inputs.first().and_then(|input| input.recipe.clone()),
             rows: series

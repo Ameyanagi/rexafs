@@ -877,13 +877,17 @@ impl StudioApp {
             if self.live.show_recoveries {
                 for (i, (directory, config)) in self.live.recoveries.iter().take(8).enumerate() {
                     let directory = directory.clone();
-                    let date = chrono::DateTime::parse_from_rfc3339(&config.created)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%b %-d · %H:%M")
-                                .to_string()
+                    let date = crate::timestamp::parse(&config.created)
+                        .and_then(|d| {
+                            d.checked_to_offset(time::UtcOffset::local_offset_at(d).ok()?)
                         })
-                        .unwrap_or_else(|_| config.created.clone());
+                        .and_then(|d| {
+                            d.format(time::macros::format_description!(
+                                "[month repr:short] [day padding:none] · [hour]:[minute]"
+                            ))
+                            .ok()
+                        })
+                        .unwrap_or_else(|| config.created.clone());
                     let label = format!(
                         "{} · {date}",
                         config

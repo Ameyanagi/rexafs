@@ -22,7 +22,7 @@ impl AssistantWindow {
             return;
         }
         conversation.entries = entries;
-        conversation.updated_at = chrono::Utc::now().to_rfc3339();
+        conversation.updated_at = crate::timestamp::now();
         conversation.thread_id = self.thread.clone().or(conversation.thread_id);
         conversation.model = self
             .model()

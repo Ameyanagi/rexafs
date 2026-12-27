@@ -403,8 +403,17 @@ impl StudioApp {
                             );
                             app.publish.destination = Some(path);
                             app.publish.published_revision = Some(revision);
-                            app.publish.published_at =
-                                Some(chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string());
+                            app.publish.published_at = Some(
+                                time::OffsetDateTime::now_local()
+                                    .ok()
+                                    .and_then(|date| {
+                                        date.format(time::macros::format_description!(
+                                            "[year]-[month]-[day] [hour]:[minute]:[second]"
+                                        ))
+                                        .ok()
+                                    })
+                                    .unwrap_or_else(crate::timestamp::now),
+                            );
                         }
                         Err(e) => {
                             app.publish.error = Some(e.clone());

@@ -95,7 +95,7 @@ pub fn new_id(kind: &str) -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     format!(
         "{kind}:{}:{}:{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default(),
+        time::UtcDateTime::now().unix_timestamp_nanos(),
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     )
