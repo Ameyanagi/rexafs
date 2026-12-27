@@ -263,3 +263,11 @@ python3 doc/validation/2026-12-27-app-audit/compare_release.py "$baseline" "$can
   license check passed. Cargo reported a missing license field for `gpui_util`.
   Live hardware, VoiceOver speech, actual update restart and Windows and Linux
   desktop behavior remain unverified.
+
+### RMC follow-up
+
+The [separate Cu replay](../2026-12-27-rmc/README.md) measures the release
+reverse Monte Carlo engine against this integration at `bf0e0de6`. It includes
+paired timings, the retained memory budget, comparison of complete numerical
+checkpoints and a desktop restart from 48 to 66 attempts. The path-fit timing
+above uses a different workload and baseline.

@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- RMC reuses exact path calculations across matching absorbing sites and avoids
+  recomputing unchanged sums after local moves. Small caches keep recent sites
+  across repeated sweeps. See the [Cu measurements](doc/validation/2026-12-27-rmc/README.md).
+- The [desktop RMC workflow](doc/rmc-desktop-workflow.md) now shows preparation
+  and search progress, opens checkpoints from any step and exports the retained
+  search history with a linked results report. Failed checkpoint writes no
+  longer present unsaved progress as a saved run.
+
 ## 0.2.17 (release preparation)
 
 - Projects saved with **Link source files** now embed their FEFF calculation
