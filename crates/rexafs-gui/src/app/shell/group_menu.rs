@@ -657,7 +657,6 @@ impl StudioApp {
             Item::Align => self.open_tool(Tool::Align, cx),
             Item::Compare => {
                 self.stage_view.scope = super::PlotScope::Marked;
-                self.ensure_compare_loaded(cx);
                 self.invalidate_explore_plots(cx);
             }
             Item::Colors | Item::Channels => {}

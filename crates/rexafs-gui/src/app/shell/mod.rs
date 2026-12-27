@@ -57,6 +57,7 @@ mod structure_depth;
 pub mod structure_view;
 pub mod thumbnails;
 pub mod tools;
+pub(crate) mod unsaved;
 pub(crate) mod updates_view;
 pub(crate) mod wavelet;
 
@@ -751,7 +752,7 @@ impl StudioApp {
             .or_else(|| self.source_dir.as_ref().and_then(|p| p.file_name()))
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.spectrum_label.to_string());
-        if self.assistant_history_revision != self.assistant_history_saved_revision {
+        if self.has_unsaved_work() {
             project.push_str(" •");
         }
         let action = |id: &'static str,

@@ -2799,23 +2799,15 @@ fn removal_exclusions_roundtrip_linked_and_embedded_without_resurrection() {
 
 #[test]
 fn unsaved_changes_follow_content_not_header_or_empty_sessions() {
-    // A fresh window has nothing to save, even with no saved fingerprint.
-    assert!(!ProjectFile::default().has_unsaved_changes(None));
-
     let temp = tempfile::tempdir().unwrap();
     let project = super::copper_example_in(temp.path()).unwrap();
-    // Imported work that was never saved must be offered for saving.
-    assert!(project.has_unsaved_changes(None));
-
-    let saved = project.content_fingerprint();
-    assert!(saved.is_some());
-    assert_eq!(project.clone().content_fingerprint(), saved);
-    assert!(!project.has_unsaved_changes(saved));
+    let saved = project.revision();
+    assert_eq!(project.clone().revision(), saved);
 
     // Saving rewrites the header; that alone is not an edit.
     let mut reheadered = project.clone();
     reheadered.header = None;
-    assert!(!reheadered.has_unsaved_changes(saved));
+    assert_eq!(reheadered.revision(), saved);
 
     // Reading the project's spectra after opening refills the parser
     // diagnostics cache; that is not an edit (#151 follow-up).
@@ -2835,12 +2827,212 @@ fn unsaved_changes_follow_content_not_header_or_empty_sessions() {
             declared_edge: None,
         },
     );
-    assert!(!reread.has_unsaved_changes(saved));
+    assert_eq!(reread.revision(), saved);
 
     let mut edited = project.clone();
     edited.params.energy_offset_ev += 1.0;
-    assert!(edited.has_unsaved_changes(saved));
+    assert_ne!(edited.revision(), saved);
 
     // Emptying a saved project is still a change.
-    assert!(ProjectFile::default().has_unsaved_changes(saved));
+    assert_ne!(ProjectFile::default().revision(), saved);
+}
+
+#[test]
+fn catalog_expansion_uses_the_captured_generation_and_retains_missing_links() {
+    use crate::catalog::{Catalog, FileMeta};
+    let temp = Temp::new();
+    let mut catalog = Catalog::default();
+    let file = |name: &str| FileMeta {
+        dir: temp.0.to_str().unwrap().into(),
+        name: name.into(),
+        size: 0,
+    };
+    catalog.extend(vec![file("second.dat"), file("first.dat")]);
+    let project = ProjectFile {
+        catalog: Some(std::sync::Arc::new(catalog.index_parts())),
+        raw_files: vec![temp.join("first.dat"), temp.join("missing.dat")],
+        ..Default::default()
+    };
+    catalog.extend(vec![file("late.dat")]);
+    let path = temp.join("captured.rxs");
+    save(&path, &project).unwrap();
+    let restored = load(&path).unwrap();
+    let names: Vec<_> = restored
+        .raw_files
+        .iter()
+        .map(|p| p.file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(names, ["first.dat", "missing.dat", "second.dat"]);
+}
+
+#[test]
+fn project_writer_stops_before_crossing_the_size_limit() {
+    let mut writer = LimitedWriter {
+        inner: Vec::new(),
+        remaining: 4,
+    };
+    writer.write_all(b"1234").unwrap();
+    let err = serde_json::to_writer(&mut writer, &true).unwrap_err();
+    assert!(err.to_string().contains("512 MiB"));
+    assert_eq!(writer.inner, b"1234");
+}
+
+fn repeated_fits(temp: &Temp, frames: usize, bytes: &[u8]) -> ProjectFile {
+    use crate::{
+        group_identity::GroupId,
+        live::ExafsRecipe,
+        series_fits::SeriesFitRun,
+        series_measurements::{SeriesDefinition, SeriesFrame},
+    };
+    use std::sync::Arc;
+    let mut project = ProjectFile::default();
+    for name in ["original", "repeated"] {
+        let series = SeriesDefinition {
+            id: GroupId::new_result(),
+            name: name.into(),
+            ordering: "explicit".into(),
+            revision: 3,
+            coordinate: Default::default(),
+            frames: (1..=frames)
+                .map(|sequence| SeriesFrame {
+                    id: GroupId::new_result(),
+                    group: GroupId::new_result(),
+                    label: format!("scan-{sequence}"),
+                    sequence,
+                    coordinate: Some(sequence as f64),
+                    acquired_at: None,
+                })
+                .collect(),
+        };
+        let model = ExafsRecipe {
+            name: name.into(),
+            paths: vec![(FitPathSpec::blank(temp.join(name)), bytes.to_vec().into())],
+            variables: vec![],
+            ranges: Default::default(),
+        };
+        let mut run = SeriesFitRun::new(series, model, &[]);
+        Arc::make_mut(&mut run.rows[2].settings)
+            .set_energy_offset(1.25)
+            .unwrap();
+        run.rows[0].input_revision = Some("recorded revision".into());
+        run.rows[1].reason = Some("unchanged diagnostic".into());
+        run.finish(true);
+        project.series_measurements.fit_runs.push(Arc::new(run));
+    }
+    project
+}
+
+#[test]
+fn fit_only_archives_share_verified_paths_and_read_prototype_rows() {
+    use std::sync::Arc;
+    let temp = Temp::new();
+    let path = temp.join("fits.rxs");
+    let bytes = vec![0, 1, 0xff, b'\r', b'\n'];
+    let project = repeated_fits(&temp, 3, &bytes);
+    save(&path, &project).unwrap();
+    let mut json = json_file(&path);
+    let archive = &mut json["series_measurements"];
+    assert_eq!(archive["frozen_feff"].as_object().unwrap().len(), 1);
+    assert_eq!(
+        archive["fit_runs"][0]["rows"]["settings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        serde_json::to_value(&loaded.series_measurements).unwrap(),
+        serde_json::to_value(&project.series_measurements).unwrap()
+    );
+    let runs = &loaded.series_measurements.fit_runs;
+    assert!(std::ptr::eq(
+        runs[0].model.paths[0].1.as_bytes().unwrap(),
+        runs[1].model.paths[0].1.as_bytes().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        &runs[0].rows[0].settings,
+        &runs[0].rows[1].settings
+    ));
+    let mut damaged = json.clone();
+    damaged["series_measurements"]["frozen_feff"][storage::digest(&bytes)] = json!("AA==");
+    assert!(
+        parse(&damaged.to_string())
+            .err()
+            .unwrap()
+            .contains("integrity")
+    );
+    let mut damaged = json.clone();
+    damaged["series_measurements"]["fit_runs"][0]["rows"]["values"][0]["settings"] = json!(99);
+    assert!(
+        parse(&damaged.to_string())
+            .err()
+            .unwrap()
+            .contains("settings reference")
+    );
+    json["series_measurements"]
+        .as_object_mut()
+        .unwrap()
+        .remove("frozen_feff");
+    assert!(
+        parse(&json.to_string())
+            .err()
+            .unwrap()
+            .contains("Missing frozen")
+    );
+    // Prototype archives had an inline settings object and byte array.
+    for (wire, run) in json["series_measurements"]["fit_runs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(&project.series_measurements.fit_runs)
+    {
+        wire["rows"] = serde_json::to_value(&run.rows).unwrap();
+        wire["model"]["paths"][0][1] = json!(bytes);
+    }
+    let prototype = parse(&json.to_string()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&prototype.series_measurements).unwrap(),
+        serde_json::to_value(&loaded.series_measurements).unwrap()
+    );
+    assert!(Arc::ptr_eq(
+        &prototype.series_measurements.fit_runs[0].rows[0].settings,
+        &prototype.series_measurements.fit_runs[0].rows[1].settings
+    ));
+}
+
+/// The repeated models use a deterministic 1 MiB byte fixture. Cancelled
+/// rows isolate storage costs from numerical fitting and result artifacts.
+#[test]
+#[ignore = "project storage qualification for two 10,000-frame fit runs"]
+fn repeated_fit_project_storage() {
+    let temp = Temp::new();
+    let path = temp.join("fits.rxs");
+    let bytes: Vec<u8> = (0..1024 * 1024).map(|i| i as u8).collect();
+    let project = repeated_fits(&temp, 10_000, &bytes);
+    let start = std::time::Instant::now();
+    save(&path, &project).unwrap();
+    let save = start.elapsed();
+    drop(project);
+    let start = std::time::Instant::now();
+    let loaded = load(&path).unwrap();
+    let load = start.elapsed();
+    let runs = loaded.series_measurements.fit_runs;
+    assert_eq!(runs.len(), 2);
+    for run in &runs {
+        assert_eq!(run.rows.len(), 10_000);
+        assert_eq!(run.model.paths[0].1.as_bytes().unwrap(), bytes);
+        assert!(std::sync::Arc::ptr_eq(
+            &run.rows[0].settings,
+            &run.rows[9999].settings
+        ));
+    }
+    assert!(std::ptr::eq(
+        runs[0].model.paths[0].1.as_bytes().unwrap(),
+        runs[1].model.paths[0].1.as_bytes().unwrap()
+    ));
+    eprintln!(
+        "two 10,000-row cancelled fit runs, same 1 MiB path, save {save:?}, load {load:?}, {} bytes",
+        std::fs::metadata(&path).unwrap().len()
+    );
 }

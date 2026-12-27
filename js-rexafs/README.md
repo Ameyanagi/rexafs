@@ -174,6 +174,9 @@ npm pack
 # npm install /path/to/rexafs/js-rexafs/rexafs-0.2.5.tgz
 ```
 
+In the unreleased checkout, packing checks that both engines match the latest
+build and its Rust sources. Rebuild after changing the sources or generated files.
+
 The package includes Node/browser Wasm and declarations. Filesystem reading,
 EXAFS fitting, groups, structure downloads and FEFF execution remain Rust/desktop
 APIs. ILPBkg remains unimplemented. The `MBack` API below adds full (since 0.2.10)
@@ -196,6 +199,13 @@ not included in the published 0.2.5 packages.
 Larix 1.0 session import is available in the shared reader since 0.2.6, including
 stored absorption, complex saved arrays and inert session metadata. See the
 [Larix import guide](../doc/larix-import.md).
+
+In the unreleased checkout, use `measurement.preview()` to inspect column names,
+units, mappings, original row counts and the first three samples per vector.
+Headers and metadata values are limited to 32 KiB each. Use
+`measurement.diagnostics(scan)` for the format and warnings. Neither operation
+changes the stored input. Use `measurement.document` for a full copy and
+`measurement.arrays()` for independent typed arrays of the converted data.
 
 Column selections accept exact, case-sensitive names as well as zero-based indices.
 For QAS data, use `measurement.arrays({energy: "energy", i0: "i0", it: "it"})`

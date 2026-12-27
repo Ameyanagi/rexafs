@@ -1,8 +1,11 @@
+import { engineIdentity, sourceIdentity } from "./engine-identity.mjs";
 import { spawnSync } from "node:child_process";
 import { copyFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const pkg = fileURLToPath(new URL("./", import.meta.url));
+rmSync(`${pkg}dist/engine.json`, { force: true });
+const source = sourceIdentity();
 for (const [target, directory] of [["web", "web"], ["nodejs", "node"]]) {
   const result = spawnSync(process.env.REXAFS_WASM_PACK ?? "wasm-pack", ["build", "crates/rexafs-wasm", "--target", target,
     "--out-dir", `${pkg}dist/${directory}`, "--release", "--", "--locked"], { cwd: root, stdio: "inherit" });
@@ -14,3 +17,4 @@ for (const [target, directory] of [["web", "web"], ["nodejs", "node"]]) {
 writeFileSync(`${pkg}dist/node/package.json`, '{"type":"commonjs"}\n');
 writeFileSync(`${pkg}dist/web/package.json`, '{"type":"module"}\n');
 for (const license of ["LICENSE-MIT", "LICENSE-APACHE"]) copyFileSync(`${root}${license}`, `${pkg}${license}`);
+writeFileSync(`${pkg}dist/engine.json`, JSON.stringify({ source, engines: engineIdentity() }) + "\n");

@@ -55,6 +55,10 @@ pub(crate) struct WaveletState {
     advanced: bool,
 }
 impl WaveletState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.busy
+    }
     /// Hide this view without discarding its map, region or running calculation.
     pub fn hide(&mut self) {
         self.open = false;

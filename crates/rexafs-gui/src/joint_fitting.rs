@@ -572,6 +572,62 @@ mod tests {
         assert_eq!(second.r_factor, result.r_factor);
     }
     #[test]
+    fn joint_fit_uses_each_prepared_grid_and_the_entire_r_interval() {
+        let (config, paths, vars) = fixture();
+        let ranges = FitRanges {
+            kmin: 2.,
+            kmax: 12.,
+            rmin: 8.,
+            rmax: 12.,
+            noise: true,
+            ..Default::default()
+        }
+        .resolved(Some(2.));
+        let prepared = prepare(&config, &paths, &vars).unwrap();
+        let data: Vec<_> = prepared
+            .paths
+            .iter()
+            .zip([241, 481])
+            .map(|(paths, n)| {
+                let models = paths
+                    .iter()
+                    .map(|p| crate::fitting::path_model(p).unwrap())
+                    .collect::<Vec<_>>();
+                let k = DVector::from_iterator(n, (0..n).map(|i| 12. * i as f64 / (n - 1) as f64));
+                let chi = fitting::ff2chi(&models, &prepared.vars, &k).unwrap().chi;
+                (k, chi)
+            })
+            .collect();
+        let (fit, _) = run(&config, &data, &paths, &vars, &ranges).unwrap();
+        let mut count = 0;
+        for (dataset, step) in fit.datasets.iter().zip([0.05, 0.025]) {
+            let rstep = std::f64::consts::PI / (2048. * step);
+            let bins = (12. / rstep).floor() as usize + 1 - (8. / rstep).ceil() as usize;
+            assert_eq!(dataset.n_data, 2 * bins);
+            assert_eq!(dataset.n_idp, ranges.n_idp());
+            assert_eq!(dataset.q[1], step);
+            assert_eq!(dataset.r[1], rstep);
+            assert_eq!(
+                dataset.r[dataset.r.len() - 1],
+                (12. / rstep).floor() * rstep
+            );
+            let weights = &dataset.kweight_results[0];
+            let expected = fitting::transform::epsilon_r_for_kweight(
+                &fitting::FeffFitTransform {
+                    kstep: Some(step),
+                    ..ranges.transform()
+                },
+                2.,
+                weights.epsilon_k,
+            );
+            assert_eq!(weights.epsilon_r, expected);
+            count += 2 * bins;
+        }
+        assert_eq!(fit.n_idp, 2. * ranges.n_idp());
+        assert_eq!(fit.n_data, count);
+    }
+
+    #[test]
     fn scopes_reject_ambiguous_constraints_missing_paths_and_duplicates() {
         let (mut config, paths, mut vars) = fixture();
         vars[0].expr = Some("0.8+dr".into());

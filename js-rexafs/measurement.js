@@ -1,3 +1,7 @@
+function checkScan(scan) {
+  if (!Number.isSafeInteger(scan) || scan < 0 || scan > 0xffff_ffff) throw new RangeError("Scan must be an integer from 0 through 4294967295");
+}
+
 /** Bind the shared Rust reader; all parsing and detector arithmetic stay in Rust. */
 export function bindMeasurement(core, ready = () => true) {
   return class Measurement {
@@ -13,6 +17,15 @@ export function bindMeasurement(core, ready = () => true) {
       return this.#inner;
     }
     get document() { return JSON.parse(this.#native().document_json()); }
+    preview() {
+      const [document, rowCounts] = JSON.parse(this.#native().preview_json());
+      return { document, rowCounts };
+    }
+    diagnostics(scan = 0) {
+      checkScan(scan);
+      const [format, shared, local] = JSON.parse(this.#native().diagnostics_json(scan));
+      return { format, warnings: [...shared, ...local] };
+    }
     arrays(scan = 0, mapping) {
       if (typeof scan === "object" && scan !== null && !Array.isArray(scan)) {
         if (mapping !== undefined) throw new TypeError("Use options or a positional mapping, not both");
@@ -41,9 +54,9 @@ export function bindMeasurement(core, ready = () => true) {
             energy: energy_unit === undefined ? undefined : { kind: energy_unit.toLowerCase() } };
         }
       }
-      if (!Number.isSafeInteger(scan) || scan < 0 || scan > 0xffff_ffff) throw new RangeError("Scan must be an integer from 0 through 4294967295");
-      const [energy, mu] = JSON.parse(this.#native().arrays_json(scan, mapping === undefined ? undefined : JSON.stringify(mapping)));
-      return { energy: Float64Array.from(energy), mu: Float64Array.from(mu) };
+      checkScan(scan);
+      const [energy, mu] = this.#native().arrays(scan, mapping === undefined ? undefined : JSON.stringify(mapping));
+      return { energy, mu };
     }
     select_datasets(paths) {
       if (!Array.isArray(paths) || paths.some(p => typeof p !== "string")) throw new TypeError("Dataset paths must be an array of strings");

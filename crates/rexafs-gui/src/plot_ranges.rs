@@ -5,18 +5,21 @@
 //! are resolved again after data changes. These limits never trim source data
 //! or change normalization, transform or fitting ranges.
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
-    App, AppContext, Bounds, Context, Entity, Global, IntoElement, KeyDownEvent, ParentElement,
-    Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div,
-    prelude::*, px, size,
+    App, AppContext, Bounds, Context, Entity, Focusable, Global, IntoElement, KeyDownEvent,
+    ParentElement, Render, Styled, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, size,
 };
 use ruviz::core::{InteractiveChangeRevision, InteractivePlotSession, ViewportPoint, ViewportRect};
 use ruviz_gpui::{GpuiContextMenuConfig, GpuiContextMenuItem, IntoPlotSession, RuvizPlot};
 
-use crate::{theme::Theme, widgets::text_input::TextInput};
+use crate::{
+    theme::Theme,
+    widgets::text_input::{Commit, NextField, PrevField, TextInput},
+};
 
 /// Optional numeric endpoints, in the same units as the displayed axes.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -132,22 +135,48 @@ fn apply_ranges(
     for (_, state) in &views {
         constrained_plot(&state.borrow().natural, limits)?;
     }
+    // GPUI can dispatch the view observer as soon as an update completes.
+    // Publish the validated limits first so it cannot restore the old range.
+    config.borrow_mut().limits = limits;
     for (plot, state) in views {
         plot.update(cx, |plot, cx| {
             state.borrow_mut().refresh(plot, limits, true, cx)
         })?;
     }
-    let mut config = config.borrow_mut();
-    config.limits = limits;
     config
+        .borrow_mut()
         .views
         .retain(|(plot, state)| plot.upgrade().is_some() && state.strong_count() > 0);
     Ok(())
 }
 
+/// Keep recently used limits across view switches. A live view or an open
+/// editor holds its own reference, so eviction cannot detach its replacement.
+const RANGE_HISTORY: usize = 128;
+
 #[derive(Default)]
-struct RangeRegistry(BTreeMap<String, Rc<RefCell<RangeConfig>>>);
+struct RangeRegistry(VecDeque<(String, Rc<RefCell<RangeConfig>>)>);
 impl Global for RangeRegistry {}
+
+impl RangeRegistry {
+    fn config(&mut self, key: String) -> Rc<RefCell<RangeConfig>> {
+        let config = self
+            .0
+            .iter()
+            .position(|(k, _)| k == &key)
+            .and_then(|index| self.0.remove(index))
+            .map(|(_, config)| config)
+            .unwrap_or_default();
+        while self.0.len() >= RANGE_HISTORY {
+            let Some(i) = self.0.iter().position(|(_, c)| Rc::strong_count(c) == 1) else {
+                break;
+            };
+            self.0.remove(i);
+        }
+        self.0.push_back((key, config.clone()));
+        config
+    }
+}
 
 /// Builder that adds an Axis range context-menu command without changing plot
 /// pointer events, export, zoom or pan. A range key retains limits when a Live
@@ -179,11 +208,7 @@ impl<P: IntoPlotSession + 'static> Builder<P> {
 
     pub(crate) fn build<V: 'static>(self, cx: &mut Context<V>) -> Entity<RuvizPlot> {
         let limits = if let Some(key) = self.1 {
-            cx.default_global::<RangeRegistry>()
-                .0
-                .entry(key)
-                .or_default()
-                .clone()
+            cx.default_global::<RangeRegistry>().config(key)
         } else {
             Rc::default()
         };
@@ -334,10 +359,16 @@ fn constrained_plot(
     limits: Limits,
 ) -> Result<ruviz::prelude::Plot, String> {
     let mut plot = source.prepared_plot().plot().clone();
-    // Constructing a session resolves current observable arrays without drawing
-    // a second image. This also avoids inheriting an old pan/zoom viewport.
-    let natural = plot.clone().into_plot_session();
-    let bounds = limits.bounds(&natural)?;
+    if limits == Limits::default() {
+        return Ok(plot);
+    }
+    // A static session already has natural base bounds independent of pan and
+    // zoom. Reactive arrays may have changed since the last rendered frame.
+    let bounds = if plot.is_reactive() {
+        limits.bounds(&plot.clone().into_plot_session())?
+    } else {
+        limits.bounds(source)?
+    };
     if limits.x != [None; 2] {
         plot = plot.xlim(bounds.min.x, bounds.max.x);
     }
@@ -397,6 +428,7 @@ fn open_editor(plot: Entity<RuvizPlot>, limits: Rc<RefCell<RangeConfig>>, cx: &m
                         field
                     })
                 });
+                fields[0].focus_handle(cx).focus(window, cx);
                 Editor {
                     limits,
                     fields,
@@ -441,6 +473,7 @@ fn button(
         .rounded_md()
         .border_1()
         .border_color(theme.border)
+        .focus(|d| d.border_color(theme.text))
         .cursor_pointer()
         .bg(if primary { theme.accent } else { theme.raised })
         .text_color(if primary { theme.bg } else { theme.text })
@@ -460,13 +493,14 @@ impl Render for Editor {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .on_key_down(cx.listener(|editor, event: &KeyDownEvent, window, cx| {
+                .on_action(|_: &NextField, window, cx| window.focus_next(cx))
+                .on_action(|_: &PrevField, window, cx| window.focus_prev(cx))
+                .on_key_down(|event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
                         window.remove_window();
-                    } else if event.keystroke.key == "enter" {
-                        editor.apply(window, cx);
                     }
-                }))
+                })
                 .child(
                     div()
                         .text_color(t.text_muted)
@@ -485,6 +519,17 @@ impl Render for Editor {
                         .flex()
                         .items_center()
                         .gap_3()
+                        // Only input rows capture Enter. Buttons activate through
+                        // GPUI's own Return/Space handling on key release.
+                        .capture_action(cx.listener(move |editor, _: &Commit, window, cx| {
+                            if editor.fields[i..i + 2].iter().any(|field| {
+                                field.focus_handle(cx).is_focused(window)
+                                    && !field.read(cx).is_composing()
+                            }) {
+                                cx.stop_propagation();
+                                editor.apply(window, cx);
+                            }
+                        }))
                         .child(div().w(px(24.)).child(label))
                         .child(div().flex_1().min_w_0().child(self.fields[i].clone()))
                         .child(div().flex_1().min_w_0().child(self.fields[i + 1].clone()))
@@ -527,6 +572,42 @@ impl Render for Editor {
 mod tests {
     use super::*;
     use ruviz::prelude::Plot;
+
+    #[test]
+    fn range_history_keeps_open_editors_and_recent_views_across_replacements() {
+        let mut registry = RangeRegistry::default();
+        let editor = registry.config("editing".into());
+        editor.borrow_mut().limits = Limits::parse(["", "", "0", ""]).unwrap();
+        let expired = Rc::downgrade(&registry.config("expired".into()));
+        for i in 0..RANGE_HISTORY * 2 {
+            registry.config(i.to_string());
+        }
+        assert_eq!(registry.0.len(), RANGE_HISTORY);
+        assert!(expired.upgrade().is_none());
+        let replacement = registry.config("editing".into());
+        assert!(Rc::ptr_eq(&editor, &replacement));
+        assert_eq!(replacement.borrow().limits.y[0], Some(0.));
+        replacement.borrow_mut().limits = Limits::default();
+        assert_eq!(editor.borrow().limits, Limits::default());
+    }
+
+    #[test]
+    fn static_auto_endpoints_ignore_manual_zoom() {
+        let session = Plot::new().line(&[1., 2.], &[1., 8.]).into_plot_session();
+        let original = session.view_bounds_snapshot().base_bounds;
+        assert!(session.restore_visible_bounds(ViewportRect {
+            min: ViewportPoint::new(1.2, 3.),
+            max: ViewportPoint::new(1.8, 4.),
+        }));
+        let limits = Limits::parse(["", "", "0", ""]).unwrap();
+        let displayed = constrained_plot(&session, limits)
+            .unwrap()
+            .into_plot_session();
+        assert_eq!(
+            displayed.view_bounds_snapshot().base_bounds.max.y,
+            original.max.y
+        );
+    }
 
     #[test]
     fn mixed_limits_follow_new_data_and_preserve_zero() {

@@ -766,7 +766,7 @@ fn cu_exafs_outputs_freeze_paths_recover_and_embed_without_refitting() {
     spec.sigma2 = "ss".into();
     config.exafs = Some(ExafsRecipe {
         name: "Cu first-shell test".into(),
-        paths: vec![(spec, std::fs::read(&path).unwrap())],
+        paths: vec![(spec, std::fs::read(&path).unwrap().into())],
         variables: [
             ("amp", 0.9, Some(0.5), Some(1.5)),
             ("e0", 0., None, None),
@@ -822,6 +822,32 @@ fn cu_exafs_outputs_freeze_paths_recover_and_embed_without_refitting() {
     let updated = build_exafs(&engine.store, &second, true, &cancel).unwrap();
     assert_eq!(updated[0].group, rows[0].group);
     assert_ne!(updated[0].key, rows[0].key);
+    // An index read can fail after earlier rows were already processed.
+    // A retry must still publish both results, once each, without refitting.
+    let index = engine
+        .store
+        .directory
+        .join(format!("exafs-{}.json", updated[0].key));
+    let original = std::fs::read(&index).unwrap();
+    std::fs::write(&index, b"incomplete").unwrap();
+    let mut retry = super::exafs::ExafsTracker::default();
+    let both = [first[0].clone(), second[0].clone()];
+    assert!(retry.update(&engine.store, &both, true, &cancel).is_err());
+    std::fs::write(&index, original).unwrap();
+    let restored = retry.update(&engine.store, &[], true, &cancel).unwrap();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[0].key, rows[0].key);
+    assert_eq!(restored[1].key, updated[0].key);
+    let stats = retry.stats;
+    assert_eq!(stats.fits_computed, 0);
+    assert!(
+        retry
+            .update(&engine.store, &[], true, &cancel)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(retry.stats, stats);
+
     let again = read_exafs(&updated[0]).unwrap().result.unwrap();
     assert!((again.r_factor - result.r_factor).abs() < 1e-8);
     let mut session = engine.store.session();
@@ -863,4 +889,365 @@ fn cu_exafs_outputs_freeze_paths_recover_and_embed_without_refitting() {
         Some(&session.exafs[1].source),
         restored.derived[0].source.as_ref()
     );
+}
+
+#[test]
+fn idle_exafs_polls_after_recovery_do_not_replay_history() {
+    use crate::fitting::{FitPathSpec, FitRanges, FitVarSpec};
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("input");
+    std::fs::create_dir(&folder).unwrap();
+    let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../rexafs/tests");
+    let bytes =
+        std::fs::read(core.join("fixtures/analysis/cu-mixtures/standards/cufoil_abs.xdi")).unwrap();
+    let document = rexafs::io::parse_measurement(&bytes).unwrap();
+    let scan = &document.scans[0];
+    let mut cfg = config(&folder);
+    cfg.schema = 3;
+    cfg.merge = LiveMerge::Individual;
+    cfg.layouts = vec![ScanLayout::capture_channel(&document, scan, &scan.signals[0]).unwrap()];
+    cfg.definition.measurement = MetricMeasurement::mean(-20.0..=30.0).flat();
+    let path = tmp.path().join("feffcu01.dat");
+    std::fs::copy(core.join("testfiles/feffcu01.dat"), &path).unwrap();
+    let mut spec = FitPathSpec::blank(path.clone());
+    spec.enabled = true;
+    spec.s02 = "amp".into();
+    spec.e0 = "e0".into();
+    spec.deltar = "dr".into();
+    spec.sigma2 = "ss".into();
+    cfg.exafs = Some(ExafsRecipe {
+        name: "Cu idle test".into(),
+        paths: vec![(spec, std::fs::read(&path).unwrap().into())],
+        variables: [
+            ("amp", 0.9, Some(0.5), Some(1.5)),
+            ("e0", 0., None, None),
+            ("dr", 0., Some(-0.3), Some(0.3)),
+            ("ss", 0.003, Some(0.), None),
+        ]
+        .into_iter()
+        .map(|(name, value, min, max)| FitVarSpec {
+            name: name.into(),
+            value,
+            vary: true,
+            min,
+            max,
+            expr: None,
+        })
+        .collect(),
+        ranges: FitRanges::default(),
+    });
+    let cache = tmp.path().join("cache");
+    let mut engine =
+        LiveEngine::open(LiveStore::create(&cache, cfg, BTreeMap::new()).unwrap()).unwrap();
+    let directory = engine.store.directory.clone();
+    std::fs::write(folder.join("one.xdi"), &bytes).unwrap();
+    let now = Instant::now();
+    assert_eq!(tick(&mut engine, now).len(), 1);
+    let cancel = AtomicBool::new(false);
+    let first_rows = engine.update_exafs(&[], true, &cancel).unwrap();
+    assert_eq!(first_rows.len(), 1);
+
+    // Add 99 already-indexed synthetic historical records (100 total).
+    let template = engine.store.records().unwrap().remove(0);
+    for i in 1..100 {
+        let mut rec = template.clone();
+        rec.key = format!("copy-{i}");
+        rec.source = folder.join(format!("copy-{i}.xdi"));
+        let group = &mut rec.frames[0].group;
+        let id = GroupId::new_result();
+        group.group_id = Some(id.clone());
+        let mut row = first_rows[0].clone();
+        row.key =
+            digest(&serde_json::to_vec(&(&engine.store.config.id, &id, &row.source)).unwrap());
+        row.group = id;
+        std::fs::write(
+            engine
+                .store
+                .directory
+                .join(format!("exafs-{}.json", row.key)),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .unwrap();
+        engine.store.commit(&rec).unwrap();
+    }
+    drop(engine);
+
+    // Recover from disk once, then run ten idle passes: zero historical reads.
+    let mut restored = LiveEngine::open(LiveStore::open(&directory).unwrap()).unwrap();
+    let recovered = restored.recover_exafs(&[], &cancel).unwrap();
+    assert_eq!(recovered.len(), 100);
+    assert!(!restored.has_pending_exafs());
+    let after_recovery = restored.exafs_stats();
+    assert_eq!(after_recovery.record_reads, 100);
+    assert_eq!(after_recovery.index_reads, 100);
+    assert_eq!(after_recovery.fits_computed, 0);
+
+    for i in 0..10 {
+        let polled = restored
+            .poll(now + Duration::from_secs(i + 1), 16, &cancel)
+            .unwrap();
+        assert!(polled.is_empty());
+        assert!(restored.update_averages(false, &cancel).unwrap().is_none());
+        let rows = restored.update_exafs(&[], true, &cancel).unwrap();
+        assert!(rows.is_empty());
+    }
+    assert_eq!(restored.exafs_stats(), after_recovery);
+
+    // Commit one unfitted record before restart to verify unresolved recovery & retry.
+    let mut pending_rec = template.clone();
+    pending_rec.key = "unfitted-101".into();
+    pending_rec.source = folder.join("unfitted-101.xdi");
+    let pending_id = GroupId::new_result();
+    pending_rec.frames[0].group.group_id = Some(pending_id.clone());
+    restored.store.commit(&pending_rec).unwrap();
+    drop(restored);
+
+    let mut reopened = LiveEngine::open(LiveStore::open(&directory).unwrap()).unwrap();
+    let recovered = reopened.recover_exafs(&[], &cancel).unwrap();
+    assert_eq!(recovered.len(), 100);
+    assert!(reopened.has_pending_exafs());
+    let stats_before_cancel = reopened.exafs_stats();
+    assert!(
+        reopened
+            .update_exafs(&[], true, &AtomicBool::new(true))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(reopened.has_pending_exafs());
+
+    let fitted = reopened.update_exafs(&[], true, &cancel).unwrap();
+    assert_eq!(fitted.len(), 1);
+    assert_eq!(fitted[0].group, pending_id);
+    assert!(!reopened.has_pending_exafs());
+    let stats_after_fit = reopened.exafs_stats();
+    assert_eq!(
+        stats_after_fit.record_reads,
+        stats_before_cancel.record_reads
+    );
+    assert_eq!(stats_after_fit.index_reads, stats_before_cancel.index_reads);
+    assert_eq!(stats_after_fit.fits_computed, 1);
+
+    for _ in 0..10 {
+        assert!(
+            reopened
+                .update_exafs(&[], true, &cancel)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    assert_eq!(reopened.exafs_stats(), stats_after_fit);
+}
+
+fn grid_spectrum(energies: &[f64], values: &[f64]) -> String {
+    let mut text =
+        "# XDI/1.0 synthetic\n# Column.1: energy eV\n# Column.2: mu\n# ///\n# ----\n# energy mu\n"
+            .to_owned();
+    for (e, m) in energies.iter().zip(values) {
+        text.push_str(&format!("{e:.6} {m:.10}\n"));
+    }
+    text
+}
+
+fn assert_averages_match_full_rebuild(engine: &LiveEngine, incremental: &[LiveAverage]) {
+    let cancel = AtomicBool::new(false);
+    let expected = build_averages(&engine.store, &cancel).unwrap();
+    fn by_key(list: &[LiveAverage]) -> BTreeMap<(&str, usize), &LiveAverage> {
+        list.iter()
+            .map(|a| ((a.channel.as_str(), a.batch), a))
+            .collect()
+    }
+    let inc_map = by_key(incremental);
+    let exp_map = by_key(&expected);
+    assert_eq!(inc_map.len(), exp_map.len());
+    for (key, exp) in exp_map {
+        let inc = inc_map[&key];
+        assert_eq!(inc.count, exp.count);
+        match (&inc.group, &exp.group) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a.group_id, b.group_id);
+                assert_eq!(a.source, b.source);
+                assert_eq!(a.label, b.label);
+                let raw_a = a.raw(a.params.as_ref().unwrap()).unwrap();
+                let raw_b = b.raw(b.params.as_ref().unwrap()).unwrap();
+                assert_eq!(raw_a.0, raw_b.0);
+                assert_eq!(raw_a.1, raw_b.1);
+            }
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            (a, b) => panic!("mismatch for {key:?}: {:?} vs {:?}", a.is_ok(), b.is_ok()),
+        }
+    }
+}
+
+#[test]
+fn incremental_averages_scale_linearly_and_match_full_rebuild_across_grids_rewrites_and_recovery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("input");
+    std::fs::create_dir(&folder).unwrap();
+    let mut cfg = config(&folder);
+    cfg.merge = LiveMerge::Running;
+    let cache = tmp.path().join("cache");
+    let mut engine =
+        LiveEngine::open(LiveStore::create(&cache, cfg, BTreeMap::new()).unwrap()).unwrap();
+    let directory = engine.store.directory.clone();
+    let cancel = AtomicBool::new(false);
+    let now = Instant::now();
+
+    // 25 sequential scans with different grids and shrinking overlap.
+    for i in 0..25usize {
+        let start = 7100.0 + 0.04 * i as f64;
+        let step = 0.25 + 0.05 * (i % 3) as f64;
+        let energies: Vec<f64> = (0..30)
+            .map(|k| start + step * k as f64)
+            .filter(|&e| e <= 7112.0 - 0.04 * i as f64)
+            .collect();
+        let values: Vec<f64> = energies
+            .iter()
+            .map(|&e| 1.0 + 0.01 * (e - 7100.0) + 0.2 * i as f64)
+            .collect();
+        std::fs::write(
+            folder.join(format!("scan-{i:02}.xdi")),
+            grid_spectrum(&energies, &values),
+        )
+        .unwrap();
+        assert_eq!(
+            tick(&mut engine, now + Duration::from_secs(i as u64)).len(),
+            1
+        );
+        let update = engine.update_averages(false, &cancel).unwrap().unwrap();
+        assert_eq!(update.changed.len(), 1);
+        assert_averages_match_full_rebuild(&engine, &update.outputs);
+    }
+    assert_eq!(engine.average_stats().contributor_reads, 25);
+    assert_eq!(engine.average_stats().group_rebuilds, 0);
+
+    // Idle passes perform zero contributor reads.
+    for _ in 0..5 {
+        assert!(engine.update_averages(false, &cancel).unwrap().is_none());
+    }
+    assert_eq!(engine.average_stats().contributor_reads, 25);
+
+    // Disjoint grid shrinks overlap to empty -> error, then rewrite fixes it.
+    let bad_path = folder.join("scan-bad.xdi");
+    std::fs::write(
+        &bad_path,
+        grid_spectrum(&[7300.0, 7301.0, 7302.0], &[1., 2., 3.]),
+    )
+    .unwrap();
+    assert_eq!(tick(&mut engine, now + Duration::from_secs(30)).len(), 1);
+    let errored = engine.update_averages(false, &cancel).unwrap().unwrap();
+    assert!(errored.outputs[0].group.is_err());
+    assert_averages_match_full_rebuild(&engine, &errored.outputs);
+    let reads_after_err = engine.average_stats().contributor_reads;
+    assert!(engine.update_averages(false, &cancel).unwrap().is_none());
+    assert_eq!(engine.average_stats().contributor_reads, reads_after_err);
+
+    std::fs::write(
+        &bad_path,
+        grid_spectrum(&[7100.5, 7104.0, 7108.0, 7111.5], &[2., 3., 4., 5.]),
+    )
+    .unwrap();
+    assert_eq!(tick(&mut engine, now + Duration::from_secs(31)).len(), 1);
+    let fixed = engine.update_averages(false, &cancel).unwrap().unwrap();
+    assert!(fixed.outputs[0].group.is_ok());
+    assert_averages_match_full_rebuild(&engine, &fixed.outputs);
+
+    // Rewrite the very first scan onto a different energy grid.
+    std::fs::write(
+        folder.join("scan-00.xdi"),
+        grid_spectrum(
+            &[7100.2, 7102.2, 7104.2, 7106.2, 7108.2, 7110.2],
+            &[5., 6., 7., 8., 9., 10.],
+        ),
+    )
+    .unwrap();
+    assert_eq!(tick(&mut engine, now + Duration::from_secs(32)).len(), 1);
+    let rewritten = engine.update_averages(false, &cancel).unwrap().unwrap();
+    assert_averages_match_full_rebuild(&engine, &rewritten.outputs);
+
+    // Recovery replays from the ledger and subsequent appends read only 1 scan.
+    drop(engine);
+    let mut restored = LiveEngine::open(LiveStore::open(&directory).unwrap()).unwrap();
+    let recovered = restored.recover_averages(&cancel).unwrap();
+    assert_averages_match_full_rebuild(&restored, &recovered);
+    let reads_after_recovery = restored.average_stats().contributor_reads;
+    assert_eq!(reads_after_recovery, 26);
+
+    std::fs::write(
+        folder.join("scan-after-recovery.xdi"),
+        grid_spectrum(&[7100.0, 7105.0, 7111.0], &[3., 4., 5.]),
+    )
+    .unwrap();
+    // On reopen every locator needs two quiet observations, including
+    // previously committed scans. Give each pass room for all 27 files.
+    let start = now + Duration::from_secs(35);
+    assert!(restored.poll(start, 27, &cancel).unwrap().is_empty());
+    let records = restored
+        .poll(start + Duration::from_millis(2), 27, &cancel)
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].source, folder.join("scan-after-recovery.xdi"));
+    let appended = restored.update_averages(false, &cancel).unwrap().unwrap();
+    assert_eq!(
+        restored.average_stats().contributor_reads,
+        reads_after_recovery + 1
+    );
+    assert_averages_match_full_rebuild(&restored, &appended.outputs);
+}
+
+#[test]
+fn batched_rewrite_rebuilds_only_affected_batch_and_baseline_transaction_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("input");
+    std::fs::create_dir(&folder).unwrap();
+    let baseline: BTreeMap<PathBuf, String> = (0..100)
+        .map(|i| {
+            (
+                folder.join(format!("existing-{i:03}.xdi")),
+                format!("rev-{i}"),
+            )
+        })
+        .collect();
+    let mut cfg = config(&folder);
+    cfg.merge = LiveMerge::Batches { scans: 2 };
+    let store = LiveStore::create(&tmp.path().join("cache"), cfg, baseline.clone()).unwrap();
+    let directory = store.directory.clone();
+    assert_eq!(store.baseline().unwrap(), baseline);
+    let mut engine = LiveEngine::open(store).unwrap();
+    let cancel = AtomicBool::new(false);
+    let now = Instant::now();
+
+    for (i, name) in ["a.xdi", "b.xdi", "c.xdi", "d.xdi"].into_iter().enumerate() {
+        std::fs::write(folder.join(name), spectrum(i as f64 + 1.)).unwrap();
+        assert_eq!(
+            tick(&mut engine, now + Duration::from_secs(i as u64)).len(),
+            1
+        );
+        let update = engine.update_averages(false, &cancel).unwrap().unwrap();
+        assert_eq!(update.changed.len(), 1);
+    }
+    assert_eq!(engine.average_stats().contributor_reads, 4);
+    assert_eq!(engine.average_stats().group_rebuilds, 0);
+
+    // Rewriting a.xdi affects only batch 0 (2 contributors); batch 1 must not be re-read.
+    std::fs::write(folder.join("a.xdi"), spectrum(10.)).unwrap();
+    assert_eq!(tick(&mut engine, now + Duration::from_secs(10)).len(), 1);
+    let update = engine.update_averages(false, &cancel).unwrap().unwrap();
+    assert_eq!(update.changed.len(), 1);
+    assert_eq!(update.changed[0].batch, 0);
+    assert_eq!(engine.average_stats().group_rebuilds, 1);
+    assert_eq!(engine.average_stats().contributor_reads, 6);
+
+    let full = build_averages(&engine.store, &cancel).unwrap();
+    assert_eq!(full.len(), 2);
+    let inc_b0 = update.changed[0].group.as_ref().unwrap();
+    let exp_b0 = full[0].group.as_ref().unwrap();
+    assert_eq!(inc_b0.source, exp_b0.source);
+    assert_eq!(
+        inc_b0.raw(inc_b0.params.as_ref().unwrap()).unwrap(),
+        exp_b0.raw(exp_b0.params.as_ref().unwrap()).unwrap()
+    );
+
+    drop(engine);
+    let reopened = LiveStore::open(&directory).unwrap();
+    assert_eq!(reopened.baseline().unwrap(), baseline);
 }

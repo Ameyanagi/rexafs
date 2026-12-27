@@ -14,8 +14,11 @@ limitations before these changes.
 
 ## Start a session
 
-1. Open **Series → Live…**, choose the acquisition folder, and enter a filename
-   filter such as `*.qd`. The filter is case-insensitive and supports `*` and `?`.
+1. Open **Series → Live…** and check the folder and filename filter. In the
+   development build, the first setup uses the selected file’s extension
+   (for example, `*.xdi`) if that file is in the suggested folder and the
+   extension contains only ASCII letters and digits. Otherwise it suggests
+   `*.qd`. You can edit the filter. It ignores case and supports `*` and `?`.
    Under **File handling**, turn on **Include subfolders** only when those folders belong to this acquisition.
 2. Open **File handling** to adjust the quiet-file check. The default is **three matching observations, one
    second apart**. Size and modification evidence must remain unchanged, and
@@ -145,10 +148,16 @@ Press Escape to dismiss a selector; arrow keys and Enter choose its options.
 
 Choose a channel and **Latest scan**, **Last 5 scans**, or **Average**. Live owns its own
 cursor and never changes the analyst's selected spectrum or selected saved
-series. **Follow latest** catches up immediately when enabled or when returning from
-another stage. Turn it off and use **Previous/Next** to hold an older frame;
-Last 5 scans shows up to five frames ending there. Holding an average retains the displayed revision while new contributions
-continue in the background; enable Follow latest to catch up.
+series. **Follow latest** automatically shows the newest spectrum. Turn it off
+to hold the current spectrum and use **Previous** and **Next** to step through
+the selected channel. **Last 5 scans** ends at the selected frame.
+
+In the unreleased [monitor](../crates/rexafs-gui/src/app/shell/live/monitor.rs),
+**Held 3/10 · 7 newer** means you are looking at the third of ten spectra
+on this channel. The arrows stop at the first and last spectra. **Average
+updated** means new data changed the running average while its displayed
+revision stayed fixed. Enable **Follow latest** to catch up in one step.
+Holding the display leaves acquisition running. **Pause** stops acquisition.
 The full Live trend contains committed frames from the selected channel only,
 with failed calculations retained as gaps. File counts describe source paths,
 not scans, channels or content revisions. A previous plot remains visible while
@@ -193,23 +202,29 @@ automatic stopping criterion is inferred. Average only repeated measurements of
 the same sample state with compatible units and geometry; otherwise retain
 individual scans or choose separate sets. These averaging and batching policies
 are rexafs-specific choices implemented by
-[build_averages](../crates/rexafs-gui/src/live/averages.rs) and
+[AverageTracker](../crates/rexafs-gui/src/live/averages.rs) and
 [StreamingAverage](../crates/rexafs-gui/src/params.rs).
 
 The monitor applies the frozen processing recipe to each new average, including
 any frozen energy offset exactly once. Automatic processing values resolve on
 that averaged spectrum. Displayed outputs retain stable group identities while
-new immutable cache files retain earlier mean revisions. Contributor arrays are
-streamed one at a time during rebuilding, but calculation work grows with the
-number of retained contributors; this is not a constant-time accumulator.
+new immutable cache files retain earlier mean revisions. An append reads the new contributor and updates the running mean for its
+channel and batch. Replacing a contributor or inserting an earlier scan
+rebuilds the affected groups in acquisition order. Recovery replays the journal.
+Each rebuild reads one spectrum at a time. The provenance list for an average
+still grows with its contributor count.
 
-The group list hides contributors in averaged sessions by default. **Show Live
-source scans** exposes them, including after reopening an embedded project;
+The group list hides contributors in averaged sessions by default. **Show source scans** exposes them, including after reopening an embedded project;
 marked and current contributors stay visible. Nothing is deleted. Editing an
 average's processing settings in the analysis workspace does not change Live's
 frozen recipe. New arrivals preserve those edits and hold the main analysis
 view; **Refresh** loads the changed average explicitly. Fit results must be
 checked against their retained input revisions.
+
+Removing an average keeps it out of the project while scans continue to arrive.
+**Undo** restores one group with the newest published mean and the processing
+settings it had when removed. The undo history ends when the project is closed,
+so an average that is still removed in a saved project stays removed after reopening.
 
 ## Recovery and retained data
 

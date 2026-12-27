@@ -168,7 +168,7 @@ JavaScript build (Bun, Node 22+, and the pinned Rust toolchain):
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 bun install --cwd js-rexafs
 bun --cwd js-rexafs run build
 bun --cwd js-rexafs run test

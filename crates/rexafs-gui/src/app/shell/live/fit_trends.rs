@@ -3,44 +3,204 @@ use super::*;
 use crate::series_fits::{FitSummary, FitTrend};
 use gpui::AnyElement;
 
+/// Identifies the active Live session and EXAFS model that own cached trend
+/// summaries. Switching sessions or models releases prior summaries so an older
+/// model cannot validate expressions or leak into a new session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FitTrendScope {
+    session_id: crate::group_identity::GroupId,
+    model_digest: String,
+}
+
+impl FitTrendScope {
+    pub(super) fn from_session(session: &LiveSession) -> Option<Self> {
+        let model = session.config.exafs.as_ref()?;
+        Some(Self::new(session.config.id.clone(), model))
+    }
+
+    pub(super) fn new(session_id: crate::group_identity::GroupId, model: &ExafsRecipe) -> Self {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(model).unwrap_or_default();
+        let model_digest = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        Self {
+            session_id,
+            model_digest,
+        }
+    }
+}
+
+/// Session- and model-scoped cache of retained EXAFS fit summaries.
+#[derive(Default)]
+pub(super) struct FitTrendCache {
+    scope: Option<FitTrendScope>,
+    entries: BTreeMap<String, Arc<Result<FitSummary, String>>>,
+}
+
+impl FitTrendCache {
+    /// Session recipes are immutable after attachment. Reuse the identity
+    /// computed at attachment instead of serializing frozen paths per frame.
+    pub(super) fn scope(&self) -> Option<&FitTrendScope> {
+        self.scope.as_ref()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.scope = None;
+        self.entries.clear();
+    }
+
+    /// Release cached summaries whenever the active session or EXAFS model changes.
+    pub(super) fn sync_scope(&mut self, scope: Option<FitTrendScope>) {
+        if self.scope != scope {
+            self.entries.clear();
+            self.scope = scope;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn get(&self, digest: &str) -> Option<&Arc<Result<FitSummary, String>>> {
+        self.entries.get(digest)
+    }
+
+    /// Merge newly loaded summaries only if the cache still belongs to `scope`.
+    pub(super) fn merge(
+        &mut self,
+        scope: &FitTrendScope,
+        new_entries: Vec<(String, Arc<Result<FitSummary, String>>)>,
+    ) {
+        if self.scope.as_ref() != Some(scope) {
+            return;
+        }
+        for (key, summary) in new_entries {
+            self.entries.entry(key).or_insert(summary);
+        }
+    }
+
+    /// Validate a user expression strictly against summaries from the active
+    /// session and EXAFS model.
+    pub(super) fn validate_trend(&self, scope: Option<&FitTrendScope>, trend: &FitTrend) -> bool {
+        let Some(scope) = scope else {
+            return false;
+        };
+        if self.scope.as_ref() != Some(scope) {
+            return false;
+        }
+        self.entries
+            .values()
+            .filter_map(|s| s.as_ref().as_ref().ok())
+            .any(|s| s.estimate(trend).is_some())
+    }
+}
+
+pub(super) enum TrendRowInput {
+    Cached(Arc<Result<FitSummary, String>>),
+    Uncached(ExafsRow),
+}
+
+/// Collect only the displayed channel rows up to `current.key`, reusing
+/// `Arc`-shared summaries for cached rows and cloning only uncached rows.
+pub(super) fn prepare_inputs(
+    history: &[ExafsRow],
+    current: &ExafsRow,
+    cache: &FitTrendCache,
+) -> (Vec<TrendRowInput>, bool) {
+    let mut inputs = Vec::new();
+    let mut needs_load = false;
+    for row in history.iter().filter(|r| r.channel == current.channel) {
+        if let Some(summary) = cache.get(&row.artifact_digest) {
+            inputs.push(TrendRowInput::Cached(Arc::clone(summary)));
+        } else {
+            needs_load = true;
+            inputs.push(TrendRowInput::Uncached(row.clone()));
+        }
+        if row.key == current.key {
+            break;
+        }
+    }
+    (inputs, needs_load)
+}
+
+/// Evaluate trend estimates from prepared inputs, loading only uncached rows
+/// and returning newly computed summaries to merge into [`FitTrendCache`].
+pub(super) fn evaluate_inputs(
+    inputs: Vec<TrendRowInput>,
+    model: Option<&ExafsRecipe>,
+    directory: Option<&std::path::Path>,
+    trend: &FitTrend,
+) -> (
+    Vec<(Option<f64>, Option<crate::fit_details::Estimate>)>,
+    Vec<(String, Arc<Result<FitSummary, String>>)>,
+) {
+    let mut paths: Option<Result<Vec<crate::fitting::FitPathSpec>, String>> = None;
+    let mut loaded: BTreeMap<String, Arc<Result<FitSummary, String>>> = BTreeMap::new();
+    let mut new_entries = Vec::new();
+    let mut values = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let summary = match input {
+            TrendRowInput::Cached(summary) => summary,
+            TrendRowInput::Uncached(row) => {
+                if let Some(existing) = loaded.get(&row.artifact_digest) {
+                    Arc::clone(existing)
+                } else {
+                    let paths = paths.get_or_insert_with(|| match (model, directory) {
+                        (Some(model), Some(dir)) => model.materialize_paths(dir),
+                        _ => Err("EXAFS model unavailable".into()),
+                    });
+                    let summary = Arc::new((|| {
+                        let r = read_exafs(&row)?.result?;
+                        let paths = paths.as_ref().map_err(Clone::clone)?;
+                        Ok(FitSummary {
+                            variables: r.variables.clone(),
+                            varying_names: r.varying_names.clone(),
+                            covariance: r.covariance.clone(),
+                            paths: crate::fit_details::snapshot(paths, &r),
+                            r_factor: r.r_factor,
+                            converged: row.converged,
+                            notices: row.notices.clone(),
+                        })
+                    })());
+                    loaded.insert(row.artifact_digest.clone(), Arc::clone(&summary));
+                    new_entries.push((row.artifact_digest, Arc::clone(&summary)));
+                    summary
+                }
+            }
+        };
+        let estimate = summary
+            .as_ref()
+            .as_ref()
+            .ok()
+            .filter(|s| s.converged)
+            .and_then(|s| s.estimate(trend));
+        values.push((Some((values.len() + 1) as f64), estimate));
+    }
+    (values, new_entries)
+}
+
+#[cfg(test)]
 pub(super) fn estimates(
     history: &[ExafsRow],
     current: &ExafsRow,
     model: &ExafsRecipe,
     directory: &std::path::Path,
     trend: &FitTrend,
-    cache: &mut BTreeMap<String, Result<FitSummary, String>>,
+    scope: &FitTrendScope,
+    cache: &mut FitTrendCache,
 ) -> Vec<(Option<f64>, Option<crate::fit_details::Estimate>)> {
-    let paths = model.materialize_paths(directory);
-    let mut values = Vec::new();
-    for row in history.iter().filter(|r| r.channel == current.channel) {
-        let key = row.artifact_digest.clone();
-        if !cache.contains_key(&key) {
-            let summary = (|| {
-                let r = read_exafs(row)?.result?;
-                let paths = paths.as_ref().map_err(Clone::clone)?;
-                Ok(FitSummary {
-                    variables: r.variables.clone(),
-                    varying_names: r.varying_names.clone(),
-                    covariance: r.covariance.clone(),
-                    paths: crate::fit_details::snapshot(paths, &r),
-                    r_factor: r.r_factor,
-                    converged: row.converged,
-                    notices: row.notices.clone(),
-                })
-            })();
-            cache.insert(key.clone(), summary);
-        }
-        let estimate = cache
-            .get(&key)
-            .and_then(|s| s.as_ref().ok())
-            .filter(|s| s.converged)
-            .and_then(|s| s.estimate(trend));
-        values.push((Some((values.len() + 1) as f64), estimate));
-        if row.key == current.key {
-            break;
-        }
-    }
+    cache.sync_scope(Some(scope.clone()));
+    let (inputs, needs_load) = prepare_inputs(history, current, cache);
+    let (values, new_entries) = evaluate_inputs(
+        inputs,
+        needs_load.then_some(model),
+        needs_load.then_some(directory),
+        trend,
+    );
+    cache.merge(scope, new_entries);
     values
 }
 
@@ -117,6 +277,14 @@ impl StudioApp {
                     )),
                 ),
         );
+        if let Some(estimate) = &self.live.fit_trend_estimate {
+            view = view.child(
+                div()
+                    .font_family(crate::theme::MONO)
+                    .text_size(px(12.))
+                    .child(estimate.clone()),
+            );
+        }
         if self.live.fit_trend_edit {
             if self.live.fit_trend_fields.is_empty() {
                 let selected = choices.get(self.live.fit_trend).or_else(|| choices.first());
@@ -226,14 +394,14 @@ impl StudioApp {
             unit: self.live.fit_trend_fields[2].read(cx).text().trim().into(),
             path: Some(self.live.fit_trend_path),
         };
+        let scope = FitTrendScope::from_session(&self.measurements.archive.live_sessions[index]);
+        self.live.fit_trend_cache.sync_scope(scope.clone());
         if trend.name.is_empty()
             || trend.expression.is_empty()
             || !self
                 .live
                 .fit_trend_cache
-                .values()
-                .filter_map(|s| s.as_ref().ok())
-                .any(|s| s.estimate(&trend).is_some())
+                .validate_trend(scope.as_ref(), &trend)
         {
             self.live.fit_trend_error =
                 "Enter a name and a valid expression for the selected path.".into();
@@ -310,14 +478,156 @@ mod tests {
                 }
             })
             .collect();
-        let mut cache = Default::default();
-        let values = estimates(&rows, &rows[2], &model, tmp.path(), &trend, &mut cache);
+        let scope = FitTrendScope::new(GroupId::new_result(), &model);
+        let mut cache = FitTrendCache::default();
+        let values = estimates(
+            &rows,
+            &rows[2],
+            &model,
+            tmp.path(),
+            &trend,
+            &scope,
+            &mut cache,
+        );
         assert_eq!(values.len(), 3);
         assert!(values[1].1.is_none());
         assert!((values[2].1.as_ref().unwrap().stderr.unwrap() - 0.4).abs() < 1e-9);
         std::fs::remove_file(&rows[0].artifact).unwrap();
-        let held = estimates(&rows, &rows[0], &model, tmp.path(), &trend, &mut cache);
+        let held = estimates(
+            &rows,
+            &rows[0],
+            &model,
+            tmp.path(),
+            &trend,
+            &scope,
+            &mut cache,
+        );
         assert_eq!(held.len(), 1);
         assert_eq!(held[0].1.as_ref().unwrap().value, 0.);
+    }
+
+    #[test]
+    fn switching_sessions_releases_old_summaries_and_isolates_expression_validation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_row = |var_name: &str, value: f64| {
+            let mut result = FeffFitResult::default();
+            result.variables.insert(
+                var_name,
+                FitVariable {
+                    value,
+                    vary: true,
+                    ..Default::default()
+                },
+            );
+            result.varying_names = vec![var_name.into()];
+            result.covariance = Some(vec![vec![0.01]]);
+            let group = GroupId::new_result();
+            let key = format!("{var_name}-{value}");
+            let record = crate::live::exafs::ExafsRecord {
+                key: key.clone(),
+                group: group.clone(),
+                label: key.clone(),
+                result: Ok(result),
+            };
+            let (artifact, artifact_digest) =
+                crate::analysis_store::retain(tmp.path(), &record).unwrap();
+            ExafsRow {
+                key,
+                group,
+                source: Default::default(),
+                channel: "mu".into(),
+                label: var_name.into(),
+                artifact,
+                artifact_digest,
+                r_factor: Some(0.),
+                converged: true,
+                notices: vec![],
+                error: None,
+            }
+        };
+        let model_a = ExafsRecipe {
+            name: "session A".into(),
+            paths: vec![],
+            variables: vec![crate::fitting::FitVarSpec {
+                name: "alpha".into(),
+                value: 1.0,
+                vary: true,
+                min: None,
+                max: None,
+                expr: None,
+            }],
+            ranges: FitRanges::default(),
+        };
+        let model_b = ExafsRecipe {
+            name: "session B".into(),
+            paths: vec![],
+            variables: vec![crate::fitting::FitVarSpec {
+                name: "beta".into(),
+                value: 2.0,
+                vary: true,
+                min: None,
+                max: None,
+                expr: None,
+            }],
+            ranges: FitRanges::default(),
+        };
+        let scope_a = FitTrendScope::new(GroupId::new_result(), &model_a);
+        let scope_b = FitTrendScope::new(GroupId::new_result(), &model_b);
+        let row_a = make_row("alpha", 1.5);
+        let row_b = make_row("beta", 3.5);
+        let trend_a = FitTrend {
+            name: "twice alpha".into(),
+            expression: "2*alpha".into(),
+            unit: String::new(),
+            path: None,
+        };
+        let trend_b = FitTrend {
+            name: "twice beta".into(),
+            expression: "2*beta".into(),
+            unit: String::new(),
+            path: None,
+        };
+
+        let mut cache = FitTrendCache::default();
+        let vals_a = estimates(
+            std::slice::from_ref(&row_a),
+            &row_a,
+            &model_a,
+            tmp.path(),
+            &trend_a,
+            &scope_a,
+            &mut cache,
+        );
+        assert_eq!(vals_a.len(), 1);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.validate_trend(Some(&scope_a), &trend_a));
+        assert!(!cache.validate_trend(Some(&scope_a), &trend_b));
+
+        // Switching to session B must release session A's summaries immediately
+        // and prevent session A's variables from validating in session B.
+        let stale_entry = cache.get(&row_a.artifact_digest).cloned().unwrap();
+        cache.sync_scope(Some(scope_b.clone()));
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.validate_trend(Some(&scope_b), &trend_a));
+        assert!(!cache.validate_trend(Some(&scope_a), &trend_a));
+
+        // A late background merge from session A must be ignored under session B.
+        cache.merge(&scope_a, vec![(row_a.artifact_digest.clone(), stale_entry)]);
+        assert_eq!(cache.len(), 0);
+
+        let vals_b = estimates(
+            std::slice::from_ref(&row_b),
+            &row_b,
+            &model_b,
+            tmp.path(),
+            &trend_b,
+            &scope_b,
+            &mut cache,
+        );
+        assert_eq!(vals_b.len(), 1);
+        assert_eq!(vals_b[0].1.as_ref().unwrap().value, 7.0);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.validate_trend(Some(&scope_b), &trend_b));
+        assert!(!cache.validate_trend(Some(&scope_b), &trend_a));
     }
 }

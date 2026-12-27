@@ -147,7 +147,7 @@ jobs:
         with:
           command: build
           args: --release --locked --manifest-path py-rexafs/Cargo.toml --out dist --interpreter python3.12
-          maturin-version: 'v1.12.6'
+          maturin-version: 'v1.17.1'
           manylinux: auto
           rust-toolchain: '1.98.1'
       - name: Require one wheel with the intended stable ABI and platform metadata
@@ -229,9 +229,13 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - run: python -m pip install maturin twine
-      - run: maturin sdist --manifest-path py-rexafs/Cargo.toml --out dist
+      - run: python -m pip install maturin==1.17.1 tomli-w==1.2.0 twine
+      - run: python scripts/build-python-sdist.py --out dist
       - run: python scripts/check-python-sdist.py dist/*.tar.gz --require-abi3
+      - name: Verify the packaged Cargo lockfile and path dependencies
+        run: |
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
+          cargo metadata --locked --format-version 1 --manifest-path "$RUNNER_TEMP"/rexafs-*/py-rexafs/Cargo.toml > /dev/null
       - run: twine check dist/*
       - run: python -m pip install dist/*.tar.gz
       - run: python py-rexafs/tests/test_api.py
@@ -264,12 +268,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/wasm-pack
-          key: wasm-pack-${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-0.15.0
+          key: wasm-pack-${{ runner.os }}-${{ runner.arch }}-rust-1.98.1-0.15.2
       - name: Install the browser engine build tool
         if: steps.wasm-pack-cache.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack --locked --version 0.15.0
+        run: cargo install wasm-pack --locked --version 0.15.2
       - name: Verify the browser engine build tool version
-        run: test "$(wasm-pack --version)" = "wasm-pack 0.15.0"
+        run: test "$(wasm-pack --version)" = "wasm-pack 0.15.2"
       - run: npm --prefix js-rexafs ci
       - run: npm --prefix js-rexafs run build
       - run: npm --prefix js-rexafs test

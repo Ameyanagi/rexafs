@@ -74,7 +74,9 @@ expansion is a truncated description of disorder, not an arbitrary distance
 distribution; large corrections can invalidate the reference-path model.
 
 The code interpolates FEFF columns with cubic splines and extrapolates the
-end polynomial pieces outside tabulated coverage. Use the available FEFF k
+end polynomial pieces outside tabulated coverage. The unreleased solver
+prepares the spline coefficients once per enabled path and evaluates them at
+the shifted wave numbers for each set of trial parameters. Use the available FEFF k
 range when possible. Near zero, numerical guards regularize the energy,
 momentum, mean-free-path, and distance denominators. The first complex sample
 is replaced by $2\mathcal X_1-\mathcal X_2$, even on a grid that starts above
@@ -105,6 +107,18 @@ The implementation is in
 [transform.rs](../crates/rexafs/src/xafs/fitting/transform.rs); the
 [multiple-spectrum guide](joint-fitting.md) describes the user controls.
 
+In the unreleased source, the solver evaluates dependent parameters at the
+final fitted values. Each expression variable retains its formula in `expr`
+and stores the result in `value`. Its `stderr` is absent because the
+solver computes covariance for the independently varied parameters only.
+
+With the trust-region dog-leg solver, rexafs limits each independently varied
+parameter to its allowed range before evaluating the starting cost, trial
+residuals and final result. For example, a starting amplitude of 0.5 with limits
+of 0.7 and 1.0 starts the calculation at 0.7. The recorded initial value remains
+0.5. These limits are applied by the [rexafs fit adapter](../crates/rexafs/src/xafs/fitting/solver.rs).
+Apex Solver 1.7 rejects bounds registered directly on its optimization problem.
+
 ## Fit-space and noise conventions
 
 `FitSpace::R` is the default: the fit concatenates real and imaginary differences
@@ -114,12 +128,29 @@ convention is implemented by `larch_chiq`; it differs from the processing
 library's real, Hermitian `ifft()`. A magnitude-only R-space comparison is not
 the objective used by `FitSpace::R`.
 
-The default `FeffFitTransform` has k = 0–20 Å⁻¹, R = 1–3 Å, $w=2$,
-2048 FFT points, and k spacing 0.05 Å⁻¹. Fitting accepts a nonnegative real
-weight directly; the processing FFT floors its weight to an integer. The fit
-expects prepared uniform k samples and does not resample them. Set the ranges
-to the usable measured interval. Multiple weights add residual blocks but do
-not multiply the independent-information estimate.
+The default `FeffFitTransform` has k = 0–20 Å⁻¹, R = 1–3 Å, $w=2$ and
+2048 FFT points. Fitting accepts a nonnegative real weight directly. The
+processing FFT floors its weight to an integer. Set the ranges to the usable
+measured interval. Multiple weights add residual blocks but do not multiply
+the independent-information estimate.
+
+In the unreleased source, leave `kstep` at its default of `None` to use the
+spacing of each prepared dataset, including in a joint fit. The
+[fit transform](../crates/rexafs/src/xafs/fitting/transform.rs) takes the
+endpoint difference divided by the number of intervals. Samples must be
+nonnegative and uniformly increasing. Each interval and any explicit
+`kstep` must agree with the measured spacing to within one part per million.
+The fit does not resample χ(k).
+
+For a first sample at $k_0$ in Å⁻¹, the
+[forward Fourier convention](processing-theory.md#4-transform-from-k-to-r)
+gives an extra phase factor $\exp(-2ik_0R)$ at each distance $R$ in Å,
+where $i^2=-1$. Applying this factor accounts for a nonzero origin. The
+back-transform still starts at zero and advances by the measured k spacing
+in Å⁻¹. The R mask includes every Fourier bin between the selected bounds,
+including both endpoints when they coincide with bins. The normal 10 Å plot
+extent expands to include the entire mask. A range outside the available
+Fourier grid or containing no bins returns an error.
 
 The core's default k window is Kaiser–Bessel with `dk = 4`, `dk2 = None`;
 the R filter is Hanning with `dr = 0`, `dr2 = None`. An absent second
@@ -162,9 +193,11 @@ $\epsilon_R$ is the corresponding numerical divisor used for R and Q.
 These are implementation conventions; the code does not check that a supplied
 scale is a calibrated uncertainty with units appropriate to every weighted
 representation. Positive floors of $10^{-12}$ prevent zero divisors, but do
-not make arbitrary scales a measurement-noise model. Set `kstep` explicitly
-on a nondefault grid: when it is `None`, transform spacing is inferred from
-the input, while this noise conversion still assumes 0.05 Å⁻¹.
+not make arbitrary scales a measurement-noise model. The fit, its residuals
+and `estimate_noise()` all use the prepared grid spacing. The standalone
+`epsilon_r_for_kweight()` and `epsilon_r_from_epsilon_k()` helpers have no
+input grid. Supply `kstep` explicitly to those helpers for any spacing other
+than their 0.05 Å⁻¹ fallback.
 
 `estimate_noise()` instead measures the root mean square per real/imaginary
 component in the high-R interval 15–30 Å, corrected by the mean k-window.

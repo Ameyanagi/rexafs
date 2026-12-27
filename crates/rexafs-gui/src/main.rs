@@ -137,7 +137,7 @@ fn main() {
     application.run(move |cx: &mut App| {
         cx.bind_keys(widgets::text_input::text_input_keybindings());
         cx.bind_keys(app::studio_keybindings());
-        // Quit asks to save unsaved work first (see `confirm_close`). The
+        // Quit asks to save unsaved work first (see `request_quit`). The
         // window is busy while it dispatches this action, so defer.
         cx.on_action(|_: &app::Quit, cx| {
             cx.defer(|cx| {
@@ -147,10 +147,8 @@ fn main() {
                     .find_map(|window| window.downcast::<StudioApp>());
                 let quit = studio.is_none_or(|studio| {
                     studio
-                        .update(cx, |app, window, cx| {
-                            app.confirm_close(app::CloseIntent::Quit, window, cx)
-                        })
-                        .unwrap_or(true)
+                        .update(cx, |app, _, cx| app.request_quit(cx))
+                        .is_err()
                 });
                 if quit {
                     cx.quit();
@@ -225,7 +223,7 @@ fn open_main_window(paths: Vec<PathBuf>, cx: &mut App) {
     let _ = main_window.update(cx, |studio, window, cx| {
         accessibility::show(window);
         if !paths.is_empty() {
-            studio.open_paths_from_desktop(paths, window, cx);
+            studio.open_paths_from_desktop(paths, cx);
         }
     });
     cx.activate(true);

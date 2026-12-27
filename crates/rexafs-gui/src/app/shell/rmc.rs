@@ -67,6 +67,10 @@ pub(crate) struct RmcState {
     path_page: Option<FitStep>,
 }
 impl RmcState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.control.is_some() || self.diagnostic.is_some() || self.builder_busy
+    }
     pub(crate) fn from_project(mut project: engine::Project) -> Self {
         let error = project
             .saved

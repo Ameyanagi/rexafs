@@ -127,20 +127,23 @@ pub(super) fn encode(mut value: Value) -> Result<Vec<u8>, String> {
     }
     // Keep provenance at the beginning of the file even though Value's map
     // normally serializes keys alphabetically.
-    let bytes = if let Some(header) = value.as_object_mut().and_then(|v| v.remove("header")) {
-        let mut bytes = b"{\"header\":".to_vec();
-        serde_json::to_writer(&mut bytes, &header).map_err(|e| e.to_string())?;
-        let rest = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
-        if rest.len() > 2 {
-            bytes.push(b',');
-            bytes.extend_from_slice(&rest[1..]);
-        } else {
-            bytes.push(b'}');
-        }
-        bytes
-    } else {
-        serde_json::to_vec(&value).map_err(|e| e.to_string())?
+    #[derive(Serialize)]
+    struct Document {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        header: Option<Value>,
+        #[serde(flatten)]
+        rest: Value,
+    }
+    let document = Document {
+        header: value.as_object_mut().and_then(|v| v.remove("header")),
+        rest: value,
     };
+    let mut bytes = Vec::new();
+    let writer = LimitedWriter {
+        inner: &mut bytes,
+        remaining: storage::MAX_PROJECT_BYTES,
+    };
+    serde_json::to_writer(writer, &document).map_err(|e| e.to_string())?;
     let restored = parse(std::str::from_utf8(&bytes).map_err(|e| e.to_string())?)?;
     if serde_json::to_value(restored).map_err(|e| e.to_string())? != expected {
         return Err(

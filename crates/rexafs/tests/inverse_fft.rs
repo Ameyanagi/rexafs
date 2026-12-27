@@ -98,3 +98,25 @@ fn inverse_rejects_invalid_settings_before_fft_or_allocation() {
         assert!(run(&mut transform.clone(), &spectrum()).is_err());
     }
 }
+
+#[test]
+fn inverse_window_rejects_unavailable_endpoints_and_recovers_with_hard_edges() {
+    let mut transform = XrayFFTR {
+        nfft: Some(32),
+        rmin: Some(15.0),
+        rmax: Some(16.0),
+        dr: Some(4.0),
+        window: Some(FTWindow::KaiserBessel),
+        ..Default::default()
+    };
+    let error = run(&mut transform, &spectrum()).unwrap_err();
+    assert!(
+        error.contains("0..16") && error.contains("reduce the taper"),
+        "{error}"
+    );
+    transform.rmin = Some(1.);
+    transform.rmax = Some(4.);
+    transform.dr = Some(0.);
+    run(&mut transform, &spectrum()).unwrap();
+    assert!(transform.get_chiq().unwrap().iter().any(|v| v.abs() > 0.1));
+}

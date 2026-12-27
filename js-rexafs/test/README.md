@@ -10,7 +10,7 @@ staged Rust pipeline. These are software regression checks, not experimental val
 
 `npm ci && npm run build && npm test` also packs/installs the actual npm tarball
 in a temporary application. `editor.test.mjs` checks root/Node/browser exports
-with the pinned TypeScript 7.0.2 native compiler, including strict type checking
+with the pinned TypeScript 7.1.2 native compiler, including strict type checking
 and invalid-option errors. The `@typescript/native` alias provides `tsc`;
 the `typescript` alias uses `@typescript/typescript6` 6.0.2 (TypeScript 6.0.3 in
 the lockfile) for the JavaScript language-service API and `tsc6`. All member,

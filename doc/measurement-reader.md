@@ -305,7 +305,7 @@ Explicit units take precedence. APS 12-BM uses its numbered heading's units.
 Unlabeled axes never use an
 energy-magnitude heuristic. Override assumptions when the experiment differs.
 
-The shared HDF5 backend is `hdf5-pure` 0.45.0 on native and WebAssembly. HDF5 is
+The shared HDF5 backend is `hdf5-pure` 0.47.0 on native and WebAssembly. HDF5 is
 a container, and the [NeXus NXxas definition](https://manual.nexusformat.org/classes/applications/NXxas.html)
 does not make arbitrary detector arrays self-interpreting. Nonnumeric datasets,
 references and external/soft-link traversal are outside this reader's contract.

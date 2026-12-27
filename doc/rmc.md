@@ -330,8 +330,11 @@ multiplies the mean squared transformed residual. `Objective::K` gives
 `Objective::R(transform)` and `Q(transform)` use the existing
 [rexafs fitting transforms](../crates/rexafs/src/xafs/fitting/transform.rs).
 Residuals are linearly interpolated to a uniform grid starting at zero and set
-to zero outside measured support. `kstep` sets that grid; its default is the
-first measured spacing. Requested k fit bounds must lie inside measured support.
+to zero outside measured support. The optional `kstep` sets the grid spacing in
+Å⁻¹. On a uniform input, the [objective](../crates/rexafs/src/xafs/rmc/objective.rs)
+divides the measured span by the number of intervals to reduce roundoff.
+Irregular inputs default to the first measured spacing. Requested k fit bounds
+must lie inside measured support.
 The transform's kweight/kweights and fitspace fields do not supply additional
 weighting: the dataset and enum variant determine those choices.
 

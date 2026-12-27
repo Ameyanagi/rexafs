@@ -50,7 +50,15 @@ impl StudioApp {
         .detach();
     }
 
-    fn use_measurement_recovery(&mut self, index: usize, discard: bool, cx: &mut Context<Self>) {
+    /// `approved` is the saved revision a recovery copy may replace; newer work
+    /// asks again. `None` replaces whatever is present and is unused by discard.
+    pub(in crate::app) fn use_measurement_recovery(
+        &mut self,
+        index: usize,
+        discard: bool,
+        approved: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         if self.measurements.cancel.is_some() || self.measurements.recovery_busy {
             return;
         }
@@ -63,14 +71,20 @@ impl StudioApp {
             let result=cx.background_spawn(async move{
                 if discard {recovery::discard(&entry).map(|_|None)}else{recovery::recover(&entry).map(Some)}
             }).await;
+            let changed=matches!(result,Ok(Some(_)))&&crate::app::shell::unsaved::changed_since(&this,approved,cx).await;
             this.update(cx,|app,cx|{
                 if app.project_generation!=generation{return;}
                 app.measurements.recovery_busy=false;
+                if changed{
+                    app.request_leave(crate::app::shell::unsaved::Leave::Recover(index),cx);
+                    return;
+                }
                 match result {
                     Ok(Some((mut project,committed)))=>{
                         let next=project.assign_group_ids();
                         let registry=crate::group_identity::GroupRegistry::from_sources(std::mem::take(&mut project.source_groups));
                         app.apply_project(project,next,registry,cx);
+                        app.mark_unsaved();
                         app.measurements.overview=false;
                         app.measurements.results=true;
                         app.measurements.advanced=true;
@@ -115,7 +129,7 @@ impl StudioApp {
                             |d| d.disabled(true),
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.use_measurement_recovery(index, false, cx)
+                            app.request_leave(crate::app::shell::unsaved::Leave::Recover(index), cx)
                         })),
                     )
                     .child(
@@ -130,7 +144,7 @@ impl StudioApp {
                             |d| d.disabled(true),
                         )
                         .on_click(cx.listener(move |app, _, _, cx| {
-                            app.use_measurement_recovery(index, true, cx)
+                            app.use_measurement_recovery(index, true, None, cx)
                         })),
                     ),
             );

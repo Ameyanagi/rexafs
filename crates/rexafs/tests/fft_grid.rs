@@ -154,3 +154,82 @@ fn larch_grid_rejects_invalid_input_and_unbounded_extension() {
     ft.dk2 = Some(1e100);
     assert!(run(&mut ft, &[0., 1.], &[1., 1.]).is_err());
 }
+
+#[test]
+fn window_indices_are_relative_to_the_input_grid_origin() {
+    let k: Vec<_> = (0..=300).map(|i| i as f64 * 0.05).collect();
+    for window in [FTWindow::Hanning, FTWindow::KaiserBessel] {
+        let mut full = XrayFFTF {
+            grid: FFTGrid::Input,
+            kmin: Some(3.0),
+            kmax: Some(11.0),
+            dk: Some(4.0),
+            dk2: None,
+            ..settings(window)
+        };
+        let mut trimmed = full.clone();
+        run(&mut full, &k, &k).unwrap();
+        run(&mut trimmed, &k[20..], &k[20..]).unwrap();
+        for (a, b) in full
+            .get_kwin()
+            .unwrap()
+            .iter()
+            .skip(20)
+            .zip(trimmed.get_kwin().unwrap().iter())
+        {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+}
+
+#[test]
+fn window_grid_errors_allow_a_subsequent_valid_transform() {
+    let k: Vec<_> = (0..=240).map(|i| i as f64 * 0.05).collect();
+    for window in [FTWindow::Hanning, FTWindow::KaiserBessel] {
+        let mut ft = XrayFFTF {
+            grid: FFTGrid::Input,
+            kmin: Some(11.0),
+            kmax: Some(12.0),
+            dk: Some(4.0),
+            dk2: None,
+            ..settings(window)
+        };
+        for (lo, hi) in [(11., 12.), (0., 1.), (13., 15.)] {
+            ft.kmin = Some(lo);
+            ft.kmax = Some(hi);
+            let error = run(&mut ft, &k, &k).unwrap_err();
+            assert!(
+                error.contains("0..12") && error.contains("reduce the taper"),
+                "{error}"
+            );
+        }
+        ft.kmin = Some(2.);
+        ft.kmax = Some(12.);
+        run(&mut ft, &k, &k).unwrap();
+        assert!(ft.get_chir().unwrap().iter().any(|v| v.norm() > 0.1));
+    }
+}
+
+#[test]
+fn zero_width_kaiser_has_hard_edges_and_hanning_retains_its_endpoint_convention() {
+    let k: Vec<_> = (0..=240).map(|i| i as f64 * 0.05).collect();
+    for window in [FTWindow::Hanning, FTWindow::KaiserBessel] {
+        let mut ft = XrayFFTF {
+            grid: FFTGrid::Input,
+            kmin: Some(2.0),
+            kmax: Some(10.0),
+            dk: Some(0.0),
+            dk2: None,
+            ..settings(window)
+        };
+        run(&mut ft, &k, &k).unwrap();
+        for (i, &weight) in ft.get_kwin().unwrap().iter().enumerate() {
+            let included = (40..200).contains(&i) || (i == 200 && window == FTWindow::KaiserBessel);
+            assert!(
+                (weight - f64::from(included)).abs() < 1e-12,
+                "{window:?} sample {i}"
+            );
+        }
+        assert!(ft.get_chir().unwrap().iter().any(|v| v.norm() > 0.1));
+    }
+}

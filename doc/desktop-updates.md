@@ -21,14 +21,20 @@ current-channel release, verifies its SHA-256 and size, checks the architecture
 and compiled release identity, and runs the packaged-example check. macOS also
 requires the official Developer ID signature and Gatekeeper acceptance. It saves and reloads an embedded `.rxs` recovery copy
 before arming a helper. Active calculations, imports and Assistant turns must
-finish first. Cancel remains available until the helper handoff.
+finish first, and Live acquisition must be paused; a paused session still counts
+as active until its current scan is published. The message names the work that is
+running. Cancel remains available until the helper handoff.
+
+rexafs captures the recovery copy after the download, then compares it with the
+analysis before arming the helper and again before quitting. If work started or
+results changed in between, rexafs stays open and asks you to update again.
 
 The helper waits for the parent process to exit. A filesystem lock excludes
 concurrent updates of the same app. Staging and the old-app backup are in a
 private directory beside the destination, so replacement uses local renames.
 Replacement or detected startup failures trigger rollback; the previous app and recovery
 project remain available. The reopened analysis is a recovery copy, not a write
-to the original project. Saved project data survive; the undo stack and running
+to the original project, and is marked as unsaved. Saved project data survive; the undo stack and running
 jobs are not serialized. Large or unavailable embedded inputs can prevent the
 recovery save, in which case rexafs stays open and reports the error.
 

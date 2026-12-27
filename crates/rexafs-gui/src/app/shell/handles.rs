@@ -1304,6 +1304,7 @@ impl StudioApp {
     fn end_handle_drag(&mut self, cx: &mut Context<Self>) {
         if let Some((_, key)) = self.handles.dragging.take() {
             self.handles.armed = None;
+            self.journal.end_interaction();
             if !self.structure.settings.range_hint_seen {
                 self.structure.settings.range_hint_seen = true;
                 if let Err(error) = self.structure.settings.save() {

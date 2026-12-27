@@ -562,9 +562,10 @@ and recorded results. **Copy Markdown** copies the analysis record without
 exporting figures. These files can also supply context to an external language model.
 
 Existing destinations are never overwritten. The project uses the selected
-[raw-data mode](/docs/desktop/projects/#raw-data-paths-or-embedded-originals):
-relative links by default, or compressed original spectra and referenced FEFF
-inputs with **Raw: embedded**. Its header records sources and checksums.
+[raw-data mode](/docs/desktop/projects/#raw-data-paths-or-embedded-originals).
+**Include source files** embeds compressed original spectra and referenced FEFF
+inputs. **Link source files** keeps relative links to the original spectra where
+possible. The project header records sources and checksums.
 Processed arrays are included in full. Archived fit statistics remain exportable
 when plot arrays are unavailable; the manifest reports missing figures. Auto
 requests and historical settings are distinguished from current, resolved values.
@@ -634,7 +635,7 @@ journal's supporting information. It contains the complete analysis folder of
 
 The bundled `project.rxs` is self-contained for its saved workspace contents:
 it embeds their original spectra and referenced FEFF inputs with SHA-256
-checksums, as **Raw: embedded** does, even when the open project links to its
+checksums, as **Include source files** does, even when the open project links to its
 sources by path (the open project and **Publish report…** keep their own
 setting). The archive therefore opens in rexafs on another computer without
 the source folders. The recipe export described above retains this

@@ -99,6 +99,8 @@ dk: float | None
 ```
 
 Low-k window taper parameter. Default: 1.0. None also resolves to 1.0.
+In the unreleased checkout, zero dk with KaiserBessel selects a
+rectangular window including both limits. Omit dk2 or set it to zero.
 
 For Hanning-like windows it describes a width in inverse angstroms.
 KaiserBessel also uses this numeric value to set the Bessel-function shape,

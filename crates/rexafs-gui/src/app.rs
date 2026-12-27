@@ -54,7 +54,8 @@ use crate::theme::Theme;
 use crate::widgets::numeric_field::{FieldEvent, FieldKind, NumericField};
 use crate::widgets::text_input::{InputEvent, TextInput};
 
-mod group_rows;
+mod comparison;
+pub(crate) mod group_rows;
 mod import_channels;
 mod import_preview;
 mod import_repair;
@@ -447,14 +448,6 @@ const DETECTION_MODES: [DetectionMode; 4] = [
     DetectionMode::Reference,
     DetectionMode::MuColumn,
 ];
-
-/// What the unsaved-changes prompt is guarding.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CloseIntent {
-    CloseWindow,
-    Quit,
-    OpenPaths(Vec<PathBuf>),
-}
 
 actions!(
     studio,
@@ -1307,8 +1300,10 @@ pub struct StudioApp {
     /// History id of a fit result restored from a project whose provenance
     /// is attached once the fitted spectrum is processed again.
     pending_fit_restore: Option<usize>,
-    compare_gen: u64,
-    compare_running: bool,
+    composer_gen: u64,
+    composer_running: bool,
+    comparison: comparison::Comparison,
+    compare_mode: comparison::Mode,
     plot_coverage: [crate::plotting::PlotCoverage; 5],
     view: ViewOptions,
     view_offset_field: Option<Entity<NumericField>>,
@@ -1470,14 +1465,9 @@ pub struct StudioApp {
     assistant_history_revision: u64,
     assistant_history_saved_revision: u64,
     project_load_generation: u64,
+    /// Held from the location dialog until the file is written.
     project_saving: bool,
-    /// Content fingerprint at the last save or open; `None` if never saved.
-    saved_fingerprint: Option<u64>,
-    /// Re-record `saved_fingerprint` once an opened project finishes
-    /// rescanning, so restoring its sources is not mistaken for an edit.
-    settle_saved_fingerprint: bool,
-    /// What to do after the unsaved-changes prompt's Save succeeds.
-    pending_close: Option<CloseIntent>,
+    saving: shell::unsaved::SaveState,
     updates: shell::updates_view::UpdateState,
     help: shell::help::HelpState,
     pub(crate) structure: shell::structure_view::StructureState,
@@ -2211,32 +2201,6 @@ mod override_tests {
     use crate::params::PipelineParams;
 
     #[test]
-    fn compare_excludes_pending_current_and_retains_other_marked_loads() {
-        use super::*;
-        let request = |ix| CompareLoad {
-            ix,
-            fingerprint: 1,
-            source: Ok("/data/scan.dat".into()),
-            params: Default::default(),
-        };
-        let mut loads = vec![request(0), request(1), request(NO_ENTRY)];
-        exclude_pending_current(&mut loads, Some(1));
-        assert_eq!(
-            loads.iter().map(|load| load.ix).collect::<Vec<_>>(),
-            vec![0, NO_ENTRY]
-        );
-        exclude_pending_current(&mut loads, Some(NO_ENTRY));
-        assert_eq!(loads.len(), 1);
-        exclude_pending_current(&mut loads, None);
-        assert_eq!(loads.len(), 1);
-        exclude_pending_current(&mut loads, Some(0));
-        assert!(
-            loads.is_empty(),
-            "plain navigation needs no overlay batch or diagnostic ticket"
-        );
-    }
-
-    #[test]
     fn compare_processing_preserves_parser_diagnostics_for_cached_current() {
         use super::*;
         let path = std::env::temp_dir().join(format!(
@@ -2400,8 +2364,8 @@ mod override_tests {
             .index(reopened.group_state.current.as_ref().unwrap())
             .unwrap();
         let mut cache = LruCache::new(NonZeroUsize::new(16).unwrap());
-        // Reopening first loads the active file. The remaining marks require the
-        // same comparison scheduling used by restore/import completion.
+        // Reopening loads the active file first. Request the remaining marks
+        // explicitly, as a comparison or an analysis would.
         for request in missing_compare_loads(
             &catalog,
             &reopened.derived,
@@ -3259,17 +3223,24 @@ struct CompareLoad {
     params: PipelineParams,
 }
 
+fn needs_derived_display(group: &DerivedSpectrum) -> bool {
+    group.acquisition_mode() != rexafs::AbsorptionMode::Unknown
+        || group
+            .operation
+            .as_ref()
+            .is_some_and(|op| op.tool == "Live average")
+        || !group.corrections.is_empty()
+        || group.processing_block_reason().is_some()
+        || group.quantity.prepared_space().is_some()
+}
+
 impl CompareLoad {
     fn process(&self) -> (usize, u64, GroupLoadResult) {
         let result = (|| {
             let (path, derived) = match &self.source {
                 Ok(path) => (path.as_path(), None),
                 Err(group) => {
-                    if group.acquisition_mode() != rexafs::AbsorptionMode::Unknown
-                        || !group.corrections.is_empty()
-                        || group.processing_block_reason().is_some()
-                        || group.quantity.prepared_space().is_some()
-                    {
+                    if needs_derived_display(group) {
                         return group.for_display(&self.params).map(|sp| (sp, None));
                     }
                     (std::path::Path::new(""), Some(group))
@@ -3281,10 +3252,6 @@ impl CompareLoad {
         })();
         (self.ix, self.fingerprint, result)
     }
-}
-
-fn exclude_pending_current(loads: &mut Vec<CompareLoad>, pending: Option<usize>) {
-    loads.retain(|load| Some(load.ix) != pending);
 }
 
 fn cached_marked_indices<'a>(
@@ -3366,13 +3333,15 @@ impl StudioApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let studio = cx.weak_entity();
-        _window.on_window_should_close(cx, move |window, cx| {
+        // The window closes itself once unsaved work has been decided.
+        _window.on_window_should_close(cx, move |_, cx| {
             studio
                 .update(cx, |app, cx| {
-                    app.confirm_close(CloseIntent::CloseWindow, window, cx)
+                    app.request_leave(shell::unsaved::Leave::Close, cx)
                 })
-                .unwrap_or(true)
+                .is_err()
         });
+        cx.observe_self(Self::note_change).detach();
         // `REXAFS_THEME` wins for one launch; otherwise the saved preference.
         let theme = crate::settings::env_var("THEME")
             .ok()
@@ -3435,8 +3404,10 @@ impl StudioApp {
             next_derived_id: 1,
             pending_derived: None,
             pending_fit_restore: None,
-            compare_gen: 0,
-            compare_running: false,
+            composer_gen: 0,
+            composer_running: false,
+            comparison: Default::default(),
+            compare_mode: Default::default(),
             plot_coverage: Default::default(),
             view: ViewOptions::default(),
             view_offset_field: None,
@@ -3551,9 +3522,7 @@ impl StudioApp {
             assistant_history_saved_revision: 0,
             project_load_generation: 0,
             project_saving: false,
-            saved_fingerprint: None,
-            settle_saved_fingerprint: false,
-            pending_close: None,
+            saving: Default::default(),
             updates: Default::default(),
             help: Default::default(),
             feff_running: false,
@@ -3654,6 +3623,7 @@ impl StudioApp {
         if let Ok(file) = crate::settings::env_var("IMPORT_CIF") {
             app.structure_import_cif_path(PathBuf::from(file), cx);
         }
+        app.mark_saved();
         if let Some(path) = initial_open {
             app.route_paths(vec![path], false, cx);
         }
@@ -3802,17 +3772,13 @@ impl StudioApp {
         }
     }
 
+    /// Jobs that edits and the Assistant wait for; see [`Self::active_jobs`] for
+    /// the full inventory used by close, quit and restart.
     fn running_job_count(&self) -> usize {
-        usize::from(self.catalog.scanning)
-            + usize::from(self.verify_running)
-            + usize::from(self.load_running)
-            + usize::from(self.compare_running)
-            + usize::from(self.operando_running)
-            + usize::from(self.merge_running)
-            + usize::from(self.fit_running)
-            + usize::from(self.feff_running)
-            + usize::from(self.batch_running)
-            + usize::from(self.lcf_running)
+        self.active_jobs()
+            .iter()
+            .filter(|job| job.foreground)
+            .count()
     }
 
     /// Editing always targets the current catalog spectrum, including when
@@ -3975,7 +3941,7 @@ impl StudioApp {
 
     fn restore_project_selection(&mut self, cx: &mut Context<Self>) {
         self.restore_active_project_group(cx);
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
     }
 
     fn restore_active_project_group(&mut self, cx: &mut Context<Self>) {
@@ -4249,9 +4215,10 @@ impl StudioApp {
     fn invalidate_index_bindings(&mut self, change: IndexChange) {
         self.tools.invalidate_bindings();
         self.generation += 1;
-        self.compare_gen += 1;
+        self.comparison.reset();
+        self.composer_gen += 1;
+        self.composer_running = false;
         self.load_running = false;
-        self.compare_running = false;
         if change == IndexChange::Catalog {
             finish_interrupted_results(
                 self.batch_fit.as_mut(),
@@ -4399,7 +4366,6 @@ impl StudioApp {
         self.catalog_index_path = None;
         self.verify_running = false;
         self.load_running = false;
-        self.compare_running = false;
         self.merge_running = false;
         self.filtered = None;
         self.filter_gen += 1;
@@ -5126,11 +5092,9 @@ impl StudioApp {
             .unwrap_or_else(|| self.spectrum_label.clone());
         let path = self.current_path.clone();
         self.load_spectrum(ix, path, label, cx);
-        // Parameter edits also invalidate the operando overview + overlay.
         if self.workspace == Workspace::Operando {
             self.ensure_operando(cx);
         }
-        self.ensure_compare_loaded(cx);
     }
 
     /// Common load path: serve from the (entry, params) cache or process on
@@ -5159,6 +5123,9 @@ impl StudioApp {
                 .as_ref()
                 .is_some_and(|(old, _, _)| old != &path)
             {
+                self.comparison.reset();
+                self.composer_gen += 1;
+                self.composer_running = false;
                 let keys: Vec<_> = self
                     .cache
                     .iter()
@@ -5211,6 +5178,7 @@ impl StudioApp {
 
         self.status = format!("processing {label} ...").into();
         self.load_running = true;
+        self.marks_changed(cx);
         cx.notify();
         let raw_key = (ix, self.effective_params(ix).raw_fingerprint());
         let processed_path = path.clone();
@@ -5305,6 +5273,8 @@ impl StudioApp {
                         if app.recompute_dirty {
                             app.recompute_dirty = false;
                             app.reprocess_current(cx);
+                        } else if app.stage_view.scope == shell::PlotScope::Marked {
+                            app.invalidate_explore_plots(cx);
                         }
                     }
                 }
@@ -5335,14 +5305,7 @@ impl StudioApp {
             // Dispatch typed results before consulting the raw cache: cached
             // arrays must never bypass the quantity guard on later edits.
             if let Some(group) = &derived
-                && (group.acquisition_mode() != rexafs::AbsorptionMode::Unknown
-                    || group
-                        .operation
-                        .as_ref()
-                        .is_some_and(|o| o.tool == "Live average")
-                    || !group.corrections.is_empty()
-                    || group.processing_block_reason().is_some()
-                    || group.quantity.prepared_space().is_some())
+                && needs_derived_display(group)
             {
                 return group.for_display(&params).map(|sp| (sp, None));
             }
@@ -6239,35 +6202,8 @@ impl StudioApp {
         group_rows::compare_set(self.current_group_index(), &self.selection)
     }
 
-    /// Every marked group plus the active group, without trace sampling.
-    fn compare_indices(&self) -> (Vec<usize>, usize) {
-        let all: Vec<usize> = self.compare_groups().into_iter().collect();
-        let total = all.len();
-        if self.view.sample_overlay && total > 12 {
-            let mut preview: Vec<_> = (0..12).map(|i| all[i * (total - 1) / 11]).collect();
-            if let Some(current) = self.current_group_index()
-                && !preview.contains(&current)
-            {
-                preview[6] = current;
-                preview.sort_unstable();
-            }
-            (preview, total)
-        } else {
-            (all, total)
-        }
-    }
-
-    /// Process any compare-set members missing from the cache (rayon batch),
-    /// then rebuild the overlay. Every member is processed and cached under
-    /// its own effective params.
-    fn ensure_compare_loaded(&mut self, cx: &mut Context<Self>) {
-        let (indices, _) = self.compare_indices();
-        self.ensure_groups_loaded(indices, cx);
-    }
-
-    /// Process explicit workspace indices through the same cache and diagnostic
-    /// path as overlays. Publication recipes can reference groups after unmarking.
-    fn ensure_groups_loaded(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
+    /// Load the next bounded batch of publication samples, even after unmarking.
+    fn load_composer_batch(&mut self, indices: Vec<usize>, cx: &mut Context<Self>) {
         let mut missing = missing_compare_loads(
             &self.catalog,
             &self.derived,
@@ -6289,20 +6225,14 @@ impl StudioApp {
                 });
             }
         }
-        exclude_pending_current(
-            &mut missing,
-            self.load_running
-                .then(|| self.current_group_index())
-                .flatten(),
-        );
         if missing.is_empty() {
             self.invalidate_explore_plots(cx);
             cx.notify();
             return;
         }
-        self.compare_gen += 1;
-        let generation = self.compare_gen;
-        self.compare_running = true;
+        self.composer_gen += 1;
+        let generation = self.composer_gen;
+        self.composer_running = true;
         self.status = format!("processing {} spectra ...", missing.len()).into();
         cx.notify();
         let mut diagnostics: BTreeMap<_, _> = missing
@@ -6328,10 +6258,10 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let results = job.await;
             this.update(cx, |app, cx| {
-                if app.compare_gen != generation {
+                if app.composer_gen != generation {
                     return;
                 }
-                app.compare_running = false;
+                app.composer_running = false;
                 let mut failed = 0usize;
                 for (ix, fingerprint, result) in results {
                     if let Some(ticket) = diagnostics.remove(&ix) {
@@ -6402,6 +6332,7 @@ impl StudioApp {
     }
 
     fn invalidate_explore_plots(&mut self, cx: &mut Context<Self>) {
+        self.sync_comparison(cx);
         if should_rebuild_explore(self.workspace, &mut self.explore_plots_dirty, true) {
             self.rebuild_explore_plots(cx);
         }
@@ -6455,40 +6386,46 @@ impl StudioApp {
         };
         self.view.show_im = self.stage == Stage::Fit && self.stage_view.fit_show_im;
         self.view.show_bkg = self.stage_view.show_bkg && self.stage == Stage::Process;
-        let (indices, total) = self.compare_indices();
-        let mut traces: Vec<QuadTrace> = Vec::new();
-
+        let comparing =
+            self.stage.is_processing() && self.stage_view.scope == shell::PlotScope::Marked;
         let current = self.current_group_index();
-        let current_only =
-            self.stage == Stage::Fit || self.stage_view.scope == shell::PlotScope::Current;
-        let sampled = if current_only {
-            usize::from(current.is_some())
+        let mut spectra = BTreeMap::new();
+        let (total, sampled, mut failed) = if comparing {
+            spectra.extend(self.comparison.spectra());
+            self.comparison.counts()
         } else {
-            indices.len()
+            let active = usize::from(current.is_some());
+            (active, active, 0)
         };
-        let total = if current_only { sampled } else { total };
-        self.plot_coverage = [crate::plotting::PlotCoverage::new(total, sampled, 0, 0); 5];
-        for ix in indices
-            .into_iter()
-            .filter(|&ix| !current_only || Some(ix) == current)
-        {
-            let label = self.entry_label(ix);
+        if let Some(ix) = current {
             let fingerprint = self.effective_fingerprint(ix);
-            let color_index = self.group_color_index(ix);
-            let color = self.group_plot_color(ix);
-            if let Some(sp) = self.cache.get(&(ix, fingerprint)) {
-                traces.push(QuadTrace {
-                    color_index,
-                    color,
-                    label,
-                    sp: sp.clone(),
-                    active: Some(ix) == current,
-                });
+            if let Some(sp) = self.cache.peek(&(ix, fingerprint)).or_else(|| {
+                self.spectrum.as_ref().filter(|_| {
+                    self.spectrum_group.as_ref().is_some_and(|group| {
+                        group.ix == ix
+                            && group.fingerprint == fingerprint
+                            && group.path == self.current_path
+                    })
+                })
+            }) {
+                spectra.insert(ix, sp.clone());
+            } else if self.stale_plots.is_some() && !self.load_running {
+                failed += 1;
             }
         }
-        // No catalog selection (default file) or nothing cached yet: fall
-        // back to the active spectrum object.
-        if traces.is_empty() {
+        let mut traces: Vec<_> = spectra
+            .into_iter()
+            .map(|(ix, sp)| QuadTrace {
+                color_index: self.group_color_index(ix),
+                color: self.group_plot_color(ix),
+                label: self.entry_label(ix),
+                sp,
+                active: Some(ix) == current,
+            })
+            .collect();
+        // Preserve the previous single-spectrum view on a failed selection.
+        // It must never stand in for a missing member of a comparison.
+        if traces.is_empty() && !comparing {
             let Some(sp) = &self.spectrum else {
                 return;
             };
@@ -6521,11 +6458,6 @@ impl StudioApp {
                 sp: sp.clone(),
                 active: true,
             });
-        }
-        if (self.stage == Stage::Fit || self.stage_view.scope == shell::PlotScope::Current)
-            && traces.iter().any(|t| t.active)
-        {
-            traces.retain(|t| t.active);
         }
         let colors =
             group_rows::overlay_colors(&traces.iter().map(|t| t.color_index).collect::<Vec<_>>());
@@ -6611,7 +6543,7 @@ impl StudioApp {
             }
         }
         self.plot_coverage =
-            std::array::from_fn(|i| specs[i].coverage(total, sampled, traces.len()));
+            std::array::from_fn(|i| specs[i].coverage(total, sampled, traces.len(), failed));
         if self.stage == Stage::Process
             && let Some((_, hi)) = self
                 .spectrum
@@ -6995,7 +6927,7 @@ impl StudioApp {
             let label = self.entry_label(ix);
             self.load_spectrum(ix, path, label.into(), cx);
         }
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         if !self.filter_text.is_empty() {
             self.apply_filter(cx);
         }
@@ -7145,7 +7077,7 @@ impl StudioApp {
         ) {
             self.select_entry(ix, cx);
         } else {
-            self.ensure_compare_loaded(cx);
+            self.marks_changed(cx);
         }
         self.sync_param_fields(cx);
         self.sync_handles(cx);
@@ -7174,7 +7106,7 @@ impl StudioApp {
                 (scan.start..scan.start + scan.len)
                     .filter(|&ix| !self.group_registry.index_excluded(ix)),
             );
-            self.ensure_compare_loaded(cx);
+            self.marks_changed(cx);
             self.sync_param_fields(cx);
             cx.notify();
         }
@@ -7184,7 +7116,7 @@ impl StudioApp {
         self.group_state.marked.clear();
         if !self.selection.is_empty() {
             self.selection.clear();
-            self.invalidate_explore_plots(cx);
+            self.marks_changed(cx);
             self.sync_param_fields(cx);
             cx.notify();
         }
@@ -7253,7 +7185,7 @@ impl StudioApp {
         }
         let kept: BTreeSet<usize> = self.selection.iter().copied().step_by(10).collect();
         self.selection = kept;
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         self.sync_param_fields(cx);
         cx.notify();
     }
@@ -8554,16 +8486,6 @@ impl StudioApp {
         .detach();
     }
 
-    /// Marked groups whose processed spectra are cached, as LCF standards.
-    pub(crate) fn lcf_standards(&self) -> Vec<(String, Arc<XASSpectrum>)> {
-        cached_marked_spectra(
-            &self.selection,
-            &self.cache,
-            |ix| self.effective_fingerprint(ix),
-            |ix| self.entry_label(ix),
-        )
-    }
-
     /// LCF weights of every frame of the active scan against the marked
     /// standards (a Series trend). Streams per-frame rows; cancel keeps them.
     pub(crate) fn run_series_lcf(&mut self, cx: &mut Context<Self>) {
@@ -8580,12 +8502,119 @@ impl StudioApp {
             cx.notify();
             return;
         }
-        let standards = self.lcf_standards();
-        if standards.len() < 2 || standards.len() != self.selection.len() {
-            self.status =
-                "Mark at least two standards and load every marked spectrum before running LCF."
-                    .into();
+        if self.selection.len() < 2 || self.selection.len() > self.cache.cap().get() {
+            self.status = format!(
+                "Mark between 2 and {} standards for the LCF trend.",
+                self.cache.cap()
+            )
+            .into();
             cx.notify();
+            return;
+        }
+        let standards = cached_marked_spectra(
+            &self.selection,
+            &self.cache,
+            |ix| self.effective_fingerprint(ix),
+            |ix| self.entry_label(ix),
+        );
+        if standards.len() != self.selection.len() {
+            // A plot preview never chooses the scientific reference set. Load
+            // one missing standard at a time and pin all inputs until launch.
+            let Some(targets) = self
+                .selection
+                .iter()
+                .map(|&ix| self.tool_target(ix).filter(|_| ix != NO_ENTRY))
+                .collect::<Option<Vec<_>>>()
+            else {
+                self.set_status(StatusKind::Error, "A marked standard is unavailable.");
+                cx.notify();
+                return;
+            };
+            let mut ready = BTreeMap::new();
+            for target in &targets {
+                let key = (target.ix, target.fingerprint);
+                if let Some(sp) = self.cache.peek(&key) {
+                    ready.insert(key, sp.clone());
+                }
+            }
+            let config = self.tools.lcf_config();
+            let preview = self.batch_preview;
+            self.lcf_gen += 1;
+            let generation = self.lcf_gen;
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.lcf_cancel = Some(cancel.clone());
+            self.lcf_running = true;
+            self.lcf_progress = (0, targets.len());
+            self.status = "Loading marked LCF standards…".into();
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let mut error = None;
+                for target in &targets {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let key = (target.ix, target.fingerprint);
+                    if ready.contains_key(&key) {
+                        continue;
+                    }
+                    let Ok(Some(job)) = this.update(cx, |app, cx| {
+                        if app.lcf_gen != generation
+                            || app.tool_target(target.ix).as_ref() != Some(target)
+                        {
+                            return None;
+                        }
+                        app.lcf_progress.0 = ready.len();
+                        cx.notify();
+                        Some(app.process_group_job(target.ix, target.path.clone(), cx))
+                    }) else {
+                        break;
+                    };
+                    match job.await {
+                        Ok((sp, _)) => {
+                            ready.insert(key, Arc::new(sp));
+                        }
+                        Err(reason) => {
+                            error = Some(format!(
+                                "Cannot load LCF standard {}: {reason}",
+                                target.label
+                            ));
+                            break;
+                        }
+                    }
+                }
+                this.update(cx, |app, cx| {
+                    if app.lcf_gen != generation {
+                        return;
+                    }
+                    app.lcf_running = false;
+                    app.lcf_cancel = None;
+                    if cancel.load(Ordering::Relaxed) {
+                        app.status = "LCF trend cancelled before fitting".into();
+                    } else if let Some(error) = error {
+                        app.set_status(StatusKind::Error, error);
+                    } else if ready.len() != targets.len()
+                        || app.active_scan != Some(scan_ix)
+                        || app.batch_preview != preview
+                        || app.tools.sync_range(cx).is_err()
+                        || app.tools.lcf_config() != config
+                        || app.selection.len() != targets.len()
+                        || targets.iter().any(|t| {
+                            !app.selection.contains(&t.ix)
+                                || app.tool_target(t.ix).as_ref() != Some(t)
+                        })
+                    {
+                        app.status = "LCF inputs changed. Run the trend again.".into();
+                    } else {
+                        for (key, sp) in ready {
+                            app.cache.put(key, sp);
+                        }
+                        app.run_series_lcf(cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
             return;
         }
         let Some(scan) = self.catalog.scans.get(scan_ix) else {
@@ -9399,12 +9428,8 @@ impl StudioApp {
             },
             extensions: self.project_extensions.clone(),
             embedded: Default::default(),
-            raw_files: (0..self.catalog.len())
-                .map(|i| self.catalog.path(i))
-                .chain(self.project_raw_files.iter().cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect(),
+            catalog: Some(Arc::new(self.catalog.index_parts())),
+            raw_files: self.project_raw_files.clone(),
             origin: self.project_path.clone(),
             source_origins: self.project_source_origins.clone(),
             data_storage: self.project_storage,
@@ -9412,103 +9437,7 @@ impl StudioApp {
     }
 
     fn save_project_confirmed(&mut self, cx: &mut Context<Self>) {
-        if self.project_saving {
-            return;
-        }
-        if self.project_storage == crate::project::DataStorage::Embedded && self.catalog.scanning {
-            self.pending_close = None;
-            self.status =
-                "Wait for the folder scan to finish before embedding all imported data.".into();
-            cx.notify();
-            return;
-        }
-        let project = self.project_file();
-        let saved_measurement_ids: std::collections::BTreeSet<_> = project
-            .series_measurements
-            .runs
-            .iter()
-            .filter(|r| r.complete && !r.cancelled)
-            .map(|r| r.id.clone())
-            .collect();
-        let history_revision = self.assistant_history_revision;
-        let generation = self.project_generation;
-        let mode = self.project_storage;
-        let folder = self
-            .project_path
-            .as_ref()
-            .and_then(|p| p.parent())
-            .map(PathBuf::from)
-            .or_else(|| self.source_dir.clone())
-            .or_else(|| self.spectrum_file_folder())
-            .or_else(crate::settings::home_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        let name = self
-            .project_path
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or("project.rxs".into());
-        let rx = cx.prompt_for_new_path(&folder, Some(&name));
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = rx.await else {
-                // The save dialog was cancelled: keep the window open.
-                this.update(cx, |app, _| app.pending_close = None).ok();
-                return;
-            };
-            if path.extension().is_none() {
-                path.set_extension(crate::project::PROJECT_EXTENSION);
-            }
-            this.update(cx, |app, cx| {
-                app.project_saving = true;
-                app.status = "Saving project…".into();
-                cx.notify();
-            })
-            .ok();
-            let save_path = path.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let saved = crate::project::save_with_storage(&save_path, &project, mode);
-                    if saved.is_ok() {
-                        crate::series_measurements::recovery::acknowledge_saved(&project);
-                    }
-                    saved.map(|header| (header, project.content_fingerprint()))
-                })
-                .await;
-            this.update(cx, |app, cx| {
-                app.project_saving = false;
-                match result {
-                    Ok((header, fingerprint)) => {
-                        if app.project_generation == generation {
-                            app.saved_fingerprint = fingerprint;
-                            app.settle_saved_fingerprint = false;
-                            app.measurements.acknowledge_saved(&saved_measurement_ids);
-                            app.project_path = Some(path.clone());
-                            app.project_header = Some(header);
-                            app.assistant_history_saved_revision = history_revision;
-                            if app.assistant_history_revision == history_revision {
-                                app.assistant_history.limit =
-                                    Some(app.structure.settings.assistant_history_limit);
-                                app.assistant_history.prune_for_save();
-                            }
-                        }
-                        app.set_status(StatusKind::Success, format!("Saved {}", path.display()));
-                        app.remember_project(path.clone());
-                        if let Some(intent) = app.pending_close.take() {
-                            app.finish_close(intent, cx);
-                        }
-                    }
-                    Err(error) => {
-                        app.pending_close = None;
-                        app.set_status(StatusKind::Error, format!("Save failed: {error}"));
-                        app.record_job_error("save project", error);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
+        self.save_project_then(None, cx);
     }
 
     fn spectrum_file_folder(&self) -> Option<PathBuf> {
@@ -9552,6 +9481,18 @@ impl StudioApp {
             cx.notify();
             return;
         }
+        self.request_leave(shell::unsaved::Leave::Open { path, data }, cx);
+    }
+
+    /// Load a project after unsaved work was saved or knowingly discarded.
+    /// `approved` is the saved revision; anything newer asks again.
+    fn load_approved_project(
+        &mut self,
+        path: PathBuf,
+        data: Option<shell::path_routing::RoutedImport>,
+        approved: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_routed_import.clear();
         self.project_load_generation += 1;
         let generation = self.project_load_generation;
@@ -9568,13 +9509,23 @@ impl StudioApp {
         });
         cx.spawn(async move |this, cx| {
             let result = job.await;
+            let changed =
+                result.is_ok() && shell::unsaved::changed_since(&this, approved, cx).await;
             this.update(cx, |app, cx| {
                 if app.project_load_generation != generation {
+                    return;
+                }
+                if changed {
+                    let path = recent_path;
+                    app.request_leave(shell::unsaved::Leave::Open { path, data }, cx);
                     return;
                 }
                 match result {
                     Ok((project, next, registry)) => {
                         app.apply_project(project, next, registry, cx);
+                        if recent_path.file_name() == Some("Update recovery.rxs".as_ref()) {
+                            app.mark_unsaved();
+                        }
                         app.remember_project(recent_path);
                         app.pending_routed_import.extend(data);
                         app.finish_routed_import(cx);
@@ -9661,7 +9612,7 @@ impl StudioApp {
         );
         for run in &mut self.measurements.archive.fit_runs {
             if !run.complete {
-                Arc::make_mut(run).finish(true);
+                Arc::make_mut(run).interrupt();
             }
         }
         self.analysis.mcr_generation_advance();
@@ -9812,6 +9763,8 @@ impl StudioApp {
             self.pending_project_spectrum = project.spectrum_file.clone();
             let mut files = project.raw_files;
             files.extend(project.spectrum_file);
+            // The catalog is rebuilt from this list, so it is already project content.
+            self.project_raw_files = files.clone();
             if files.is_empty() {
                 self.restore_project_selection(cx);
             } else {
@@ -9823,7 +9776,7 @@ impl StudioApp {
         self.group_state.current = self.group_state.current.take().or(restored_current);
         self.selected = None;
         self.resolve_group_state();
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         if self.fit_result.is_some()
             || (self.fit_mode == crate::rmc_fitting::FitMode::Rmc
                 && self.rmc.project.saved.is_some())
@@ -9835,25 +9788,12 @@ impl StudioApp {
             self.set_fit_step(shell::fit_workspace::FitStep::Model, cx);
         }
         self.sync_param_fields(cx);
+        self.mark_saved();
         self.status = "project loaded".into();
         if self.spectrum.is_some() {
             self.schedule_recompute(cx);
         }
-        // A project opened from disk starts clean; recovered copies and other
-        // projects without a file start unsaved.
-        self.saved_fingerprint = None;
-        self.settle_saved_fingerprint = false;
-        if self.project_path.is_some() {
-            self.mark_project_clean();
-        }
         cx.notify();
-    }
-
-    /// Treat the current state as saved, and re-record it once restored
-    /// sources finish loading (see `settle_saved_fingerprint`).
-    pub(crate) fn mark_project_clean(&mut self) {
-        self.saved_fingerprint = self.project_file().content_fingerprint();
-        self.settle_saved_fingerprint = true;
     }
 
     /// Attach provenance to a fit result restored from a project. A joint fit
@@ -9913,76 +9853,6 @@ impl StudioApp {
         }
     }
 
-    fn settle_saved_fingerprint(&mut self) {
-        if self.settle_saved_fingerprint
-            && !self.catalog.scanning
-            && self.pending_overrides.is_empty()
-            && self.pending_project_spectrum.is_none()
-            && self.pending_derived.is_none()
-        {
-            self.settle_saved_fingerprint = false;
-            self.saved_fingerprint = self.project_file().content_fingerprint();
-        }
-    }
-
-    fn has_unsaved_changes(&self) -> bool {
-        self.project_file()
-            .has_unsaved_changes(self.saved_fingerprint)
-    }
-
-    /// Ask before closing the window or quitting with unsaved changes.
-    /// Returns `true` when it is safe to proceed now; otherwise a native
-    /// Save / Don't Save / Cancel prompt decides later. Save runs the normal
-    /// save dialog and proceeds only after the file is written.
-    pub(crate) fn confirm_close(
-        &mut self,
-        intent: CloseIntent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        // A prompt or its save dialog is already open.
-        if self.pending_close.is_some() {
-            return false;
-        }
-        if !self.has_unsaved_changes() {
-            self.close_assistant_session(cx);
-            return true;
-        }
-        let message = match &intent {
-            CloseIntent::CloseWindow => "Save changes before closing?",
-            CloseIntent::Quit => "Save changes before quitting?",
-            CloseIntent::OpenPaths(_) => "Save changes before opening another analysis?",
-        };
-        let answer = window.prompt(
-            gpui::PromptLevel::Warning,
-            message,
-            Some("Your changes to this project will be lost if you don't save them."),
-            &[
-                gpui::PromptButton::ok("Save…"),
-                gpui::PromptButton::new("Don't Save"),
-                gpui::PromptButton::cancel("Cancel"),
-            ],
-            cx,
-        );
-        self.pending_close = Some(intent);
-        cx.spawn(async move |this, cx| {
-            let choice = answer.await.ok();
-            this.update(cx, |app, cx| match choice {
-                // An in-flight save also finishes the close when it succeeds.
-                Some(0) => app.save_project_confirmed(cx),
-                Some(1) => {
-                    if let Some(intent) = app.pending_close.take() {
-                        app.finish_close(intent, cx);
-                    }
-                }
-                _ => app.pending_close = None,
-            })
-            .ok();
-        })
-        .detach();
-        false
-    }
-
     fn close_assistant_session(&mut self, cx: &mut Context<Self>) {
         if let Some(assistant) = self.assistant.take() {
             assistant.update(cx, |assistant, cx| assistant.analysis_closed(cx));
@@ -9997,47 +9867,6 @@ impl StudioApp {
                     .update(cx, |_, window, _| window.remove_window())
                     .ok();
             });
-        }
-    }
-
-    /// Close or quit without asking again.
-    fn finish_close(&mut self, intent: CloseIntent, cx: &mut Context<Self>) {
-        self.close_assistant_session(cx);
-        match intent {
-            CloseIntent::Quit => cx.quit(),
-            CloseIntent::OpenPaths(paths) => self.route_paths(paths, true, cx),
-            CloseIntent::CloseWindow => {
-                let main = self.main_window;
-                cx.defer(move |cx| {
-                    main.update(cx, |_, window, _| window.remove_window()).ok();
-                });
-            }
-        }
-    }
-
-    /// Native document requests reuse this window while protecting unsaved
-    /// merge, alignment and fitting work with the existing save flow.
-    pub(crate) fn open_paths_from_desktop(
-        &mut self,
-        paths: Vec<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if paths.is_empty() {
-            return;
-        }
-        if let Some(CloseIntent::OpenPaths(queued)) = &mut self.pending_close {
-            queued.extend(paths);
-            *queued = crate::desktop_open::unique_paths(std::mem::take(queued));
-            cx.notify();
-            return;
-        }
-        if !paths.iter().any(|path| crate::project::is_project(path)) {
-            self.route_paths(paths, true, cx);
-            return;
-        }
-        if self.confirm_close(CloseIntent::OpenPaths(paths.clone()), window, cx) {
-            self.route_paths(paths, true, cx);
         }
     }
 
@@ -10870,7 +10699,6 @@ impl StudioApp {
 
 impl Render for StudioApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.settle_saved_fingerprint();
         self.settle_restored_fit();
         if let Some(source) = self.measurement_import.take() {
             self.open_measurement_editor(source, window, cx);

@@ -8,6 +8,16 @@ This guide describes **rexafs 0.2.13**, including confirmation for matching
 files and dismissal of pending imports. Screenshot captions identify their
 actual versions and capture builds.
 
+## Start an analysis
+
+In the development build, choose **Import spectra…** for measurements or
+**Open project…** for a saved `.rxs` file. **Reopen** opens the project named
+beside it. You can also drop a file or folder onto the workspace.
+
+To try the tools without your own data, choose **Open Cu example** for one
+copper spectrum or **Synthetic copper reduction…** for a series of 50 simulated
+spectra.
+
 ## Import and review
 
 Choose **Import…** or drop a measurement file into the workspace. The plotted
@@ -211,13 +221,27 @@ name (or **derived** for a calculated result), the quantity, such as
 absorption-edge energy E₀ in eV once processing or a fixed E₀ setting provides
 it. Hover a row for its full name and path.
 
-Select a group to make it **current** and edit its settings in the inspector;
-the current group has a solid accent background. **Marks** select groups for
-comparisons and bulk actions without changing the current group; a mark is
-shown only by the row's checkbox. Filtering or collapsing rows can hide marked groups without
-unmarking them; check the marked/hidden count before bulk actions. Comparison
-plots offer **Preview 12**, **Plot all** and a **Gradient** color option. Sampling
-changes only the display; it does not exclude inputs from PCA or MCR. Use
+Select a group to make it **current** and edit its settings in the inspector.
+The current group has a solid accent background. Use the checkboxes to **mark**
+groups for comparisons and bulk actions without changing the current group.
+Filtering or collapsing rows can hide marked groups without unmarking them.
+Check the marked and hidden counts before bulk actions.
+
+In the unreleased source checkout, marking groups in **Current** view defers
+comparison processing until you select **Compare** on a processing plot.
+The initial view includes all groups through 64 spectra. Larger sets open in
+**Preview 12**, which keeps the current spectrum and samples the other marks
+at evenly spaced positions in group order. Choose **Plot all** for up to 2,048
+spectra or **Cancel loading** to return to the current spectrum. The active
+batch of up to eight spectra may finish after cancellation.
+
+The [comparison loader](https://github.com/Ameyanagi/rexafs/blob/dev/crates/rexafs-gui/src/app/comparison.rs)
+reserves up to 128 MiB for the additional curves’ x and y coordinates across
+the five processing plots. The current spectrum, processing caches and renderer
+use separate memory. If the budget is reached, the plot is labeled partial.
+Each plot reports omitted, unavailable or failed spectra and groups without
+the requested quantity. Reduce the selection to inspect omitted groups.
+**Gradient** changes the display colors. Sampling does not exclude inputs from PCA or MCR. Use
 [Series](/docs/desktop/series/) to inspect individual scan frames.
 
 Right-click a group to rename it, duplicate it, add an available channel, or

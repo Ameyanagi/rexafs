@@ -130,6 +130,7 @@ impl StudioApp {
         // Every requested operand is ready: the GUI's marked-spectra collector
         // must not silently reduce the reference set by skipping missing caches.
         self.selection = references;
+        self.marks_changed(cx);
         self.open_tool(tool, cx);
         self.tools.lcf_space = space;
         self.tools.pca_center = request.center;

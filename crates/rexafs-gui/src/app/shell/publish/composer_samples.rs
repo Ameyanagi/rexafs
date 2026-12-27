@@ -214,8 +214,8 @@ impl StudioApp {
     pub(super) fn ensure_composer_samples(&mut self, cx: &mut Context<Self>) {
         self.publish
             .samples
-            .settle_requests(self.compare_gen, self.compare_running);
-        if self.compare_running {
+            .settle_requests(self.composer_gen, self.composer_running);
+        if self.composer_running {
             return;
         }
         // Keep completed results before another batch can evict them from the
@@ -249,10 +249,10 @@ impl StudioApp {
         // At most one cacheful per batch lets the next redraw retain every
         // result, even when the saved selection exceeds the workspace cache.
         requests.truncate(crate::app::PROCESSED_CACHE_CAPACITY);
-        self.ensure_groups_loaded(requests.iter().map(|(_, ix)| *ix).collect(), cx);
+        self.load_composer_batch(requests.iter().map(|(_, ix)| *ix).collect(), cx);
         let keys: Vec<_> = requests.into_iter().map(|(key, _)| key).collect();
         self.publish.samples.attempted.extend(keys.iter().cloned());
-        self.publish.samples.pending = self.compare_running.then_some((self.compare_gen, keys));
+        self.publish.samples.pending = self.composer_running.then_some((self.composer_gen, keys));
     }
 
     /// Resolve labels and colours at render time, retaining stable figure Arcs

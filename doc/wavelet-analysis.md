@@ -27,11 +27,17 @@ let maximum = map.maximum(4.0..=10.0, 1.0..=3.0)?;
 # Ok(()) }
 ```
 
-The selected k interval must be fully measured. Missing normalization and AUTOBK
-run automatically on a copy, using the spectrum's settings; the source remains
-unchanged. Existing unweighted χ(k) is reused. The ordinary Fourier transform
-and its display window do not run implicitly. A native fluorescence-corrected
-XANES-only branch is rejected as unqualified for EXAFS.
+Since 0.2.15, rexafs limits the requested k interval to the measured range
+before applying any taper. The map retains the requested settings and reports
+the interval used in its warnings if either endpoint changed. The overlap must
+contain at least two points on the resampled k grid. Region measurements still
+require the entire region to lie within the selected measured interval.
+
+Missing normalization and AUTOBK run automatically on a copy using the
+spectrum's settings. The source remains unchanged. Existing unweighted χ(k)
+is reused. The ordinary Fourier transform and its display window do not run
+implicitly. A native fluorescence-corrected XANES-only branch is rejected as
+unqualified for EXAFS.
 
 `Wavelet::new` defaults to weight 2, order 100, k sampling 0.05 Å⁻¹, R up to 6 Å
 and no taper. These are rexafs starting choices, not universal optimal settings.

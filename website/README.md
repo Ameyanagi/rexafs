@@ -14,7 +14,7 @@ locked in `bun.lock`. From the repository root:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 bun install --cwd website --frozen-lockfile
 uv run --no-project --python 3.12 website/scripts/generate-python-reference.py
 node website/scripts/generate-typescript-reference.mjs
@@ -87,7 +87,7 @@ Worker. It accepts a FEFF input, displays calculated EXAFS and offers generated
 files and a provenance record for download. Native rexafs 0.2.16 also uses
 ReFEFF 0.4.0; the two browser engines have separate manifests.
 
-`bun run dev` and `bun run build` first prepare both engines. Install `wasm-pack 0.15.0`
+`bun run dev` and `bun run build` first prepare both engines. Install `wasm-pack 0.15.2`
 and the `wasm32-unknown-unknown` target before either command. Cargo's binary
 directory must be on `PATH`; `REXAFS_WASM_PACK` can select an explicit executable.
 The build stages the JavaScript runtime modules listed in the npm package,
