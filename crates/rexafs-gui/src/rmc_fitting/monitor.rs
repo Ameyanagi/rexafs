@@ -38,7 +38,10 @@ impl MonitorGuard {
                     last_memory = Instant::now();
                 }
                 let description = match progress.stage {
-                    PreparedStage::Idle => "Waiting between calculations".to_string(),
+                    PreparedStage::Idle if progress.stats.requests == 0 => {
+                        "Starting the calculator".to_string()
+                    }
+                    PreparedStage::Idle => "Preparing results".to_string(),
                     PreparedStage::Paths => format!(
                         "Building paths for atom {} · {} candidate extensions · {} paths retained",
                         progress.absorber.unwrap_or(0) + 1,

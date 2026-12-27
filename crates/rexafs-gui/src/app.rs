@@ -9711,14 +9711,6 @@ impl StudioApp {
         self.fit_ranges = project.fit_ranges;
         self.fit_mode = project.fit_mode;
         self.rmc = shell::rmc::RmcState::from_project(project.rmc);
-        if let Some(saved) = &self.rmc.project.saved {
-            self.rmc.request = Some(saved.request.clone());
-            self.rmc.live = Some(saved.progress.clone());
-            self.rmc.phase = "Saved run · ready to resume".into();
-            if self.fit_mode == crate::rmc_fitting::FitMode::Rmc {
-                self.stage_view.fit_step = shell::fit_workspace::FitStep::Results;
-            }
-        }
         self.restore_rmc_plots(cx);
         self.fit_history = project.fit_history;
         self.joint = shell::joint_fit::JointState {
@@ -9777,13 +9769,21 @@ impl StudioApp {
         self.selected = None;
         self.resolve_group_state();
         self.marks_changed(cx);
-        if self.fit_result.is_some()
-            || (self.fit_mode == crate::rmc_fitting::FitMode::Rmc
-                && self.rmc.project.saved.is_some())
-        {
+        let saved_rmc =
+            self.fit_mode == crate::rmc_fitting::FitMode::Rmc && self.rmc.project.saved.is_some();
+        if self.fit_result.is_some() || saved_rmc {
             self.set_fit_step(shell::fit_workspace::FitStep::Results, cx);
             self.stage_view.fit_result_tab = 0;
             self.stage_view.fit_show_batch = false;
+            // A standalone checkpoint carries its own spectrum. The Data stage
+            // would show the empty welcome screen after a successful open.
+            if saved_rmc
+                && self.source_dir.is_none()
+                && self.project_raw_files.is_empty()
+                && self.derived.is_empty()
+            {
+                self.set_stage(Stage::Fit, cx);
+            }
         } else if !self.fit_paths.is_empty() {
             self.set_fit_step(shell::fit_workspace::FitStep::Model, cx);
         }
