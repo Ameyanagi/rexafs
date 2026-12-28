@@ -27,6 +27,25 @@ initialization, input arrays and memory cleanup. Calculations are synchronous;
 use a Web Worker for long processing so the page remains responsive. Load input
 through the browser and pass arrays to `Spectrum`.
 
+## How do I choose the right channels?
+
+In [Process a spectrum](/app/), choose **Open data file** or **Load Cu
+example**. Check the filename, scan and signal. A transmission signal
+uses the natural logarithm of the incident intensity divided by the
+transmitted intensity. For fluorescence yield, select the detector
+columns to sum and the incident monitor to divide by.
+
+For an HDF5 file with no detected scan, **Dataset selection and saved
+arrays** opens automatically. Select the energy and signal vectors from
+the same acquisition and choose **Use selected vectors**. The vectors
+must be real and have the same length. Check the units and column
+assignments before processing. Matching lengths alone cannot confirm that
+the channels belong together.
+
+If you change the highlighted vectors, processing waits until you apply
+the new selection or choose **Restore selection**. The exported record
+identifies the paths and columns used in the calculation.
+
 ## Can ReFEFF run in WASM?
 
 Yes. [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)

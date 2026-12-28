@@ -37,20 +37,21 @@ const canonical = new URL(url('app/scattering/'), Astro.site).href;
       <div class="scattering-layout">
         <section class="controls scattering-controls" aria-labelledby="input-title">
           <h2 id="input-title"><span class="section-number">01</span> Atomic model</h2>
-          <div class="scattering-source-actions">
-            <div><label class="file-label" for="feff-file">Open feff.inp</label><input id="feff-file" type="file" accept=".inp,.txt,text/plain" aria-describedby="feff-input-help" /></div>
-            <button id="load-znse" class="secondary-button" type="button">Load ZnSe test input</button>
+          <div class="source-actions">
+            <button id="open-feff" class="secondary-button" type="button" aria-describedby="feff-input-help">Open feff.inp…</button>
+            <input id="feff-file" type="file" accept=".inp,.txt,text/plain" hidden />
+            <button id="load-znse" class="secondary-button" type="button">Load ZnSe example</button>
           </div>
-          <p id="feff-source-name" class="source-name">No input loaded</p>
+          <p id="feff-source-name" class="source-name" role="status">No input loaded</p>
           <label class="file-label editor-label" for="feff-input">FEFF input</label>
           <textarea id="feff-input" spellcheck="false" autocapitalize="off" autocomplete="off" rows="20" aria-describedby="feff-input-help" placeholder="Paste a feff.inp file or load the ZnSe test input."></textarea>
           <p id="feff-input-help" class="field-help">Up to 1 MiB. The input defines the absorber, atomic coordinates, potentials and calculation cards.</p>
           <details class="scattering-help">
             <summary>Auxiliary files</summary>
-            <label class="file-label" for="aux-files">Add files beside feff.inp</label>
-            <input id="aux-files" type="file" multiple aria-describedby="aux-help" />
-            <p id="aux-help" class="field-help">Use matching filenames in INCLUDE cards. This picker adds files to the root folder: up to 64 files and 8 MiB including the input.</p>
-            <ul id="aux-list" class="aux-list" aria-label="Auxiliary files"></ul>
+            <button id="open-aux" class="secondary-button" type="button" aria-describedby="aux-help">Add auxiliary files…</button>
+            <input id="aux-files" type="file" multiple hidden />
+            <p id="aux-help" class="field-help">Use matching filenames in INCLUDE cards. Add up to 64 files beside feff.inp, with a total limit of 8 MiB including the input.</p>
+            <ul id="aux-list" class="aux-list" aria-label="Auxiliary files" aria-live="polite"></ul>
             <button id="clear-aux" class="text-button" type="button" disabled>Clear auxiliary files</button>
           </details>
           <div class="process-actions"><button id="run-feff" class="primary-button" type="button" disabled>Run calculation</button><button id="cancel-feff" class="secondary-button" type="button" disabled>Cancel</button></div>

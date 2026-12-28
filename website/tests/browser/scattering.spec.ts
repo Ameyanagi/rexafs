@@ -75,6 +75,8 @@ test('released ReFEFF runs the complete ZnSe example locally and exports native-
   expect(requests.some(request => /\/refeff\/(?:refeff\.wasm|index\.mjs)/.test(request.url))).toBe(false);
   await page.locator('#load-znse').click();
   await expect(page.locator('#run-feff')).toBeEnabled();
+  await expect(page.locator('#feff-source-name')).toContainText('ZnSe test input · includes Kr');
+  await expect(page.locator('#feff-file')).toBeHidden();
   const input = await page.locator('#feff-input').inputValue();
   expect(hash(input)).toBe(referenceRecord.input.sha256);
   await page.evaluate(() => {
@@ -133,6 +135,7 @@ test('released ReFEFF runs the complete ZnSe example locally and exports native-
     await testInfo.attach(name, { path, contentType: name.endsWith('.dat') ? 'text/plain' : 'application/octet-stream' });
   }
   expect(compared).toBe(4010);
+  await page.locator('#output-file').selectOption('chi.dat');
   const provenancePath = testInfo.outputPath('scattering-provenance.json');
   writeFileSync(provenancePath, JSON.stringify(provenance, null, 2) + '\n');
   await testInfo.attach('scattering-provenance.json', { path: provenancePath, contentType: 'application/json' });
@@ -147,6 +150,7 @@ test('released ReFEFF runs the complete ZnSe example locally and exports native-
   await page.evaluate(() => new Promise<void>(resolve => { window.scrollTo(0, 0); requestAnimationFrame(() => resolve()); }));
   await page.screenshot({ path: testInfo.outputPath('scattering-mobile.png'), fullPage: true });
   await page.locator('#feff-input').fill(input + '\n* Edited after this calculation.\n');
+  await expect(page.locator('#feff-source-name')).toContainText('· edited');
   await expect(page.locator('#scattering-stale')).toBeVisible();
   await expect(page.locator('#download-output')).toBeDisabled();
   await expect(page.locator('#download-scattering-record')).toBeDisabled();
@@ -159,14 +163,23 @@ test('local input files preserve auxiliary bytes and missing includes return a s
   test.setTimeout(60_000);
   await page.goto(base + '/app/scattering/');
   const input = 'INCLUDE model.inp\n';
-  await page.locator('#feff-file').setInputFiles({ name: '銅.inp', mimeType: 'text/plain', buffer: Buffer.from(input) });
+  const rootChooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Open feff.inp…' }).click();
+  await (await rootChooser).setFiles({ name: '銅.inp', mimeType: 'text/plain', buffer: Buffer.from(input) });
+  await expect(page.locator('#feff-source-name')).toHaveText('銅.inp');
   await expect(page.locator('#feff-input')).toHaveValue(input);
   await expect(page.locator('#run-feff')).toBeEnabled();
   await page.getByText('Auxiliary files', { exact: true }).click();
-  await page.locator('#aux-files').setInputFiles({ name: 'model.inp', mimeType: 'text/plain', buffer: Buffer.from(minimal) });
+  const auxChooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Add auxiliary files…' }).press('Space');
+  const selection = await auxChooser;
+  expect(selection.isMultiple()).toBe(true);
+  await selection.setFiles({ name: 'model.inp', mimeType: 'text/plain', buffer: Buffer.from(minimal) });
+  await expect(page.locator('#aux-list')).toContainText('model.inp');
   await expect(page.locator('#clear-aux')).toBeEnabled();
   await page.locator('#run-feff').click();
   await expect(page.locator('#download-scattering-record')).toBeEnabled({ timeout: 30_000 });
+  await expect(page.locator('#scattering-summary')).toContainText('1 atom ·');
   const first = await record(page);
   expect(first.calculation).toMatchObject({ exitCode: 0, report: { ok: true, data: { atoms: 1 } } });
   expect(first.inputs.root).toMatchObject({ sourceName: '銅.inp', text: input, sha256: hash(input) });
@@ -181,7 +194,11 @@ test('local input files preserve auxiliary bytes and missing includes return a s
   expect(failed.calculation.exitCode).not.toBe(0);
   expect(failed.calculation.report).toMatchObject({ schema_version: 1, ok: false, error: { message: expect.stringContaining('model.inp') } });
   expect(failed.inputs.auxiliaries).toEqual([]);
+  await page.locator('#feff-input').fill('');
+  await expect(page.locator('#feff-source-name')).toHaveText('No input loaded');
+  await expect(page.locator('#run-feff')).toBeDisabled();
   await runMinimal(page);
+  await expect(page.locator('#feff-source-name')).toHaveText('feff.inp · edited');
 });
 
 test('cancelling engine loading discards the pending run and allows a fresh calculation', async ({ page }) => {
