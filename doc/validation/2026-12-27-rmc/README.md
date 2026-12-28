@@ -6,6 +6,11 @@ checkpoint in every pair. All 48-attempt replays also matched the original
 desktop checkpoint. This short run checks the implementation. It cannot
 establish convergence, physical accuracy or performance on other materials.
 
+The [28 December follow-up](../2026-12-28-rmc/README.md) uses the revised
+core on this page as its baseline. It compares a further round of changes
+over longer runs and tighter cache limits. The measurements here retain
+their original comparison.
+
 ## Release results
 
 | Cache limit and attempts | Build | Setup (s) | Search (s) | Total (s) | Total range (s) | Peak RSS (MiB) |

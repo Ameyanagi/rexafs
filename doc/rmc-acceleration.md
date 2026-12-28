@@ -41,13 +41,23 @@ Requests outside the declared displacement bound fail explicitly. Limits on
 vertices, extensions, paths and contexts prevent unbounded enumeration. The
 atom-to-path map identifies which contributions require updating after a move.
 
+The unreleased [periodic image search](../crates/rexafs/src/xafs/rmc/geometry.rs)
+can skip a translation direction when the cutoff is safely below half the
+[spacing between its lattice planes](../crates/rexafs/src/xafs/structure/lattice.rs).
+After recentering the fractional separation, translating by a nonzero integer
+along that axis leaves a projection of at least half a plane spacing in Å.
+This also holds for skew cells. Near the boundary rexafs keeps the full
+search range. The [catalogue](../crates/rexafs/src/xafs/rmc/paths.rs) includes
+its existing radius tolerance before applying this test. Each remaining
+candidate still undergoes the original Cartesian distance check.
+
 ## Default exact caching and experimental representatives
 
 `AccelerationSettings::default()` selects **exact caching**: `ScatteringBasis::Exact`,
 a 256 MiB snapshot cache, `adaptive: None` and `moments: None`. Omitted JSON
 settings select the same mode. This is the recommended default.
-`ScatteringBasis::Exact` reuses unchanged paths and recalculates affected paths
-using the typed kernels.
+`ScatteringBasis::Exact` reuses unchanged paths. It computes any missing
+curves for affected paths using the typed kernels.
 “Exact” refers to these path evaluations at **fixed reference potentials**; it
 does not mean exact electronic physics, infinite scattering order or equality
 with the rounded file pipeline.
@@ -96,23 +106,47 @@ can return the previously accumulated χ(k). Individual path reports and moment
 calculations still go through their respective reductions. When enabled,
 parallel path work uses the same bounded pool as the absorber calculations.
 
-With `reuse_electronic_inputs = true` and `ScatteringBasis::Exact`, a batch
-spanning more than one worker group can share path curves during a cold
-calculation. Every request must borrow the same k slice. A
-[path key](../crates/rexafs/src/xafs/rmc/prepared.rs) matches the same
-electronic input object, number and order of scatterers, potential assignments,
-absorber-relative Cartesian coordinates and path half-length. Positions and
-lengths in Å must agree bit for bit. A return to the central absorber uses
-potential zero and its periodic images use ordinary scattering potentials.
-There is no geometry tolerance for sharing a path curve.
+Consecutive requests for the same structure and borrowed configuration
+share a validated copy of that geometry. They can also share the list of
+moved atoms if their selected snapshots refer to the same earlier geometry.
+A worker group admits up to one new geometry or path calculation per worker.
+Sites returning a saved sum can join that group, up to 64 requests in total.
+This limits temporary allocations and how long cache changes wait to take
+effect. Results and cache updates still follow request order.
 
-Only completed worker groups contribute entries to the temporary index.
-It holds at most 8,192 weak references, so it cannot keep an evicted curve
-alive. The snapshot budget counts the grid, direct sum when present and
-individual curves, charging shared curves to each snapshot that uses them.
-The reported payload can therefore exceed the physical storage for these
-arrays. See the [cache policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
-and [Cu validation](validation/2026-12-27-rmc/README.md) for measured effects.
+In `ScatteringBasis::Exact`, even two paths at one site can use the same
+sampled curve. Sharing between equivalent sites requires shared electronic
+inputs. All requests in a batch must borrow the same wave-number grid k
+(in Å⁻¹). The [curve index](../crates/rexafs/src/xafs/rmc/prepared.rs)
+matches the electronic context and ordered potential indices in ReFEFF's
+canonical path direction. The leg lengths in bohr and all rotation angles
+in radians must agree bit for bit, including the additional rotation for
+polarized light. These are the inputs to
+[ReFEFF's ordinary path setup](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/path.rs#L67-L123).
+Each directed path keeps its own index, radius test, reported half-length
+in Å and place in the sum. No distance or angle bins enter this comparison.
+
+Workers computing the same curve wait for a single calculation. The index
+holds at most 8,192 weak references, which do not keep evicted curves alive.
+If one snapshot per site exceeds the budget, the next batch can use this
+index on a bit-identical k grid. A full index starts afresh on the next
+batch. Clearing the cache drops the index. The budget counts the geometry,
+grid, path entries and direct sum when present. Each distinct sampled array
+counts once within a snapshot. If two snapshots share an array, both count
+it so either snapshot can be evicted independently. The reported payload can
+therefore exceed the physical storage of those arrays. See the
+[cache policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
+and the [paired Cu measurements](validation/2026-12-28-rmc/README.md).
+
+The [prepared adapter](../crates/rexafs/src/xafs/rmc/prepared.rs) uses the
+full energy contour for electronic preparation. For each subsequent path it
+keeps the increasing part of the output k grid and at least all main energy
+points needed for [path importance](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L3827-L3855).
+Later contour points cannot affect that prefix in the pinned implementation.
+ReFEFF evaluates [each energy independently](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L785-L918)
+and [unwraps phase in increasing index order](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L4011-L4040).
+The regression test in the adapter compares sampled values with the full
+energy loop, both with and without linear polarization.
 
 `cache_bytes` bounds retained numerical snapshots, not total process memory.
 Immutable phase tensors, catalogues, representative tables and transient results

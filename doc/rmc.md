@@ -83,10 +83,12 @@ This includes calculations with a single absorbing site. The two levels do not
 multiply the thread count. Electronic preparation remains serial across contexts;
 identical electronic inputs can still share preparation.
 
-The unreleased [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) also
-allows spare workers to pick up independent path calculations when a full
-group mixes cached and changed sites. It retains the same thread limit and
-ordered sums.
+The unreleased [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) groups
+sites that need new scattering work. Sites with a reusable spectrum for the
+same input geometry can travel with that group. Spare workers can evaluate
+independent paths at a busy site. The thread limit and summation order stay
+fixed. The [prepared-path guide](rmc-acceleration.md#determinism-and-resources)
+explains when two paths can share an exact result.
 
 ```rust
 use rexafs::rmc::AccelerationSettings;
@@ -117,10 +119,12 @@ Implementation: [bounded pool and path evaluation](../crates/rexafs/src/xafs/rmc
 ## Default calculator and experimental adaptive mode
 
 Use `PreparedRefeffCalculator` with `AccelerationSettings::default()` for the
-recommended **exact caching** mode. Unchanged paths are reused and changed paths
-are recalculated with typed ReFEFF kernels at fixed reference electronic
-potentials. The default cache budget is 256 MiB; adaptive training and moment
-approximations are disabled. Omitted JSON settings use these same defaults. The unreleased desktop applies
+recommended **exact caching** mode. A changed path can reuse an exact result
+when its [scattering inputs match](rmc-acceleration.md#determinism-and-resources).
+The calculator uses typed ReFEFF kernels at fixed reference electronic
+potentials for the remaining paths. The default cache budget is 256 MiB.
+Adaptive training and moment approximations are disabled. Omitted JSON
+settings use these same defaults. The unreleased desktop applies
 an [automatic runtime memory policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
 after construction; this is separate from experimental approximate basis training.
 

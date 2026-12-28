@@ -22,13 +22,42 @@
    memory. **Stop and save** ends the worker. A completed budget alone cannot
    establish convergence. Inspect the trend and structural diagnostics.
 
+If a cache warning appears, you can keep the fit running. Open **Run details**
+and compare **Active path reuse** with **Exact path calculations**. A site
+miss means the calculator could not use a saved snapshot for that absorber.
+It can still reuse [matching individual paths](rmc-acceleration.md#determinism-and-resources).
+To keep a snapshot for every absorber, use the **One snapshot per absorber**
+estimate as a starting point if memory permits. The estimate rounds up to
+whole MiB and excludes [other application memory](rmc-structural-evolution.md#cache-memory-and-responsive-preparation).
+For a saved run, the **last session** heading identifies the cache statistics
+recorded in the checkpoint. Changing a limit takes effect on the next start.
+The total active time includes earlier sessions and excludes pauses.
+
 To return after closing the app, choose **Open checkpoint…** for a specific
 `checkpoint.json` or **Recover latest run** for the latest recovery file.
 Both controls are available on every RMC step while idle. The checkpoint
 includes the spectrum, model, settings and random sequence. You can resume with
 no groups open. A project that contains just the saved RMC run opens directly
-in **Fit → Results**. If the active spectrum differs, **Resume saved run →**
-still uses the saved inputs. Starting a new run instead uses the current draft.
+in **Fit → Results**. To change the scattering cache before resuming, enter a
+limit in **Cache memory (MiB)** next to **Resume saved run →** or clear the
+field for **Auto**. You can do this without choosing a structure again.
+The [numeric fields](../crates/rexafs-gui/src/widgets/numeric_field.rs)
+accept full-width digits such as `２７` and the minus sign `−` used on plots.
+Enter the number alone, without the unit or thousands separators. If the
+text is invalid, correct it or choose **Restore previous value**. The
+resume button becomes available when the displayed settings are valid.
+**Run details** describes the last session until the next one starts.
+
+Once a run reaches its limit, enter how many more steps to run in
+**Additional attempts** or, for a population search, **Additional generations**.
+Choose **Continue optimization →**. The increase must be positive and the
+new total must be at most 1,000,000,000. For example, adding two attempts
+after two completed attempts gives four in total. The
+[continuation logic](../crates/rexafs-gui/src/rmc_fitting.rs) keeps the
+saved model, random sequence and cooling schedule.
+
+If the active spectrum differs, **Resume saved run →** still uses the saved
+inputs. Starting a new run instead uses the current draft.
 
 Checkpoints are saved after preparation, about every 30 seconds at step
 boundaries, on pause and when stopping or finishing. The desktop streams the
@@ -56,8 +85,9 @@ run. Older previews may lack a record of the applied inputs.
 
 The [worker and exporter](../crates/rexafs-gui/src/rmc_fitting.rs) and
 [desktop controls](../crates/rexafs-gui/src/app/shell/rmc.rs) implement these
-steps. The [Cu validation record](validation/2026-12-27-rmc/README.md) covers
-recovery, export and the cost of a short exact calculation.
+steps. The [Cu desktop checks](validation/2026-12-27-rmc/README.md) cover
+recovery and export. The [paired release runs](validation/2026-12-28-rmc/README.md)
+measure setup, coordinate moves and memory use on the same example.
 
 ## Historical desktop workflow
 
