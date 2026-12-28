@@ -9,10 +9,27 @@ analysis. See the [desktop workflow](rmc-desktop-workflow.md) for GUI controls.
 The advanced session APIs below are Rust-only; Python and TypeScript bindings
 do not yet expose RMC.
 
-For a short, checked fit before any Monte Carlo moves, see
-[Gradient fit](rmc-gradient.md). It accepts a proposed structure only after
-the full prepared score decreases. Standard RMC still starts from the input
-geometry unless you explicitly select the gradient fit.
+For a checked coordinate fit before any Monte Carlo moves, see
+[Gradient fit](rmc-gradient.md). This optional step requires unpolarized
+data, fixed ΔE₀ and an exact prepared calculator. Standard RMC starts
+from the input geometry unless you explicitly request a gradient fit.
+
+In the **unreleased build**, [`GradientSettings::default()`](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+uses `GradientPaths::SingleAndDouble`. Two-leg paths (single scattering)
+and three-leg paths (double scattering) guide the coordinate changes.
+The fit accepts a structure only if the full score decreases, including
+structural penalties and every active path within the [configured limits](../crates/rexafs/src/xafs/rmc/options.rs).
+The defaults allow up to four legs and a maximum half-path length
+`R_eff` of 4 Å. Keep these limits fixed when comparing gradient choices.
+
+Use `GradientPaths::All` to check how derivatives from longer paths affect the
+fit. For large catalogues, `GradientPaths::Important` keeps all pairs and
+selects longer paths covering 95% of estimated distance sensitivity per
+absorber, including ties. This can miss angular effects. The
+[acceleration guide](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+explains the cost of these choices. Use `GradientPaths::Single` for the
+radial proposals used in 0.2.18. Saved settings without a path selection
+retain that behavior.
 
 The implementation is original Rust code. It neither incorporates EVAX or
 RMCProfile source nor reads their job formats. The
@@ -323,13 +340,16 @@ states and ReFEFF's temporary workspace. `diagnostics()` retains nonfatal backen
 messages. Cancellation is checked even on cache hits; create a new uncancelled
 calculator to resume after cancellation.
 
-Defaults are cluster radius 6 Å, half-path limit 4 Å, maximum four legs, kmax
-16 Å⁻¹, screening `[4, 2.5]` percent, no SCF, orientational averaging, one worker
-and a 300-second timeout per pipeline. `max_legs=2` selects single scattering.
-`path_criteria=[0,0]` retains weaker paths and can sharply increase cost. Radii,
-order, filtering and reference choice need material-specific convergence checks.
-Large-cluster path enumeration can still dominate: this release has no persistent
-spatial neighbor list or path-level derivative update. Geometry limits are 10,000
+`RefeffCalculator` defaults to a 6 Å cluster radius, a 4 Å half-path limit,
+at most four legs, kmax 16 Å⁻¹, screening `[4, 2.5]` percent, no SCF,
+orientational averaging, one worker and a 300-second timeout per pipeline.
+`max_legs=2` selects single scattering.
+`path_criteria=[0,0]` retains weaker paths and can sharply increase cost.
+The [prepared calculator](rmc-acceleration.md) requires these zero criteria
+and matching radius and leg limits in the catalogue and ReFEFF options.
+Radii, order, filtering and reference choice need material-specific convergence
+checks. Large-cluster path enumeration can still dominate the time spent in
+the `RefeffCalculator` pipeline. Geometry limits are 10,000
 explicit atoms and 1,000 atoms in a local absorber cluster, with bounded periodic
 image searches; they are resource guards, not affordable-size guarantees.
 
@@ -490,7 +510,9 @@ The default remains ordinary mutation of the input structure. Gradient
 initialization changes the starting population and leaves the generation
 and local-refinement budgets untouched. With a prepared ReFEFF calculator,
 `step_with_gradient` also attempts a checked gradient update from each
-new best member. The [desktop algorithm](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+new best member. In the unreleased build these updates reuse the saved
+gradient path choice, including after a cold resume.
+The [desktop algorithm](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
 combines this update with single-site mutations and an ordinary crossover
 when enough child slots are available.
 

@@ -2,25 +2,50 @@
 
 ## Preview, run and recover a fit
 
-For a quick coordinate fit, choose **RMC** and keep ΔE₀ fixed with
-unpolarized scattering. Select **Gradient fit** in **3 · Fit settings**.
-Start with **Gradient starts** set to **1** and **Refinement passes** off. To spend
-longer improving the best start, set **Refinement passes** to **4** or
-**32** before fitting. Each pass uses the latest checked structure.
-The app stops early when another pass fails to improve the full score.
-The app searches with a single-scattering approximation, checks the candidate
-with all configured path orders and keeps only an improvement. **Results**
+For a first coordinate fit in the **unreleased desktop**, choose **RMC** with
+unpolarized scattering and a fixed theoretical energy shift ΔE₀. In **3 · Fit
+settings**, leave **Gradient paths** on **Single + double**, **Gradient starts**
+at **1** and **Refinement passes** off. Select **Gradient fit**.
+The [live view](#following-a-gradient-fit) opens automatically.
+
+The default fit uses pair distances and bond angles to propose new atomic
+positions. It keeps a proposal only when the full EXAFS score, including
+any structural penalties, improves. Keep **Maximum path legs** at **4** to
+include four-leg paths in that score. **Path radius R_eff (Å)** limits half
+the total length of a closed path and defaults to **4 Å**. Reducing the leg
+limit to **3** removes four-leg paths from the score. At **2**, only single
+scattering remains.
+
+Use [**Gradient paths**](../crates/rexafs-gui/src/app/shell/rmc.rs) to change
+which paths guide the proposed moves while keeping the scoring limits fixed.
+
+| Choice | When to use it |
+| --- | --- |
+| **Single + double** | Start here. Two-leg paths give distance information. Three-leg paths also respond to changes in bond angles. |
+| **Top 95%** | Try this when differentiating all longer paths is too expensive. It keeps all pairs and selects longer paths per absorber until they cover 95% of estimated distance sensitivity, including ties. The estimate can miss angular effects and gives no accuracy guarantee. |
+| **All** | Check how the result changes when every varying path within the limits contributes derivatives. Large radii and high leg limits can make this slow. |
+| **Single** | Use the low-cost, distance-only proposals from 0.2.18. Higher orders stay fixed during each local search. |
+
+Older [projects](../crates/rexafs-gui/src/rmc_fitting.rs) and
+[gradient checkpoints](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+without a path choice retain **Single**. To compare choices, start a new fit
+from the same input and seed. Resuming continues the saved run.
+
+To refine the best start, choose **4** or **32** refinement
+passes before fitting. Each pass starts from the latest checked structure.
+The app stops early when a pass fails to improve the full score. **Results**
 shows the original and checked scores. Zero attempts means that no Monte Carlo
-moves have run. Choose **Start RMC** only if you want to continue. The
-[gradient guide](rmc-gradient.md) explains the trial count and limitations.
-**Export result…** includes `gradient-fit.json` with the search settings,
-proposal counts and outcome. Statistics across starts precede the extra
-passes. The export lists the passes separately.
+moves have run. Choose **Start RMC** only if you want to continue.
+**Export result…** includes `gradient-fit.json` with the settings, proposal
+counts and outcome. Statistics across starts precede the extra passes.
+The [gradient guide](rmc-gradient.md) explains the path counts, trial limits
+and full-score checks.
 
 To explore several structures together, select **Genetic / EA** or
 **Hybrid EA–RMC** and turn **Use gradients** on. Choose **8** starts for
 a first comparison. The [combined search](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
-checks each start and tries to improve each new best structure.
+uses the same **Gradient paths** choice for the starting fits and for
+updates from each new best structure.
 **Moves per child** sets the number of local RMC attempts
 in hybrid mode. **Cancel resume** keeps the previous fit and the requested
 number of extra generations. Once the run bar
@@ -113,6 +138,133 @@ The [worker and exporter](../crates/rexafs-gui/src/rmc_fitting.rs) and
 steps. The [Cu desktop checks](validation/2026-12-27-rmc/README.md) cover
 recovery and export. The [paired release runs](validation/2026-12-28-rmc/README.md)
 measure setup, coordinate moves and memory use on the same example.
+
+### Following a gradient fit
+
+In the unreleased desktop, **Gradient fit** opens **4 · Results** immediately.
+The experimental Fourier magnitude appears while the app calculates the
+input structure. The run bar highlights the current operation. Watch its
+counts to see what is happening between changes to the fit plot.
+
+| Operation | What to watch |
+| --- | --- |
+| **Input spectrum** | The app builds paths and electronic tables, then calculates the absorber spectra. The first completed spectrum for the whole structure is check 0. |
+| **Derivatives** | The app builds distance tables, ranks paths if requested, and calculates how the signal changes with position. The site count tracks scanning. Several paths can share a derivative, so calculations can continue after the last site is scanned. |
+| **Trial moves** | The counter shows proposed moves and how many lowered the estimated loss. The trial limit is a maximum. These moves still need a full check. |
+| **Full check** | The app assembles the spectrum for every absorber and includes the configured paths and structural penalties. If a shorter move is tried, the retry number increases and the site counter starts again. |
+
+The progress bar applies to the current operation. It appears when the
+amount of work or the trial limit is known. Derivative calculations show
+a count because their total depends on which geometries can be reused.
+Each extra pass can repeat the last three operations. Starts that share
+the same derivatives skip the repeated calculation.
+
+The [progress plot](../crates/rexafs-gui/src/app/shell/rmc/gradient_view.rs)
+tracks the lowest objective so far. Separate points mark trials that did
+not improve it. The vertical axis switches to a logarithmic scale when all
+scores are positive and span more than a factor of ten. The spectrum and
+R residual always describe the structure with the best objective. They
+can stay fixed while the latest score changes. A pass can require several
+checks. The quick approximate steps between checks do not produce points.
+
+**Cancel gradient fit** discards the preview and restores the last saved
+run, if any. After a fit finishes, use **Results → Gradient progress** to
+review it, even after opening its checkpoint. With multiple starts, the
+saved plot shows only the selected start and its extra passes. The live
+plot covers all starts. To continue, choose **Fit plots → Start RMC**.
+After Monte Carlo moves begin, use **Convergence** to follow the chain.
+See the [desktop copper example](validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å).
+
+### Inspecting the outer part of the fit
+
+See the [measured Cu comparison](validation/2026-12-28-path-gradients/README.md)
+for the effect of adding passes and changing the path radius.
+
+In the unreleased desktop, choose **Fit plots → High R** to inspect the
+last ångström of the fitted interval. Compare the Fourier magnitudes on
+the left and the magnitude of the complex difference on the right. A phase
+error can leave the first plot almost unchanged. Use **R real + imaginary**
+to see both components. The view includes adjacent context. To fit through
+5 Å, set **R max** to 5 Å in the fit settings. **Path radius** instead
+limits half the length of a closed scattering path. A longer path cutoff
+alone never extends the fitted data window.
+
+The [comparison](../crates/rexafs-gui/src/rmc_fitting/range_residual.rs)
+reports 100 times the sum of squared real and imaginary differences divided
+by the sum of squared measured real and imaginary components. Use the
+`fit-r.csv` rows inside each interval, including its lower endpoint and
+excluding its upper one. The second percentage covers the final 1 Å when
+the window is wider than 1 Å. Very weak or missing measured power can make
+this ratio unavailable or sensitive to noise. This diagnostic uses the same
+k window and weight as the plots. The objective separately applies its R
+window, normalization and any structural penalties.
+
+**Maximum displacement (Å)** limits each atom's distance from its own
+original position across the entire run. The desktop default is 0.20 Å.
+**Starting move size (Å)** sets the initial scale for a single Monte Carlo
+proposal and defaults to 0.05 Å. If many atoms reach the limit, inspect
+the shortest pair distances and repeat the fit with several seeds before
+relaxing it. In the [copper comparison](validation/2026-12-28-path-gradients/README.md#displacement-limits),
+larger limits improved the objective but worsened the fit at 4–5 Å.
+
+### Measuring coordination, distances and angles (unreleased)
+
+The [structure walkthrough](validation/2026-12-28-structures/README.md)
+checks the exported coordinates against the shell tables.
+
+Pause or finish a fit. Under **Shell and angles**, choose the neighbor
+element and enter an upper distance in Å. In a Cu–O–Cu triplet, O is the
+absorber. Both neighbors must be Cu. **Measure shell** counts neighbors at
+distances below the cutoff for each selected absorber. The suggested cutoff,
+when shown, is the midpoint of the first gap of at least two empty bins and
+0.15 Å in the best histogram starting at zero. Check the gap against the
+structure. The choice does not modify scattering or the fit window.
+
+The [measurement](../crates/rexafs-gui/src/rmc_fitting/shell.rs) averages
+coordination over absorbers. Mean and population variance pool included
+distances. Each pair of neighbors supplies one angle, binned every 5°
+including 180° in the last bin. The root mean square displacement uses all
+atoms in input order after removing mean translation. This differs from
+the displacement limit, which applies to individual unwrapped coordinates
+before removing translation. A large number of sites at the limit warrants
+checking other constraints and starting structures.
+
+A distance distribution in one fitted configuration combines sources of
+disorder. It cannot separate thermal motion and static variation by itself.
+See [Fornasini and Grisenti](https://journals.iucr.org/s/issues/2015/05/00/hf5286/index.html)
+for the interpretation of EXAFS disorder. While the measured pair and cutoff
+are current, **Export result…** includes `shell-summary.csv`, `shell-angles.csv`
+and `shell-method.json`. Measure again after changing the cutoff or pair.
+
+### Opening the exported structures
+
+For one file in the unreleased desktop, pause or finish the run, open
+**Results → Structure**, choose a frame and click **Save structure…**.
+The default `.extxyz` preserves coordinates and any periodic cell. For
+coordinates alone, choose `.xyz`. In ReShiki use **3D Studio → Import**
+and choose the Extended XYZ file. The general file opener can start a
+drawing instead. Verify the element count and cell in the 3D inspector.
+
+In the full export, open `best.extxyz` in a viewer that reads Extended
+XYZ. Compare it with `initial.extxyz` to see how the lowest-scoring structure
+differs from the input. For a single RMC chain, `current.extxyz` shows where
+sampling resumes. An accepted uphill move can leave that structure with a
+higher score than the best one. Population runs have no single current
+structure. If you export a separate **Refine best…** result, compare
+`refined.extxyz` with `best.extxyz`. The checkpoint stays unchanged.
+
+The [Extended XYZ writer](../crates/rexafs/src/xafs/rmc/geometry.rs) preserves
+atom order, element symbols and full-precision Cartesian positions in Å.
+Unwrapped positions can lie outside the cell. For periodic structures,
+`Lattice` lists the three Cartesian components of each cell vector in turn
+(a, b, c) in Å, and `pbc="T T T"` marks all three directions as periodic.
+See [ASE’s Extended XYZ format](https://docs.ase-lib.org/ase/io/formatoptions.html#extxyz)
+and [OVITO’s XYZ reader](https://www.ovito.org/docs/current/reference/file_formats/input/xyz.html#extended-xyz-format).
+Finite clusters omit `Lattice` and use `pbc="F F F"`, following the
+[libAtoms Extended XYZ specification](https://github.com/libAtoms/extxyz).
+
+The plain `.xyz` files omit the cell. The configuration JSON files retain it.
+To resume a fit, open `checkpoint.json` in the original app build.
 
 ### Opening an older checkpoint
 

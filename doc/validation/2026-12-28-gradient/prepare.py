@@ -30,6 +30,8 @@ fn worker_action(starts: usize) -> rmc_fitting::Action {
             passes: std::env::var("REXAFS_REPLAY_PASSES")
                 .map_or(0, |n| n.parse().expect("numeric pass limit")),
         }""")
+    if "pub gradient_paths: GradientPaths" in worker:
+        action = action.replace("Action::Gradient {\n", "Action::Gradient {\n            paths: rexafs::rmc::GradientPaths::Single,\n")
 elif "prepare_only: bool," in worker:
     action = """
 fn worker_action(starts: usize) -> bool {

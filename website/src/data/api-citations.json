@@ -20,6 +20,12 @@
     ]
   },
   {
+    "url": "https://docs.ase-lib.org/ase/io/formatoptions.html#extxyz",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/geometry.rs"
+    ]
+  },
+  {
     "url": "https://docs.materialsproject.org/downloading-data/using-the-api/getting-started",
     "sources": [
       "crates/rexafs/src/xafs/structure/db/mp.rs"
@@ -151,6 +157,12 @@
     ]
   },
   {
+    "url": "https://doi.org/10.1351/goldbook.A00296",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability/particles.rs"
+    ]
+  },
+  {
     "url": "https://doi.org/10.2138/am-2003-0423",
     "sources": [
       "crates/rexafs/src/xafs/wavelet/mod.rs"
@@ -174,6 +186,7 @@
     "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md",
     "sources": [
       "crates/rexafs/src/xafs/rmc/evolution.rs",
+      "crates/rexafs/src/xafs/rmc/mod.rs",
       "crates/rexafs/src/xafs/rmc/session/gradient.rs"
     ]
   },
@@ -399,6 +412,12 @@
     "url": "https://www.itl.nist.gov/div898/handbook/eda/section3/eda356.htm",
     "sources": [
       "crates/rexafs/src/xafs/tools.rs"
+    ]
+  },
+  {
+    "url": "https://www.itl.nist.gov/div898/handbook/eda/section3/eda3666.htm",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability/confidence.rs"
     ]
   },
   {
