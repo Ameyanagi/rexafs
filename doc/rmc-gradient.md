@@ -86,6 +86,18 @@ The desktop reports completed starts and passes while it works. An error
 or cancellation before completion discards the entire new initialization,
 including any successful earlier passes.
 
+Start with four passes if you want to improve the spectral fit. In the
+[copper foil comparison](validation/2026-12-28-gradient/README.md#how-many-passes-should-i-try),
+one start with four passes took less time and gave a lower score than
+eight starts without passes on all six seeds. Other structures and
+measurements can give different results. Inspect the changes in
+distances as well as the curve. In the
+[simulated structures](validation/2026-12-28-gradient/README.md#do-further-passes-recover-the-structure),
+a lower spectral error sometimes accompanied larger errors in pair
+distances, even without measurement noise. Extra passes can also fit
+noise in the input. Compare with an independent scan before using a
+lower score to support a structural interpretation.
+
 In Rust, replace the initializer in the previous example with
 
 ```rust
