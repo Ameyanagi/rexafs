@@ -5,9 +5,68 @@
 //! does not give larger models more *prior* probability. This calculation
 //! never treats the number of converged starts as a measure of support.
 use super::{require, RmcError};
-use nalgebra::DMatrix;
+use nalgebra::{Cholesky, DMatrix, Dyn};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+
+mod confidence;
+pub use confidence::PhaseConfidence;
+
+/// Two distinct summaries of one measurement and a fixed library of spectra.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhaseComparison {
+    /// Model probabilities and marginal credible intervals on the chosen grid.
+    pub posterior: PhasePosterior,
+    /// Simultaneous measurement bounds independent of the grid and model priors.
+    pub confidence: PhaseConfidence,
+}
+
+/// One prespecified alternative to the complete reference library in reXAFS 0.2.18.
+/// Use [PhaseEvidence::compare_variants] to keep structural alternatives
+/// separate from the physical phases that can coexist in a mixture.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhaseVariant {
+    /// Dimensionless χ predictions in the same phase order, k grid, calibration
+    /// and normalization as [PhaseEvidence::spectra]. Include S₀² once.
+    pub spectra: Vec<Vec<f64>>,
+    /// Positive prior weight relative to the baseline library's weight of one.
+    /// Equal weights suit equally plausible alternatives. Duplicate libraries
+    /// receive their combined weight, so split the prior deliberately.
+    pub prior_weight: f64,
+}
+
+/// Support for one library after integrating over the common phase models.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhaseVariantProbability {
+    /// Normalized prior probability of this library.
+    pub prior: f64,
+    /// Probability of this library given the measurement and all stated priors.
+    pub posterior: f64,
+    /// Smallest squared whitened residual on this library's grid.
+    pub min_chi_square: f64,
+    /// [Grid resolution](PhasePosterior::max_whitened_grid_step) for this library.
+    pub max_whitened_grid_step: f64,
+    /// Simultaneous bounds and residual diagnostics computed using this library alone.
+    pub confidence: PhaseConfidence,
+}
+
+/// Structural uncertainty across a prespecified set of libraries in reXAFS 0.2.18.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhaseVariantComparison {
+    /// Model probabilities, marginal fractions and predicted χ averaged over
+    /// libraries. Grid counts include every library. Diagnostics give the
+    /// smallest misfit and the largest grid step across libraries.
+    pub posterior: PhasePosterior,
+    /// Baseline first, followed by the alternatives in input order.
+    pub variants: Vec<PhaseVariantProbability>,
+    /// Per phase, the sorted union of all nonempty confidence intervals.
+    /// Disjoint closed ranges stay separate. An empty list means no library
+    /// returned a physical interval for that phase. Consult each library's
+    /// diagnostics before reporting. Ranges for different phases may come
+    /// from different libraries and need not form a feasible mixture.
+    pub confidence_union: Vec<Vec<[f64; 2]>>,
+}
 
 /// Uncertainty of the measured mean χ on its original k grid.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -79,7 +138,7 @@ pub struct PhaseModelProbability {
     pub prior: f64,
     /// Probability of the hypothesis given the data and the stated assumptions.
     pub posterior: f64,
-    /// Number of positive allocations on this hypothesis's simplex.
+    /// Number of positive allocations for this hypothesis across all libraries.
     pub grid_count: usize,
     /// Smallest squared whitened residual on this grid.
     pub min_chi_square: f64,
@@ -93,11 +152,17 @@ pub struct PhasePosterior {
     pub models: Vec<PhaseModelProbability>,
     /// Marginal contributions in input spectrum order.
     pub components: Vec<PhaseContribution>,
-    /// Total number of evaluated fraction vectors.
+    /// Total number of evaluated fraction vectors, counting each library separately.
     pub grid_count: usize,
+    /// Largest change in predicted χ, in noise standard deviations, when
+    /// transferring one grid unit between phases allowed in the same model.
+    /// Zero for singleton models alone. Above one, the grid can skip a narrow
+    /// likelihood peak. Increase the denominator and check convergence before
+    /// interpreting a discrete result as a continuous concentration.
+    pub max_whitened_grid_step: f64,
     /// Smallest squared whitened residual over all models.
     pub min_chi_square: f64,
-    /// Predicted χ averaged over model and fraction uncertainty.
+    /// Predicted χ averaged over model, fraction and any library uncertainty.
     pub mean_chi: Vec<f64>,
 }
 
@@ -136,8 +201,14 @@ fn allocations(total: usize, parts: usize, mut visit: impl FnMut(&[usize])) {
     }
 }
 
+// Factor the shared measurement covariance once, irrespective of library count.
+enum Whitening<'a> {
+    Independent(&'a [f64]),
+    Correlated(Cholesky<f64, Dyn>),
+}
+
 impl PhaseEvidence {
-    fn whitened_residuals(&self) -> Result<DMatrix<f64>, RmcError> {
+    fn whitening(&self) -> Result<Whitening<'_>, RmcError> {
         let points = self.k.len();
         let on_grid = |v: &[f64]| v.len() == points && v.iter().all(|x| x.is_finite());
         require(
@@ -145,24 +216,16 @@ impl PhaseEvidence {
                 && on_grid(&self.k)
                 && self.k.windows(2).all(|w| w[0] < w[1])
                 && on_grid(&self.chi)
-                && !self.spectra.is_empty()
-                && self.spectra.iter().all(|s| on_grid(s)),
+                && !self.spectra.is_empty(),
             "expected finite observations and phase spectra on a common increasing k grid",
         )?;
-        // Unit-sum fractions let us subtract the observation from every
-        // column first. QR preserves the norm and avoids normal equations.
-        let mut residuals = DMatrix::from_fn(points, self.spectra.len(), |i, j| {
-            self.spectra[j][i] - self.chi[i]
-        });
         match &self.noise {
             PhaseNoise::StandardErrors(errors) => {
                 require(
                     on_grid(errors) && errors.iter().all(|&e| e > 0.),
                     "provide one finite positive standard error per independent k point",
                 )?;
-                for (mut row, &error) in residuals.row_iter_mut().zip(errors) {
-                    row /= error;
-                }
+                Ok(Whitening::Independent(errors))
             }
             PhaseNoise::Covariance(rows) => {
                 require(
@@ -175,17 +238,76 @@ impl PhaseEvidence {
                 let factor = covariance.cholesky().ok_or_else(|| {
                     RmcError::Invalid("the measurement covariance must be positive definite".into())
                 })?;
-                require(
-                    factor.l_dirty().solve_lower_triangular_mut(&mut residuals),
-                    "could not whiten phase spectra with the supplied covariance",
-                )?;
+                Ok(Whitening::Correlated(factor))
             }
         }
-        require(
-            residuals.iter().all(|v| v.is_finite()),
-            "nonfinite whitened phase residual",
-        )?;
-        Ok(residuals.qr().r())
+    }
+
+    /// Compare fixed spectra with an independent measurement in reXAFS 0.2.18.
+    ///
+    /// Use this when reporting both Bayesian probabilities and error bars.
+    /// The confidence bounds allow all continuous mixtures of the library,
+    /// even if a phase is absent from the prior. Both summaries assume calibrated
+    /// Gaussian measurement errors and fixed spectra. Neither accounts for
+    /// unknown systematic error. Check alternative structures on held-out scans.
+    /// Inspect both [residual fit](PhaseConfidence::residual_p_value) and
+    /// [grid resolution](PhasePosterior::max_whitened_grid_step) before reporting.
+    ///
+    /// Borrows all inputs and returns owned summaries. Invalid grids, noise,
+    /// model sets or nonfinite calculations return an error. See
+    /// [the phase comparison guide](https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals).
+    pub fn compare(&self) -> Result<PhaseComparison, RmcError> {
+        let (posterior, mut variants) = self.grid_posterior(&[], true)?;
+        Ok(PhaseComparison {
+            posterior,
+            confidence: variants.pop().unwrap().confidence,
+        })
+    }
+
+    /// Compare prespecified reference libraries with one measurement in reXAFS 0.2.18.
+    ///
+    /// The baseline [Self::spectra] has weight one. Alternatives must preserve
+    /// its phase identities and order. All libraries use the same [Self::noise],
+    /// calibration, phase-model priors and uniform positive allocations.
+    /// [Bayesian model averaging](https://sites.stat.washington.edu/www/research/online/hoeting1999.pdf)
+    /// weights each library by its prior times the likelihood averaged over
+    /// models and allocations. Quantiles include absence and pool all libraries.
+    ///
+    /// The confidence union includes every library regardless of probability
+    /// or residual fit. It contains the correct library's simultaneous bounds,
+    /// so it retains at least 95% repeated-measurement coverage if at least one
+    /// fixed library predicts the true mean at the true fractions under the
+    /// stated Gaussian noise. Unknown errors shared by all libraries can still
+    /// bias every result. Choose alternatives independently of this observation.
+    ///
+    /// Borrows the inputs and returns owned results. An empty slice gives the
+    /// baseline alone. In addition to [Self::compare] errors, incompatible
+    /// dimensions, nonpositive or nonfinite weights and grids exceeding two
+    /// million allocations across all libraries return an error.
+    pub fn compare_variants(
+        &self,
+        alternatives: &[PhaseVariant],
+    ) -> Result<PhaseVariantComparison, RmcError> {
+        let (posterior, variants) = self.grid_posterior(alternatives, true)?;
+        let mut confidence_union = vec![Vec::<[f64; 2]>::new(); self.spectra.len()];
+        for (i, ranges) in confidence_union.iter_mut().enumerate() {
+            let mut intervals: Vec<_> = variants
+                .iter()
+                .filter_map(|v| v.confidence.intervals[i])
+                .collect();
+            intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            for [lo, hi] in intervals {
+                match ranges.last_mut() {
+                    Some([_, end]) if lo <= *end => *end = hi.max(*end),
+                    _ => ranges.push([lo, hi]),
+                }
+            }
+        }
+        Ok(PhaseVariantComparison {
+            posterior,
+            variants,
+            confidence_union,
+        })
     }
 
     /// Compare discrete structures or mixtures with a common Gaussian likelihood.
@@ -200,9 +322,37 @@ impl PhaseEvidence {
     /// Use independent data when fitting the candidate structures to another
     /// spectrum. Noise, spectra and model priors are treated as known.
     /// The returned probabilities are relative to the supplied hypotheses.
-    /// Always inspect absolute residuals and sensitivity to prior and grid.
+    /// Check [grid resolution](PhasePosterior::max_whitened_grid_step) and
+    /// repeat on finer grids before varying the priors. Use [Self::compare]
+    /// to check the residual fit and obtain simultaneous confidence bounds.
     pub fn posterior(&self) -> Result<PhasePosterior, RmcError> {
+        Ok(self.grid_posterior(&[], false)?.0)
+    }
+
+    fn grid_posterior(
+        &self,
+        alternatives: &[PhaseVariant],
+        with_confidence: bool,
+    ) -> Result<(PhasePosterior, Vec<PhaseVariantProbability>), RmcError> {
         const MAX_GRID: usize = 2_000_000;
+        let libraries = std::iter::once((&self.spectra, 1.))
+            .chain(alternatives.iter().map(|v| (&v.spectra, v.prior_weight)));
+        let library_count = alternatives.len() + 1;
+        let mut library_prior_sum = 0.;
+        for (spectra, weight) in libraries.clone() {
+            require(
+                spectra.len() == self.spectra.len()
+                    && spectra.iter().all(|s| s.len() == self.k.len() && s.iter().all(|x| x.is_finite()))
+                    && weight.is_finite() && weight > 0.,
+                "each phase library needs matching finite spectra and a positive finite prior weight",
+            )?;
+            library_prior_sum += weight;
+        }
+        require(
+            library_prior_sum.is_finite(),
+            "phase library prior sum overflow",
+        )?;
+        let whitening = self.whitening()?;
         require(
             self.denominator > 0
                 && self.threshold > 0.
@@ -234,8 +384,8 @@ impl PhaseEvidence {
                 }
             }
             require(
-                count <= MAX_GRID - grid_count,
-                "phase grid exceeds two million allocations",
+                count <= MAX_GRID / library_count - grid_count,
+                "phase grid exceeds two million allocations across all libraries",
             )?;
             grid_count += count;
             prior_sum += model.prior_weight;
@@ -248,73 +398,163 @@ impl PhaseEvidence {
             });
         }
         require(prior_sum.is_finite(), "phase prior sum overflow")?;
-        let r = self.whitened_residuals()?;
-        let fraction = |v: usize| v as f64 / self.denominator as f64;
-        let mut residual = vec![0.; r.nrows()];
-        let mut scores = Vec::with_capacity(grid_count);
-        let mut min_chi_square = f64::INFINITY;
         for model in &mut models {
             model.prior /= prior_sum;
-            allocations(self.denominator, model.phases.len(), |units| {
-                residual.fill(0.);
-                for (&index, &amount) in model.phases.iter().zip(units) {
-                    let w = fraction(amount);
-                    for (v, x) in residual.iter_mut().zip(r.column(index)) {
-                        *v += w * x;
+        }
+
+        let n = self.spectra.len();
+        let fraction = |v: usize| v as f64 / self.denominator as f64;
+        let mut variants = Vec::new();
+        let mut scores = Vec::with_capacity(grid_count * library_count);
+        let mut joint = Vec::with_capacity(models.len() * library_count);
+        let mut min_chi_square = f64::INFINITY;
+        let mut max_whitened_grid_step = 0_f64;
+        for (spectra, weight) in libraries.clone() {
+            // Subtract this library's first spectrum before whitening. Unit-sum
+            // mixtures are unchanged and contrasts do not use the observation.
+            let mut system = DMatrix::from_fn(self.k.len(), n + 1, |i, j| {
+                spectra.get(j).unwrap_or(&self.chi)[i] - spectra[0][i]
+            });
+            match &whitening {
+                Whitening::Independent(errors) => {
+                    for (mut row, &error) in system.row_iter_mut().zip(*errors) {
+                        row /= error;
                     }
                 }
-                let score = residual.iter().map(|v| v * v).sum::<f64>();
-                model.min_chi_square = model.min_chi_square.min(score);
-                scores.push(score);
-            });
-            min_chi_square = min_chi_square.min(model.min_chi_square);
+                Whitening::Correlated(factor) => require(
+                    factor.l_dirty().solve_lower_triangular_mut(&mut system),
+                    "could not whiten phase spectra with the supplied covariance",
+                )?,
+            }
+            require(
+                system.iter().all(|v| v.is_finite()),
+                "nonfinite whitened phase residual",
+            )?;
+            // Transferring 1/D between phases changes the prediction by their
+            // whitened contrast divided by D. Only mixtures permit transfers.
+            let mut step = 0_f64;
+            for model in &models {
+                for (index, &i) in model.phases.iter().enumerate() {
+                    for &j in &model.phases[..index] {
+                        let distance = (system.column(i) - system.column(j)).norm();
+                        step = step.max(distance / self.denominator as f64);
+                    }
+                }
+            }
+            require(step.is_finite(), "nonfinite phase grid step")?;
+            max_whitened_grid_step = max_whitened_grid_step.max(step);
+
+            // QR on the full residual columns retains discrepancies orthogonal
+            // to the phase contrasts. These matter when comparing libraries.
+            let mut residuals = system.columns(0, n).into_owned();
+            for mut column in residuals.column_iter_mut() {
+                column -= system.column(n);
+            }
+            let r = residuals.qr().r();
+            let mut residual = vec![0.; r.nrows()];
+            let mut library_min = f64::INFINITY;
+            for model in &mut models {
+                let mut best = f64::INFINITY;
+                allocations(self.denominator, model.phases.len(), |units| {
+                    residual.fill(0.);
+                    for (&index, &amount) in model.phases.iter().zip(units) {
+                        let w = fraction(amount);
+                        for (v, x) in residual.iter_mut().zip(r.column(index)) {
+                            *v += w * x;
+                        }
+                    }
+                    let score = residual.iter().map(|v| v * v).sum::<f64>();
+                    best = best.min(score);
+                    scores.push(score);
+                });
+                joint.push(best);
+                model.min_chi_square = model.min_chi_square.min(best);
+                library_min = library_min.min(best);
+            }
+            min_chi_square = min_chi_square.min(library_min);
+            if with_confidence {
+                variants.push(PhaseVariantProbability {
+                    prior: weight / library_prior_sum,
+                    posterior: 0.,
+                    min_chi_square: library_min,
+                    max_whitened_grid_step: step,
+                    confidence: confidence::bounds(&system)?,
+                });
+            }
         }
         require(
             scores.iter().all(|v| v.is_finite()),
             "nonfinite phase chi-square",
         )?;
 
-        // Average likelihoods within each model before comparing models.
-        // Subtracting the best misfit keeps even poor absolute fits in range.
+        // Each model-library pair has a uniform prior over its allocations.
+        // Keep their conditional probabilities and replace the pair's minimum
+        // with its log mass relative to the single best fit across libraries.
         let mut rest = scores.as_mut_slice();
         let mut peak = f64::NEG_INFINITY;
-        for model in &mut models {
-            let (local, tail) = rest.split_at_mut(model.grid_count);
-            rest = tail;
-            let mut normalizer = ProbabilitySum::default();
-            for value in local.iter_mut() {
-                *value = (-0.5 * (*value - model.min_chi_square)).exp();
-                normalizer.add(*value);
+        for ((_, weight), block) in libraries.clone().zip(joint.chunks_mut(models.len())) {
+            for (model, value) in models.iter().zip(block) {
+                let (local, tail) = rest.split_at_mut(model.grid_count);
+                rest = tail;
+                let mut normalizer = ProbabilitySum::default();
+                for score in local.iter_mut() {
+                    *score = (-0.5 * (*score - *value)).exp();
+                    normalizer.add(*score);
+                }
+                for score in local {
+                    *score /= normalizer.sum;
+                }
+                *value = weight.ln()
+                    + model.prior.ln()
+                    + (normalizer.sum / model.grid_count as f64).ln()
+                    - 0.5 * (*value - min_chi_square);
+                peak = peak.max(*value);
             }
-            let normalizer = normalizer.sum;
-            for value in local {
-                *value /= normalizer;
-            }
-            let log_mass = model.prior.ln() + (normalizer / model.grid_count as f64).ln()
-                - 0.5 * (model.min_chi_square - min_chi_square);
-            peak = peak.max(log_mass);
-            model.posterior = log_mass;
         }
         let mut mass = ProbabilitySum::default();
-        for model in &mut models {
-            model.posterior = (model.posterior - peak).exp();
-            mass.add(model.posterior);
+        for value in &mut joint {
+            *value = (*value - peak).exp();
+            mass.add(*value);
         }
-        let mass = mass.sum;
         require(
-            mass.is_finite() && mass > 0.,
+            mass.sum.is_finite() && mass.sum > 0.,
             "phase posterior normalization failed",
         )?;
+
+        // Pool allocation probabilities before taking quantiles. For the
+        // predicted spectrum retain the dependence of fractions on library.
         let mut scores = scores.into_iter();
-        let mut marginals = vec![BTreeMap::<usize, ProbabilitySum>::new(); self.spectra.len()];
-        for model in &mut models {
-            model.posterior /= mass;
-            allocations(self.denominator, model.phases.len(), |units| {
-                let w = model.posterior * scores.next().unwrap();
-                for (&i, &amount) in model.phases.iter().zip(units) {
-                    marginals[i].entry(amount).or_default().add(w);
+        let mut marginals = vec![BTreeMap::<usize, ProbabilitySum>::new(); n];
+        let mut model_mass = vec![ProbabilitySum::default(); models.len()];
+        let mut prediction = vec![ProbabilitySum::default(); self.k.len()];
+        for (index, ((spectra, _), block)) in libraries.zip(joint.chunks(models.len())).enumerate()
+        {
+            let mut library_mass = ProbabilitySum::default();
+            let mut means = vec![ProbabilitySum::default(); n];
+            for ((model, total), value) in models.iter().zip(&mut model_mass).zip(block) {
+                let probability = value / mass.sum;
+                total.add(probability);
+                library_mass.add(probability);
+                allocations(self.denominator, model.phases.len(), |units| {
+                    let w = probability * scores.next().unwrap();
+                    for (&i, &amount) in model.phases.iter().zip(units) {
+                        marginals[i].entry(amount).or_default().add(w);
+                        means[i].add(w * fraction(amount));
+                    }
+                });
+            }
+            if with_confidence {
+                variants[index].posterior = library_mass.sum.min(1.);
+            }
+            for (spectrum, mean) in spectra.iter().zip(means) {
+                for (y, x) in prediction.iter_mut().zip(spectrum) {
+                    y.add(x * mean.sum);
                 }
-            });
+            }
+        }
+        for (model, total) in models.iter_mut().zip(model_mass) {
+            model.posterior = total.sum.min(1.);
+            model.grid_count *= library_count;
         }
         let mut components = Vec::with_capacity(marginals.len());
         for (i, mut histogram) in marginals.into_iter().enumerate() {
@@ -362,22 +602,15 @@ impl PhaseEvidence {
                 quantiles,
             });
         }
-        let mean_chi = (0..self.k.len())
-            .map(|j| {
-                self.spectra
-                    .iter()
-                    .zip(&components)
-                    .map(|(s, c)| s[j] * c.mean)
-                    .sum()
-            })
-            .collect();
-        Ok(PhasePosterior {
+        let posterior = PhasePosterior {
             models,
             components,
-            grid_count,
+            grid_count: grid_count * library_count,
+            max_whitened_grid_step,
             min_chi_square,
-            mean_chi,
-        })
+            mean_chi: prediction.into_iter().map(|y| y.sum).collect(),
+        };
+        Ok((posterior, variants))
     }
 }
 

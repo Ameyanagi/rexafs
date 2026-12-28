@@ -123,6 +123,8 @@ fn demo() -> Result<(Request, Value), Box<dyn Error>> {
         json!({
             "synthetic":true, "phases":names, "fractions":fractions,
             "recovery_at_generating_geometry":recovery.fractions,
+            "phase_library":phase_library(&truth.datasets, 29, control.component_chi, &names.map(String::from), None),
+            "generated_chi":target.evaluation.datasets[0].chi,
             "uniform_half_width_angstrom":0.025, "first_seed":77001, "added_noise":false,
         }),
     ))
