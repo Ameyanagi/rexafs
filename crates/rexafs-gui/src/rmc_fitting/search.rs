@@ -72,7 +72,7 @@ impl Session {
         action: Action,
     ) -> Result<Self, RmcError> {
         let gradient = match action {
-            Action::Gradient { starts, .. } | Action::SeedEvolution { starts } => {
+            Action::Gradient { paths, starts, .. } | Action::SeedEvolution { paths, starts } => {
                 if request.evolution.is_some() != matches!(action, Action::SeedEvolution { .. }) {
                     return Err(RmcError::Invalid(
                         "Choose Gradient fit for RMC or gradient seeding for a population.".into(),
@@ -99,7 +99,10 @@ impl Session {
                         "Gradient fitting requires one structure and one unpolarized spectrum with fixed ΔE₀.".into(),
                     ));
                 }
-                let mut settings = GradientSettings::default();
+                let mut settings = GradientSettings {
+                    paths,
+                    ..Default::default()
+                };
                 match starts {
                     1 => {}
                     8 | 32 => settings.jitter = 0.015,

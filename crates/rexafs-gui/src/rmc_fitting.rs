@@ -4,7 +4,9 @@ pub mod diagnostics;
 pub mod memory;
 #[cfg(feature = "refeff-runner")]
 mod monitor;
+pub mod range_residual;
 pub mod search;
+pub mod shell;
 pub mod structural;
 use crate::{
     fitting::{FitRanges, FitSpaceSpec},
@@ -14,7 +16,7 @@ use crate::{
 use rexafs::{
     Spectrum,
     rmc::*,
-    structure::{Edge, Structure},
+    structure::{Edge, Element, Structure},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -53,12 +55,21 @@ fn no_passes(passes: &usize) -> bool {
     *passes == 0
 }
 
+fn legacy_gradient_paths() -> GradientPaths {
+    GradientPaths::Single
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Draft {
     pub repeats: [usize; 3],
     pub steps: usize,
     pub search: search::Mode,
+    /// Unreleased. New fits differentiate pairs and triangles. The full
+    /// EXAFS calculation keeps the configured radius and leg limit, including
+    /// four-leg paths by default. Earlier projects retain radial proposals.
+    #[serde(default = "legacy_gradient_paths")]
+    pub gradient_paths: GradientPaths,
     /// Number of independent seeded starts for the optional gradient fit.
     pub gradient_starts: usize,
     /// Upper limit on further passes from the best checked gradient start.
@@ -117,6 +128,7 @@ impl Default for Draft {
             repeats: [2; 3],
             steps: 10_000,
             search: search::Mode::Rmc,
+            gradient_paths: GradientPaths::default(),
             gradient_starts: 1,
             gradient_passes: 0,
             seed_evolution: false,
@@ -441,6 +453,30 @@ pub struct Project {
     pub refinement: Option<Box<LocalRefinementResult>>,
 }
 impl Project {
+    /// Validate loaded results before any frame is displayed or exported.
+    /// A mismatched refinement leaves the original checkpoint available.
+    pub fn restore_results(&mut self) -> Result<(), String> {
+        let Some(saved) = &self.saved else {
+            return if self.refinement.take().is_some() {
+                Err("Ignored a local refinement with no saved RMC checkpoint.".into())
+            } else {
+                Ok(())
+            };
+        };
+        if let Err(error) = saved.validate() {
+            self.saved = None;
+            self.refinement = None;
+            return Err(error);
+        }
+        if let Some(result) = &self.refinement
+            && let Err(error) = diagnostics::refinement_progress(saved, result)
+        {
+            self.refinement = None;
+            return Err(format!("Ignored a local refinement. {error}"));
+        }
+        Ok(())
+    }
+
     /// Choose feasible starting shifts once, before the user edits a new fit.
     /// Copying Transform settings later must preserve explicit search bounds.
     pub fn use_spectrum_ranges(
@@ -711,7 +747,11 @@ impl SavedRun {
                 }
             }
             (1, None, search::Checkpoint::Rmc(checkpoint)) => {
-                validate_progress(&self.progress, &self.request)?;
+                validate_progress_states(
+                    &self.progress,
+                    &self.request,
+                    Some(checkpoint.current()),
+                )?;
                 checkpoint
                     .validate_gradient_report()
                     .map_err(|e| e.to_string())?;
@@ -725,6 +765,10 @@ impl SavedRun {
                         checkpoint.initial() == self.progress.initial.as_ref(),
                     ),
                     ("best", checkpoint.best() == self.progress.best.as_ref()),
+                    (
+                        "current score",
+                        checkpoint.current().evaluation.score == self.progress.current_score,
+                    ),
                     (
                         "history",
                         checkpoint.history() == self.progress.history.as_slice(),
@@ -786,7 +830,42 @@ fn same_problem(left: &EnsembleProblem, right: &EnsembleProblem) -> Result<bool,
     Ok(true)
 }
 
+/// Unreleased. Count atoms limited by the original displacement sphere.
+/// Positions are unwrapped Cartesian coordinates in Å. A tolerance of 10⁻¹² Å
+/// includes positions projected just inside the boundary by the optimizer.
+pub fn displacement_limit_summary(request: &Request, best: &Configuration) -> Option<String> {
+    let limit = request.settings.moves.max_displacement?;
+    let initial = &request.problem.structures[0].configuration;
+    let count = initial
+        .atoms
+        .iter()
+        .zip(&best.atoms)
+        .filter(|(a, b)| {
+            let distance = a
+                .position
+                .iter()
+                .zip(&b.position)
+                .map(|(x, y)| (x - y).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            distance + 1e-12 >= limit
+        })
+        .count();
+    (count > 0).then(||format!(
+        "{count} of {} atoms reached the {limit} Å displacement limit. Check sensitivity to this limit before interpreting disorder.",
+        best.atoms.len()
+    ))
+}
+
 pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> {
+    validate_progress_states(p, request, None)
+}
+
+fn validate_progress_states(
+    p: &Progress,
+    request: &Request,
+    current: Option<&EnsembleState>,
+) -> Result<(), String> {
     let problem = &request.problem;
     if let Some(settings) = &request.structural {
         settings.validate()?;
@@ -822,7 +901,10 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
     {
         return Err("Invalid saved RMC spectrum or objective.".into());
     }
-    for state in [&p.initial, &p.best] {
+    for state in [p.initial.as_ref(), p.best.as_ref()]
+        .into_iter()
+        .chain(current)
+    {
         let shifts = state.energy_shifts(problem).map_err(|e| e.to_string())?;
         if let Some(policy) = &request.settings.energy_refinement {
             policy.validate().map_err(|e| e.to_string())?;
@@ -849,10 +931,25 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
         {
             return Err("Invalid saved RMC result dimensions or values.".into());
         }
-        state.structures[0]
+        let structure = &state.structures[0];
+        let input = &problem.structures[0];
+        structure
             .configuration
             .validate()
             .map_err(|e| e.to_string())?;
+        if structure.configuration.cell != input.configuration.cell
+            || structure
+                .configuration
+                .atoms
+                .iter()
+                .zip(&input.configuration.atoms)
+                .any(|(a, b)| a.atomic_number != b.atomic_number)
+            || structure.movable_atoms != input.movable_atoms
+        {
+            return Err(
+                "Saved RMC cell, element order or movement rules differ from the input.".into(),
+            );
+        }
     }
     if let Some(history) = &p.structural {
         if request.structural.as_ref() != Some(&history.settings) || history.centers != centers {
@@ -1306,11 +1403,13 @@ pub fn load_run(path: &Path) -> Result<SavedRun, String> {
 pub enum Action {
     Preview,
     Gradient {
+        paths: GradientPaths,
         starts: usize,
         passes: usize,
     },
     /// Seed a fresh population and continue directly into the generation budget.
     SeedEvolution {
+        paths: GradientPaths,
         starts: usize,
     },
     Optimize,
@@ -1784,8 +1883,42 @@ fn create_csv(directory: &Path, name: &str) -> Result<BufWriter<std::fs::File>, 
         .map_err(|e| format!("Could not create {name}. {e}"))
 }
 
+/// Unreleased. Describe the saved gradient model, including the initial count
+/// of varying directed multiple-scattering paths when the fit used them.
+pub fn gradient_path_summary(report: &GradientReport, request: &Request) -> String {
+    let paths = report.settings.paths;
+    let mode = match paths {
+        _ if request.catalogue.max_legs == 2 => "single scattering (two-leg limit)",
+        GradientPaths::Single => "single-scattering proposals",
+        GradientPaths::SingleAndDouble => "single + double scattering",
+        GradientPaths::Important => "Top 95% (important paths)",
+        GradientPaths::All => "all paths",
+    };
+    let mut label = format!(
+        "{mode} · full score R_eff ≤ {} Å · up to {} legs",
+        request.catalogue.radius, request.catalogue.max_legs,
+    );
+    if request.catalogue.max_legs > 2
+        && paths != GradientPaths::Single
+        && report.outcome != GradientOutcome::AlreadyFit
+    {
+        let total = report.multiple_paths + report.skipped_multiple_paths;
+        let count = crate::text::plural(total, "varying multiple-scattering path");
+        if (paths == GradientPaths::Important || report.skipped_multiple_paths > 0) && total > 0 {
+            label.push_str(&format!(
+                " · {} of {count} at the start",
+                report.multiple_paths
+            ));
+        } else {
+            label.push_str(&format!(" · {count} at the start"));
+        }
+    }
+    label
+}
+
 /// Describe the one-time gradient search separately from later moves or generations.
 pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
+    let paths = gradient_path_summary(report, request);
     let outcome = match report.outcome {
         GradientOutcome::Accepted => "accepted",
         GradientOutcome::AlreadyFit => "skipped, initial fit met the target",
@@ -1811,7 +1944,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
             _ => "no improved start".into(),
         };
         return format!(
-            "Gradient fit{starts} · input {:.7e} · {checked} · {} of {} refinement passes · retained gradient score {:.7e}",
+            "Gradient fit · {paths}{starts} · input {:.7e} · {checked} · {} of {} refinement passes · retained gradient score {:.7e}",
             report.score_before,
             refinement.passes.len(),
             refinement.pass_limit,
@@ -1839,7 +1972,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
             None => "Gradient fit".to_owned(),
         };
         return format!(
-            "{label} · {} of {} starts improved · {} · {result}",
+            "{label} · {paths} · {} of {} starts improved · {} · {result}",
             stats.accepted,
             stats.attempted,
             crate::text::plural(batch.total_steps, "proposal")
@@ -1850,7 +1983,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
         None => "no exact candidate evaluation".into(),
     };
     format!(
-        "Gradient fit {outcome} · {} · exact initial {:.7e} · {candidate}",
+        "Gradient fit {outcome} · {paths} · {} · exact initial {:.7e} · {candidate}",
         crate::text::plural(report.steps, "proposal"),
         report.score_before,
     )
@@ -1883,11 +2016,14 @@ pub fn gradient_spread(report: &GradientReport) -> Option<String> {
 }
 
 /// Keep the new directory only when all selected parts of the export succeed.
+/// Pass the local shell analysis for this saved run, or omit it to export
+/// without the shell tables. Export never repeats the neighbor search.
 pub fn export(
     parent: &Path,
     saved: &SavedRun,
     refinement: Option<&LocalRefinementResult>,
     calibration: Option<&diagnostics::CalibrationPreview>,
+    shell: Option<&shell::Analysis>,
 ) -> Result<PathBuf, String> {
     saved.validate()?;
     let staging = tempfile::Builder::new()
@@ -1896,6 +2032,13 @@ pub fn export(
         .map_err(|e| e.to_string())?;
     let directory = staging.path();
     save_run(&directory.join("checkpoint.json"), saved, None)?;
+    let write_extxyz = |name: &str, configuration: &Configuration| {
+        std::fs::write(
+            directory.join(format!("{name}.extxyz")),
+            configuration.to_extxyz().map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    };
     for (name, state) in [
         ("initial", &saved.progress.initial),
         ("best", &saved.progress.best),
@@ -1905,6 +2048,7 @@ pub fn export(
             .first()
             .ok_or("Missing saved structure")?
             .configuration;
+        write_extxyz(name, configuration)?;
         std::fs::write(
             directory.join(format!("{name}.xyz")),
             configuration.to_xyz().map_err(|e| e.to_string())?,
@@ -1960,7 +2104,7 @@ pub fn export(
         .map_err(|e| e.to_string())?;
     }
     csv.flush().map_err(|e| e.to_string())?;
-    if let Objective::R(transform) = &data.objective {
+    let residual = if let Objective::R(transform) = &data.objective {
         let transformed = [
             &data.exafs.chi,
             &saved.progress.initial.evaluation.datasets[0].chi,
@@ -1987,7 +2131,15 @@ pub fn export(
             writeln!(csv).map_err(|e| e.to_string())?;
         }
         csv.flush().map_err(|e| e.to_string())?;
-    }
+        Some(range_residual::compare(
+            &transformed[0].r_space,
+            &transformed[2].r_space,
+            transform.rmin,
+            transform.rmax,
+        ))
+    } else {
+        None
+    };
     std::fs::write(
         directory.join("convergence.json"),
         serde_json::to_vec_pretty(&saved.progress.trend).map_err(|e| e.to_string())?,
@@ -2077,15 +2229,41 @@ pub fn export(
             serde_json::to_vec_pretty(gradient).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
+        let model = match gradient.settings.paths {
+            _ if saved.request.catalogue.max_legs == 2 => {
+                "uses the same two-leg path limit for the derivatives and the full score"
+            }
+            GradientPaths::Single => {
+                "uses single-scattering changes and holds multiple scattering fixed during each search"
+            }
+            GradientPaths::SingleAndDouble => {
+                "combines single scattering with a local linear estimate of double scattering. Each allowed three-leg path contributes distance and angle derivatives. The fit recalculates the full EXAFS signal at the candidate coordinates, including longer paths within the scoring limits"
+            }
+            GradientPaths::Important => {
+                "uses every single-scattering path and a local linear estimate of selected multiple scattering. At each starting structure and pass, it keeps longer paths covering at least 95% of the estimated distance sensitivity for each absorber, including ties. This estimate can miss angular effects. Screening affects only the derivatives. Every path within the limits contributes to the full score"
+            }
+            GradientPaths::All => {
+                "combines single-scattering changes with a local linear estimate of all active multiple scattering"
+            }
+        };
         report.push_str(&format!(
-            "\n{}. The [gradient search](gradient-fit.json) uses single-scattering changes with higher orders held fixed. Only candidates that improve the exact initial score, including all configured paths and structural penalties, qualify. Gradient proposals count as zero Monte Carlo attempts.\n",
+            "\n{}. The [gradient search](gradient-fit.json) {model}. The full calculation includes paths with a half-length of at most {} Å and up to {} legs. Only candidates that improve the exact initial score, including structural penalties, qualify. Gradient proposals count as zero Monte Carlo attempts.\n",
             gradient_summary(gradient, &saved.request),
+            saved.request.catalogue.radius,
+            saved.request.catalogue.max_legs,
         ));
+        if gradient.settings.paths != GradientPaths::Single && saved.request.catalogue.max_legs > 2
+        {
+            report.push_str("\nThe fit estimates derivatives of selected longer paths by displacing coordinates in both directions. Path counts include each direction separately. If the full score rejects a starting fit or a refinement pass with multiple scattering, the search can halve the displacement twice. The JSON records any earlier rejected scores.\n");
+        }
         if gradient.refinement.is_some() {
-            report.push_str("\nThe start scores and any spread describe the fits before refinement. Each pass starts from the best checked improvement, holds higher-order scattering fixed there for up to 64 radial proposals, and checks the candidate against the full objective. A missing trial score means no candidate reached that check. Refinement stops at the pass limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
+            report.push_str("\nThe start scores and any spread describe the fits before refinement. Each pass starts from the best checked improvement, tries up to 64 proposals using the selected gradient paths and checks the candidate against the full objective. A missing trial score means no candidate reached that check. Refinement stops at the pass limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
         }
         if seeded {
             report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the initial fits.\n");
+            if gradient.settings.paths != GradientPaths::Single {
+                report.push_str("\nA guided generation checks its gradient candidate once with the other children. Only the initial fits can retry a shorter step.\n");
+            }
             let updates = saved.gradient_updates();
             if !updates.is_empty() {
                 std::fs::write(
@@ -2098,7 +2276,7 @@ pub fn export(
                     .filter(|g| g.trial_score.is_some_and(|s| s < g.score_before))
                     .count();
                 report.push_str(&format!(
-                    "\nOf the {} retained [gradient updates](gradient-updates.json), {} improved the full objective before local moves. Each uses up to 64 trials from the previous best member, with higher-order scattering fixed at that member. A missing trial score means no admissible candidate went to the full calculation.\n",
+                    "\nOf the {} retained [gradient updates](gradient-updates.json), {} improved the full objective before local moves. Each uses up to 64 trials from the previous best member with the selected gradient paths. A missing trial score means no admissible candidate went to the full calculation.\n",
                     updates.len(), wins,
                 ));
             }
@@ -2116,15 +2294,37 @@ pub fn export(
             transform.kmin, transform.kmax, data.exafs.kweight, transform.rmin, transform.rmax
         ));
     }
+    if let Some(message) =
+        displacement_limit_summary(&saved.request, &p.best.structures[0].configuration)
+    {
+        report.push_str(&format!("\n**Best structure** · {message}\n"));
+    }
+    if let Some(comparison) = residual {
+        report.push_str(&format!(
+            "\n**Best fit** · {}\n\n\
+            Each percentage divides the summed squared differences in real and imaginary χ(R) by the measured power in the same interval. Use the experimental and best columns of [the R curves](fit-r.csv), including the lower endpoint and excluding the upper one. The comparison keeps the fit’s k weight and k window and omits the R taper, noise scaling and structural penalties. The objective used for optimization can therefore differ. Empty intervals or negligible measured power give no percentage.\n",
+            comparison.summary(),
+        ));
+    }
     report.push_str(&format!(
         "\nThe amplitude factor S₀² was fixed at {:.6}. The theoretical energy shift ΔE₀ was {:+.6} eV initially and {:+.6} eV at the best fit. Experimental energy alignment is unchanged. See [fit parameters](fit-parameters.json) for full precision.\n\n\
         ## Files\n\n\
         - [Search history](search-history.csv) contains {retained} retained {unit}. The first column keeps the original step numbers.\n\
         - [Curves in k](fit-k.csv) and [curves in R](fit-r.csv) compare the experiment with the initial and best fits.\n\
-        - [Best configuration](best-configuration.json) and [initial configuration](initial-configuration.json) preserve any periodic cell. Use the XYZ files for Cartesian coordinates in Å.\n\
+        - Open the [initial structure](initial.extxyz) or the [lowest-scoring structure](best.extxyz) in an Extended XYZ viewer. Both preserve unwrapped Cartesian coordinates in Å and any periodic cell.\n\
+        - The [initial JSON](initial-configuration.json) and [best JSON](best-configuration.json) also preserve the cell. The [initial XYZ](initial.xyz) and [best XYZ](best.xyz) contain only elements and coordinates.\n\
         - To resume with the saved inputs, settings, random stream and structures, open [checkpoint.json](checkpoint.json) in the RMC workspace of the original app build.\n",
         data.exafs.s02, initial_shift[0], best_shift[0]
     ));
+    if let search::Checkpoint::Rmc(checkpoint) = saved.checkpoint.as_ref() {
+        let current = checkpoint
+            .current()
+            .structures
+            .first()
+            .ok_or("Missing current structure")?;
+        write_extxyz("current", &current.configuration)?;
+        report.push_str("- The [current structure](current.extxyz) is where sampling resumes. The last accepted move can leave it with a higher score than the best structure.\n");
+    }
     if let Some(settings) = &saved.request.evolution {
         std::fs::write(
             directory.join("evolution-generations.json"),
@@ -2141,7 +2341,7 @@ pub fn export(
     }
     if let Some(result) = refinement {
         diagnostics::export_refinement(directory, saved, result)?;
-        report.push_str("\nThe [local refinement](local-refinement.json) starts from the best structure and leaves the resumable checkpoint unchanged. Compare the [refined curves](refined-fit-k.csv) separately.\n");
+        report.push_str("\nThe [local refinement](local-refinement.json) starts from the best structure and leaves the resumable checkpoint unchanged. Compare the [refined structure](refined.extxyz) and [refined curves](refined-fit-k.csv) separately.\n");
     }
     if let Some(preview) = calibration
         && let Some(version) = saved.refeff_version()
@@ -2157,6 +2357,21 @@ pub fn export(
         )
         .map_err(|e| e.to_string())?;
         report.push_str("\nThe [calibration preview](calibration-preview.json) is a separate estimate. The applied fit parameters are recorded in [fit parameters](fit-parameters.json).\n");
+    }
+    if let Some(shell) = shell {
+        shell.export(directory)?;
+        let center = Element::from_z(shell.center).unwrap().symbol;
+        let neighbor = Element::from_z(shell.neighbor).unwrap().symbol;
+        report.push_str(&format!(
+            "\n## Local shell around {center}\n\n\
+            The [shell summary](shell-summary.csv) counts {neighbor} neighbors per {center} absorber at distances 0 ≤ r < {} Å. The central atom is excluded. Periodic images count separately. Distance means and population variances pool the included neighbors.\n\n\
+            The [angle histogram](shell-angles.csv) counts each unordered {neighbor}–{center}–{neighbor} pair once in 5° bins, including 180° in the last bin. A blank angle count means the calculation was unavailable.\n\n\
+            Displacements compare all unwrapped atoms with the initial structure after subtracting the mean translation, without rotational alignment. See the [method and absorber indices](shell-method.json).\n",
+            shell.cutoff,
+        ));
+        for warning in &shell.warnings {
+            report.push_str(&format!("\n**Warning** {warning}\n"));
+        }
     }
     std::fs::write(directory.join("REPORT.md"), report).map_err(|e| e.to_string())?;
     Ok(staging.keep())
@@ -2259,12 +2474,40 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "refeff-runner")]
-    fn run_gradient(request: Request, path: &Path, starts: usize, passes: usize) -> Box<SavedRun> {
+    fn gradient_request(paths: GradientPaths) -> Request {
+        let mut request = request();
+        if paths != GradientPaths::Single {
+            // Both directions of this Cu–O–O triangle have R_eff < 3 Å.
+            request.problem.structures[0]
+                .configuration
+                .atoms
+                .push(Atom {
+                    atomic_number: 8,
+                    position: [0.95, 1.65, 0.],
+                });
+            request.calculator.max_legs = 3;
+            request.catalogue.max_legs = 3;
+        }
+        request
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    fn run_gradient(
+        request: Request,
+        path: &Path,
+        paths: GradientPaths,
+        starts: usize,
+        passes: usize,
+    ) -> Box<SavedRun> {
         let (_control, events) = spawn(
             request,
             None,
             path.to_owned(),
-            Action::Gradient { starts, passes },
+            Action::Gradient {
+                paths,
+                starts,
+                passes,
+            },
         );
         match events.recv_timeout(Duration::from_secs(60)).unwrap() {
             Event::Finished(saved) => saved,
@@ -2280,7 +2523,7 @@ pub(crate) mod tests {
         let path = directory.path().join("ensemble.json");
         let request = request();
         let seed = request.settings.moves.seed;
-        let saved = run_gradient(request, &path, 8, 0);
+        let saved = run_gradient(request, &path, Default::default(), 8, 0);
         let loaded = load_run(&path).unwrap();
         let report = saved.gradient_report().unwrap();
         assert!(report.refinement.is_none());
@@ -2297,7 +2540,7 @@ pub(crate) mod tests {
                 .score
                 .map_or(report.score_before, |s| s.min)
         );
-        let exported = export(directory.path(), &loaded, None, None).unwrap();
+        let exported = export(directory.path(), &loaded, None, None, None).unwrap();
         let note = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
         assert!(note.contains(&gradient_summary(report, &saved.request)));
         assert!(note.contains(&gradient_spread(report).unwrap()));
@@ -2325,7 +2568,7 @@ pub(crate) mod tests {
             let invalid: SavedRun = serde_json::from_slice(&raw).unwrap();
             assert!(load_run(&path).err().unwrap().contains("gradient"));
             assert!(
-                export(directory.path(), &invalid, None, None)
+                export(directory.path(), &invalid, None, None, None)
                     .unwrap_err()
                     .contains("gradient")
             );
@@ -2340,10 +2583,11 @@ pub(crate) mod tests {
         let path = directory.path().join("gradient.json");
         let mut request = request();
         request.set_limit(2);
-        let saved = run_gradient(request, &path, 1, 0);
+        let saved = run_gradient(request, &path, Default::default(), 1, 0);
         let loaded = load_run(&path).unwrap();
         let report = saved.gradient_report().unwrap();
         assert!(report.refinement.is_none());
+        assert_eq!(report.settings.paths, GradientPaths::SingleAndDouble);
         assert_eq!(report.settings.jitter, 0.003);
         assert_eq!(loaded.gradient_report(), Some(report));
         assert!(report.steps > 0 && report.steps <= GradientSettings::default().max_steps);
@@ -2359,7 +2603,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.progress.best.evaluation.score, best);
         assert_eq!(loaded.progress.current_score, best);
 
-        let exported = export(directory.path(), &loaded, None, None).unwrap();
+        let exported = export(directory.path(), &loaded, None, None, None).unwrap();
         let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
         assert_eq!(
             &serde_json::from_slice::<GradientReport>(&json).unwrap(),
@@ -2367,6 +2611,7 @@ pub(crate) mod tests {
         );
         let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
         assert!(markdown.contains(&gradient_summary(report, &saved.request)));
+        assert!(markdown.contains("single scattering (two-leg limit)"));
 
         let resumed = run_to_completion(
             loaded.request.clone(),
@@ -2380,13 +2625,19 @@ pub(crate) mod tests {
     #[cfg(feature = "refeff-runner")]
     #[test]
     fn refined_gradient_survives_project_export_and_cold_rmc_continuation() {
-        for (starts, passes, jitter) in [(1, 4, 0.003), (8, 32, 0.015)] {
+        for (paths, starts, passes, jitter) in [
+            (GradientPaths::All, 1, 4, 0.003),
+            (GradientPaths::SingleAndDouble, 1, 4, 0.003),
+            (GradientPaths::Important, 1, 4, 0.003),
+            (GradientPaths::Single, 8, 32, 0.015),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("gradient.json");
-            let mut request = request();
+            let mut request = gradient_request(paths);
             request.set_limit(2);
-            let saved = run_gradient(request, &path, starts, passes);
+            let saved = run_gradient(request, &path, paths, starts, passes);
             let report = saved.gradient_report().unwrap();
+            assert_eq!(report.settings.paths, paths);
             assert_eq!(report.settings.jitter, jitter);
             assert_eq!(report.ensemble.is_some(), starts > 1);
             assert_eq!(
@@ -2409,6 +2660,7 @@ pub(crate) mod tests {
             assert_eq!(saved.progress.best.evaluation.score, report.best_score());
             let project = Project {
                 draft: Draft {
+                    gradient_paths: paths,
                     gradient_starts: starts,
                     gradient_passes: passes,
                     ..Default::default()
@@ -2418,10 +2670,11 @@ pub(crate) mod tests {
             };
             let bytes = serde_json::to_vec(&project).unwrap();
             let reopened: Project = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reopened.draft.gradient_paths, paths);
             assert_eq!(reopened.draft.enabled_gradient_passes(), Some(passes));
             let loaded = reopened.saved.unwrap();
             assert_eq!(loaded.gradient_report(), Some(report));
-            let exported = export(directory.path(), &loaded, None, None).unwrap();
+            let exported = export(directory.path(), &loaded, None, None, None).unwrap();
             let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
             assert_eq!(
                 &serde_json::from_slice::<GradientReport>(&json).unwrap(),
@@ -2429,6 +2682,19 @@ pub(crate) mod tests {
             );
             let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
             assert!(markdown.contains(&gradient_summary(report, &saved.request)));
+            if paths != GradientPaths::Single {
+                assert_eq!(report.multiple_paths, 2);
+                if paths == GradientPaths::Important {
+                    assert!(markdown.contains("Top 95% (important paths)"));
+                    assert!(markdown.contains("2 of 2 varying multiple-scattering paths"));
+                    assert!(markdown.contains("at least 95%"));
+                }
+                assert!(markdown.contains("2 varying multiple-scattering paths at the start"));
+                assert!(markdown.contains("R_eff ≤ 3 Å · up to 3 legs"));
+                assert!(markdown.contains("local linear estimate"));
+                assert!(markdown.contains("half-length of at most 3 Å and up to 3 legs"));
+                assert!(!markdown.contains("holds multiple scattering fixed"));
+            }
             assert!(markdown.contains(&format!("of {passes} refinement passes")));
             assert!(markdown.contains(&format!(
                 "retained gradient score {:.7e}",
@@ -2452,7 +2718,13 @@ pub(crate) mod tests {
     #[test]
     fn refined_gradient_summary_explains_why_the_start_was_not_used() {
         let directory = tempfile::tempdir().unwrap();
-        let saved = run_gradient(request(), &directory.path().join("one.json"), 1, 4);
+        let saved = run_gradient(
+            request(),
+            &directory.path().join("one.json"),
+            Default::default(),
+            1,
+            4,
+        );
         let mut report = saved.gradient_report().unwrap().clone();
         report.refinement.as_mut().unwrap().passes.clear();
         for (outcome, score, reason) in [
@@ -2490,8 +2762,14 @@ pub(crate) mod tests {
     #[test]
     fn seeded_population_runs_generations_and_resumes_from_generation_zero() {
         let directory = tempfile::tempdir().unwrap();
-        for (local_steps, starts) in [(0, 1), (1, 8), (0, 32)] {
-            let mut request = request();
+        for (local_steps, starts, paths) in [
+            (0, 1, GradientPaths::All),
+            (1, 1, GradientPaths::SingleAndDouble),
+            (1, 1, GradientPaths::Important),
+            (1, 8, GradientPaths::All),
+            (0, 32, GradientPaths::Single),
+        ] {
+            let mut request = gradient_request(paths);
             request.evolution = Some(EvolutionSettings {
                 population: 3,
                 elite: 1,
@@ -2503,7 +2781,7 @@ pub(crate) mod tests {
             tracking.stride = 1;
             tracking.generations = true;
             let path = directory.path().join("seeded.json");
-            let action = Action::SeedEvolution { starts };
+            let action = Action::SeedEvolution { paths, starts };
             let (_control, events) = spawn(request.clone(), None, path.clone(), action);
             let initial = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
                 Event::Saved(saved) => saved,
@@ -2518,6 +2796,11 @@ pub(crate) mod tests {
                 request.problem.structures
             );
             let report = initial.gradient_report().unwrap();
+            assert_eq!(report.settings.paths, paths);
+            assert_eq!(
+                report.multiple_paths,
+                if paths == GradientPaths::Single { 0 } else { 2 }
+            );
             let stats = &report.ensemble.as_ref().unwrap().statistics;
             assert_eq!(stats.attempted, starts);
             assert_eq!(
@@ -2564,8 +2847,17 @@ pub(crate) mod tests {
                         .is_none_or(|s| s >= updates[0].score_before)
                 );
             }
-            let restored: SavedRun =
-                serde_json::from_value(serde_json::to_value(&initial).unwrap()).unwrap();
+            let mut checkpoint = serde_json::to_value(&initial).unwrap();
+            if paths == GradientPaths::Single {
+                // Older gradient-seeded populations always used single scattering.
+                let gradient = &mut checkpoint["checkpoint"]["evolution"]["gradient"];
+                gradient["settings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("paths");
+                gradient.as_object_mut().unwrap().remove("multiple_paths");
+            }
+            let restored: SavedRun = serde_json::from_value(checkpoint).unwrap();
             let resumed = run_to_completion(
                 request.clone(),
                 Some(Box::new(restored)),
@@ -2575,11 +2867,16 @@ pub(crate) mod tests {
                 serde_json::to_value(&finished.checkpoint).unwrap(),
                 serde_json::to_value(&resumed.checkpoint).unwrap()
             );
-            let exported = export(directory.path(), &resumed, None, None).unwrap();
+            let exported = export(directory.path(), &resumed, None, None, None).unwrap();
             let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
             assert!(markdown.contains(&gradient_summary(report, &request)));
             assert!(markdown.contains("with gradient seeds"));
             assert!(markdown.contains("gradient-updates.json"));
+            if paths != GradientPaths::Single {
+                assert!(markdown.contains("R_eff ≤ 3 Å · up to 3 legs"));
+                assert!(markdown.contains("2 varying multiple-scattering paths at the start"));
+                assert!(markdown.contains("Only the initial fits can retry a shorter step"));
+            }
             let updates = std::fs::read(exported.join("gradient-updates.json")).unwrap();
             assert_eq!(
                 serde_json::from_slice::<Vec<EvolutionGradientUpdate>>(&updates).unwrap(),
@@ -2677,7 +2974,7 @@ pub(crate) mod tests {
                 resumed.progress.structural.as_ref().unwrap().current.step,
                 4
             );
-            let exported = export(directory.path(), &resumed, None, None).unwrap();
+            let exported = export(directory.path(), &resumed, None, None, None).unwrap();
             let trace = std::fs::read_to_string(exported.join("search-history.csv")).unwrap();
             assert!(trace.starts_with("generation,best_score,mean_score"));
             assert_eq!(
@@ -2686,6 +2983,12 @@ pub(crate) mod tests {
             );
             let report = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
             assert!(report.contains("population scores"));
+            assert!(report.contains("(best.extxyz)"));
+            assert!(!report.contains("current.extxyz"));
+            assert!(!exported.join("current.extxyz").exists());
+            let shell = shell::analyze(&resumed, 8, 2.5).unwrap();
+            assert_eq!(shell.rows.len(), 2);
+            assert_eq!(shell.rows[1].label, "Best");
             assert!(!report.contains("InsufficientHistory"));
             assert!(exported.join("structural-history.csv").exists());
             if let Some(capture) = std::env::var_os("REXAFS_TEST_CAPTURE_DIR") {
@@ -2816,7 +3119,7 @@ pub(crate) mod tests {
         );
         let loaded = load_run(&directory.path().join("energy-run.json")).unwrap();
         assert_eq!(loaded.progress.best.delta_e0, saved.progress.best.delta_e0);
-        let exported = export(directory.path(), &loaded, None, None).unwrap();
+        let exported = export(directory.path(), &loaded, None, None, None).unwrap();
         let parameters: serde_json::Value =
             serde_json::from_slice(&std::fs::read(exported.join("fit-parameters.json")).unwrap())
                 .unwrap();
@@ -2875,6 +3178,7 @@ pub(crate) mod tests {
     fn gradient_passes_are_optional_in_old_projects_and_omitted_when_off() {
         let mut project: Project =
             serde_json::from_str(r#"{"draft":{"gradient_starts":8}}"#).unwrap();
+        assert_eq!(project.draft.gradient_paths, GradientPaths::Single);
         assert_eq!(project.draft.enabled_gradient_passes(), Some(0));
         assert_eq!(project.draft.enabled_gradient_starts(), Some(8));
         assert!(
@@ -3568,7 +3872,7 @@ pub(crate) mod tests {
         assert_eq!(current.refeff_version(), Some(REFEFF_VERSION));
         assert!(current.incompatible_refeff().is_none());
         let old = as_previous_refeff(&current);
-        let folder = export(directory.path(), &old, None, None).unwrap();
+        let folder = export(directory.path(), &old, None, None, None).unwrap();
         let path = folder.join("checkpoint.json");
         let original = std::fs::read(&path).unwrap();
         let loaded = load_run(&path).unwrap();
@@ -3672,6 +3976,124 @@ pub(crate) mod tests {
 
     #[cfg(feature = "refeff-runner")]
     #[test]
+    fn malformed_current_state_is_rejected_on_load() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("current.json");
+        let saved = prepared_run();
+        let mut original = serde_json::to_value(&saved).unwrap();
+        // Fixed-energy runs omit the empty shift list when serialized.
+        original["checkpoint"]["current"]["delta_e0"] = serde_json::json!([]);
+        let wrong_score = if saved.progress.current_score == 0. {
+            1.
+        } else {
+            0.
+        };
+        for (field, value, reason) in [
+            (
+                "/evaluation/score",
+                serde_json::json!(wrong_score),
+                "current score",
+            ),
+            ("/structures", serde_json::json!([]), "dimensions"),
+            (
+                "/structures/0/configuration/atoms",
+                serde_json::json!([]),
+                "dimensions",
+            ),
+            (
+                "/structures/0/configuration/atoms/0/position/0",
+                serde_json::json!(1.0e9),
+                "Cartesian",
+            ),
+            (
+                "/structures/0/configuration/atoms/1/atomic_number",
+                serde_json::json!(29),
+                "element order",
+            ),
+            (
+                "/structures/0/movable_atoms",
+                serde_json::json!([]),
+                "movement rules",
+            ),
+            (
+                "/evaluation/datasets/0/chi",
+                serde_json::json!([]),
+                "dimensions",
+            ),
+            ("/delta_e0", serde_json::json!([1.]), "Fixed-energy"),
+        ] {
+            let mut malformed = original.clone();
+            *malformed["checkpoint"]["current"]
+                .pointer_mut(field)
+                .unwrap() = value;
+            std::fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+            let Err(error) = load_run(&path) else {
+                panic!("Loaded invalid current state at {field}");
+            };
+            assert!(error.contains(reason), "{field} gave {error}");
+        }
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn range_residual_report_matches_the_exported_real_and_imaginary_curves() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = run_to_completion(request(), None, directory.path().join("run.json"));
+        let exported = export(directory.path(), &saved, None, None, None).unwrap();
+        let report = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+        let rows = csv::Reader::from_path(exported.join("fit-r.csv"))
+            .unwrap()
+            .deserialize::<[f64; 10]>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        // The synthetic request fits 1.2–3 Å. Read the two intervals directly
+        // from the CSV columns, independently of the fitting transform.
+        for lower in [1.2, 2.] {
+            let mut error = 0.;
+            let mut power = 0.;
+            for row in rows.iter().filter(|row| (lower..3.).contains(&row[0])) {
+                error += (row[7] - row[1]).powi(2) + (row[8] - row[2]).powi(2);
+                power += row[1].powi(2) + row[2].powi(2);
+            }
+            assert!(report.contains(&format!("{lower:.2}–3.00 Å {:.4}%", 100. * error / power)));
+        }
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn shell_export_is_optional_and_independent_of_structural_sampling() {
+        let mut request = request();
+        request.set_limit(1);
+        request.structural = None;
+        request.problem.structures[0].configuration.cell =
+            Some([[14., 0., 0.], [0., 14., 0.], [0., 0., 14.]]);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run.json");
+        run_to_completion(request, None, path.clone());
+        let saved = load_run(&path).unwrap();
+        let shell = shell::analyze(&saved, 8, 7.1).unwrap();
+        assert_eq!(shell.rows.len(), 3);
+        assert_eq!(shell.rows[2].label, "Current");
+        assert_eq!(shell.warnings.len(), 1);
+        let plain = export(directory.path(), &saved, None, None, None).unwrap();
+        let attached = export(directory.path(), &saved, None, None, Some(&shell)).unwrap();
+        let report = std::fs::read_to_string(attached.join("REPORT.md")).unwrap();
+        assert!(report.contains("0 ≤ r < 7.1 Å"));
+        assert!(report.contains("O–Cu–O"));
+        assert!(report.contains(&shell.warnings[0]));
+        let plain_report = std::fs::read_to_string(plain.join("REPORT.md")).unwrap();
+        for file in ["shell-summary.csv", "shell-angles.csv", "shell-method.json"] {
+            assert!(attached.join(file).is_file());
+            assert!(report.contains(&format!("({file})")));
+            assert!(!plain.join(file).exists());
+            assert!(!plain_report.contains(file));
+        }
+        let csv = std::fs::read_to_string(attached.join("shell-summary.csv")).unwrap();
+        assert!(csv.contains("Current,29,8,1,7.1,1,"));
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
     fn export_only_includes_calibration_for_the_saved_inputs() {
         let saved = prepared_run();
         let directory = tempfile::tempdir().unwrap();
@@ -3686,25 +4108,25 @@ pub(crate) mod tests {
             .recv_timeout(Duration::from_secs(60))
             .unwrap()
             .unwrap();
-        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
         let mut other = saved.request.clone();
         other.source.fingerprint += 1;
         preview.input = diagnostics::input_key(&other).unwrap();
-        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(!path.join("calibration-preview.json").exists());
         let report = std::fs::read_to_string(path.join("REPORT.md")).unwrap();
         assert!(!report.contains("calibration-preview.json"));
         preview.applied_input = Some(diagnostics::input_key(&saved.request).unwrap());
-        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
         assert!(!preview.needs_refresh());
         preview.result.calculator = preview.result.calculator.replace(REFEFF_VERSION, "0.4.0");
         assert!(preview.needs_refresh());
-        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(!path.join("calibration-preview.json").exists());
         let old = as_previous_refeff(&saved);
-        let path = export(directory.path(), &old, None, Some(&preview)).unwrap();
+        let path = export(directory.path(), &old, None, Some(&preview), None).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
     }
 
@@ -3791,6 +4213,7 @@ pub(crate) mod tests {
             restored.rmc.saved.as_ref().unwrap(),
             None,
             None,
+            None,
         )
         .unwrap();
         let trace = std::fs::read_to_string(exported.join("search-history.csv")).unwrap();
@@ -3807,6 +4230,26 @@ pub(crate) mod tests {
         let report = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
         assert!(report.contains("Too little history"));
         assert!(!report.contains("InsufficientHistory"));
+        for (name, state) in [
+            ("initial", uninterrupted.initial()),
+            ("best", uninterrupted.best()),
+            ("current", uninterrupted.current()),
+        ] {
+            let configuration = &state.structures[0].configuration;
+            assert!(report.contains(&format!("({name}.extxyz)")));
+            assert_eq!(
+                std::fs::read_to_string(exported.join(format!("{name}.extxyz"))).unwrap(),
+                configuration.to_extxyz().unwrap()
+            );
+            if name != "current" {
+                assert_eq!(
+                    std::fs::read_to_string(exported.join(format!("{name}.xyz"))).unwrap(),
+                    configuration.to_xyz().unwrap()
+                );
+            }
+        }
+        assert!(!report.contains("refined.extxyz"));
+        assert!(!exported.join("refined.extxyz").exists());
         let mut inconsistent = loaded.clone();
         inconsistent.progress.history[0].score += 1.;
         assert!(inconsistent.validate().unwrap_err().contains("history"));
@@ -3854,8 +4297,14 @@ pub(crate) mod tests {
             original,
             serde_json::to_value(uninterrupted.checkpoint()).unwrap()
         );
-        diagnostics::export_refinement(&exported, good, &local).unwrap();
-        let csv = std::fs::read_to_string(exported.join("refined-fit-k.csv")).unwrap();
+        let refined = export(directory.path(), good, Some(&local), None, None).unwrap();
+        let report = std::fs::read_to_string(refined.join("REPORT.md")).unwrap();
+        assert!(report.contains("(refined.extxyz)"));
+        assert_eq!(
+            std::fs::read_to_string(refined.join("refined.extxyz")).unwrap(),
+            local.best.structures[0].configuration.to_extxyz().unwrap()
+        );
+        let csv = std::fs::read_to_string(refined.join("refined-fit-k.csv")).unwrap();
         let values: Vec<f64> = csv
             .lines()
             .skip(1)
@@ -3865,8 +4314,21 @@ pub(crate) mod tests {
         let mut invalid_local = local.clone();
         invalid_local.calculator.push_str("-different");
         assert!(diagnostics::refinement_progress(good, &invalid_local).is_err());
+        let mut project = Project {
+            saved: Some(good.clone()),
+            refinement: Some(Box::new(local.clone())),
+            ..Default::default()
+        };
+        project.restore_results().unwrap();
+        assert!(project.refinement.is_some());
+        project.refinement = Some(Box::new(invalid_local.clone()));
+        assert!(project.restore_results().is_err());
+        assert!(project.refinement.is_none() && project.saved.is_some());
+        project.saved = None;
+        project.refinement = Some(Box::new(local.clone()));
+        assert!(project.restore_results().is_err() && project.refinement.is_none());
         let target = tempfile::tempdir().unwrap();
-        assert!(export(target.path(), good, Some(&invalid_local), None).is_err());
+        assert!(export(target.path(), good, Some(&invalid_local), None, None).is_err());
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
         let mut invalid_local = local;
         invalid_local.session_settings.moves.seed += 1;

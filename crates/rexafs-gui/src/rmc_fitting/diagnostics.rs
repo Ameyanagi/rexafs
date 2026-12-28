@@ -100,11 +100,11 @@ pub struct DiagnosticControl {
     stopping: Arc<AtomicBool>,
 }
 
+/// Match a refinement to an already validated checkpoint before displaying it.
 pub fn refinement_progress(
     saved: &SavedRun,
     result: &LocalRefinementResult,
 ) -> Result<Progress, String> {
-    saved.validate()?;
     result.validate().map_err(|e| e.to_string())?;
     let (calculator, settings) = match saved.checkpoint.as_ref() {
         search::Checkpoint::Rmc(cp) => (cp.calculator_identity(), cp.settings()),
@@ -143,12 +143,15 @@ pub fn export_refinement(
         serde_json::to_vec_pretty(result).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    let configuration = &result.best.structures[0].configuration;
     std::fs::write(
         directory.join("refined.xyz"),
-        result.best.structures[0]
-            .configuration
-            .to_xyz()
-            .map_err(|e| e.to_string())?,
+        configuration.to_xyz().map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        directory.join("refined.extxyz"),
+        configuration.to_extxyz().map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let data = &result.problem.datasets[0].exafs;
