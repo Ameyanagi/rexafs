@@ -699,7 +699,7 @@ fn contribution(
         prior_present: prior_present.min(1.),
         p_present: p_present.min(1.),
         p_at_least_threshold: p_at_least_threshold.sum.min(p_present).min(1.),
-        mean: mean.sum,
+        mean: mean.sum.min(1.),
         quantiles,
     }
 }

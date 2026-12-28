@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn pooling_exclusive_libraries_keeps_the_fraction_in_range() {
+    // The Cu/Pd example assigns the same label to both library predictions.
+    let mass = 5.006307044389396e-6 + 0.9999949936929557;
+    let pooled = contribution([(1., mass)].into_iter(), 1. / 3., mass, 0.05);
+    assert_eq!(pooled.mean, 1.);
+    assert_eq!(pooled.mean, pooled.p_present);
+}
+
 fn example() -> PhaseEvidence {
     PhaseEvidence {
         k: vec![2., 3.],
