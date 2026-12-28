@@ -5,7 +5,7 @@ audience: user
 ---
 
 The equations describe `Spectrum.normalize()`, `calc_background()`, `fft()` and
-`ifft()` in rexafs 0.2.18. The desktop, Python and WebAssembly packages
+`ifft()` in rexafs 0.3.0. The desktop, Python and WebAssembly packages
 share the default Rust backend.
 For the historical ndarray backend, see [FFT compatibility](/docs/science/fourier-compatibility/).
 Custom Python/TypeScript inverse configuration, added in 0.2.5, is covered in the
@@ -36,7 +36,7 @@ coefficient. The logarithm is natural, and both intensities must be positive.
 The physical measurement conventions are introduced in
 [Newville, *Fundamentals of XAFS*](https://docs.xrayabsorption.org/tutorials/XAFS_Fundamentals.pdf).
 
-The [QAS reader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/io/mod.rs) reads energy, $I_0$ and
+The [QAS reader](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/io/mod.rs) reads energy, $I_0$ and
 $I_t$ from the first three columns and evaluates this logarithm. A general
 `Spectrum(energy, mu)` accepts already constructed absorption, including other
 measurement modes. It does not infer detector corrections from the arrays.
@@ -53,7 +53,7 @@ required. An explicit E0 used through `Spectrum` must be finite and strictly
 inside the measured energy range; normalization reports an error otherwise.
 The lower-level Rust `PrePostEdge::fill_parameter` has a different contract:
 it replaces nonfinite E0 values or values outside the first through penultimate
-energy samples with an automatic estimate. See the [edge-finding implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/xafsutils.rs).
+energy samples with an automatic estimate. See the [edge-finding implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/xafsutils.rs).
 
 The pre-edge model is
 
@@ -97,7 +97,7 @@ Choose `new()` when you want the automatic behavior described here. Its automati
 degree is 0, 1 or 2 for post-edge spans below 50 eV, below 350 eV, or at least
 350 eV. Explicit degrees are limited to 0–5. All four fit-window endpoints are
 **offsets from $E_0$ in eV**, not absolute energies. The exact formulas and range
-handling are in [normalization.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/normalization.rs).
+handling are in [normalization.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/normalization.rs).
 The general method follows pre-edge subtraction and edge-step normalization;
 see [Larch's normalization reference](https://xraypy.github.io/xraylarch/xafs_preedge.html).
 The equations here describe rexafs and should not be read as a claim that every
@@ -109,7 +109,7 @@ lies below the data, it fits a constant over a replacement interval.
 Fewer than five fitted post-edge points limit the polynomial degree to one.
 With fewer than two usable points in either adjusted interval, normalization
 fails. After a calculation, check the Rust
-[`range_adjustments()` and `normalization_warnings()` getters](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/xasspectrum.rs#L1364-L1403)
+[`range_adjustments()` and `normalization_warnings()` getters](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/xasspectrum.rs#L1364-L1403)
 for changes and signs of an unreliable fit.
 
 ## 3. Convert energy to wave number and remove the smooth background
@@ -158,14 +158,14 @@ an empirical project default, not a physical constant or a result proved by the
 1993 paper. The [fixed-penalty guide](/docs/science/autobk/) defines the exact
 objective, row scaling, solver and validation. Its use of cached geometry and
 singular-value decomposition is visible in
-[fixed.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/background/fixed.rs).
+[fixed.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/background/fixed.rs).
 
 ## 4. Transform from k to R
 
 **The forward amplitude factor is $\delta k/\sqrt{\pi}$**, where $\delta k$ is
 the k step (`kstep`), applied after an unnormalized forward FFT. There is no additional division by `nfft` or
 `sqrt(nfft)`, and no extra factor of $i$. This is the convention implemented by
-[xftf_fast_nalgebra](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/xrayfft.rs).
+[xftf_fast_nalgebra](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/xrayfft.rs).
 
 To see where the sampling interval enters, write the continuous convention as
 
@@ -232,11 +232,11 @@ by sharp truncation. Window parameters are shape-dependent: `dk` describes taper
 geometry but also controls Kaiser–Bessel shape; Gaussian `dk` controls its width,
 and fractional Hanning uses fractional taper parameters. Equal `dk` does not
 make different window families equivalent. See the
-[window implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fourier_window.rs) and
+[window implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fourier_window.rs) and
 [Larch's window reference](https://xraypy.github.io/xraylarch/xafs_fourier.html#ftwindow-generating-fourier-transform-windows).
 
-In 0.2.18, rexafs gives a Kaiser–Bessel window a
-[hard edge](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fourier_window.rs#L116-L127)
+In 0.3.0, rexafs gives a Kaiser–Bessel window a
+[hard edge](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fourier_window.rs#L116-L127)
 when `dk=0` for the forward transform or `dr=0` for the inverse.
 Omit the second width (`dk2` or `dr2`) or set it to zero too. Samples
 inside the interval, including both endpoints, have weight one. All other
@@ -298,7 +298,7 @@ Fourier spectrum and infers the consistent q spacing from R; leave `kstep`
 automatic unless you deliberately supply a compatible value. Once inferred,
 that value is retained; assign fresh `XrayFFTR` settings or reset its kstep to
 None when changing the inverse length or input R spacing. See
-[inverse_fft.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/inverse_fft.rs).
+[inverse_fft.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/inverse_fft.rs).
 
 ## What processing does not establish
 

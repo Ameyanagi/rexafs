@@ -20,6 +20,10 @@ The [release notes](release-notes-0.3.0.md) describe gradient path selection,
 energy refinement, structure export and the changes to Rust struct literals.
 The [qualification record](validation/2026-12-29-release-0.3.0/review.md)
 identifies the project fixtures, numerical comparisons and build checks.
+The [published artifacts](validation/2026-12-29-release-0.3.0/published-artifacts.md)
+and [consumer checks](validation/2026-12-29-release-0.3.0/published-consumers.md)
+cover the 22 desktop downloads and six registry files for
+[v0.3.0](https://github.com/Ameyanagi/rexafs/releases/tag/v0.3.0).
 
 ## 0.2.18
 

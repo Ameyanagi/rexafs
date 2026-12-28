@@ -562,12 +562,12 @@ and recorded results. **Copy analysis record** copies the Markdown text
 without exporting figures. These files can also supply context to an external
 language model.
 
-In 0.2.18, check `methods.md` for the ReFEFF version recorded with each
+In 0.3.0, check `methods.md` for the ReFEFF version recorded with each
 calculation. New paths record ReFEFF 0.6.0. Older paths may say
 **ReFEFF (version unrecorded)**. Look for the version in your original
 calculation records before publishing. The version of the application
 exporting the report cannot identify the engine used for those paths.
-See the [Methods draft implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/publication/methods.rs).
+See the [Methods draft implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/publication/methods.rs).
 
 Existing destinations are never overwritten. The project uses the selected
 [raw-data mode](/docs/desktop/projects/#raw-data-paths-or-embedded-originals).

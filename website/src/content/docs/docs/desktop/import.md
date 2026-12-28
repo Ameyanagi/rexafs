@@ -4,7 +4,7 @@ description: "Map detector signals, confirm energy units and organize spectra."
 audience: user
 ---
 
-This guide describes **rexafs 0.2.18**. Screenshot captions identify the
+This guide describes **rexafs 0.3.0**. Screenshot captions identify the
 versions and builds used for each capture.
 
 ## Start an analysis
@@ -226,7 +226,7 @@ groups for comparisons and bulk actions without changing the current group.
 Filtering or collapsing rows can hide marked groups without unmarking them.
 Check the marked and hidden counts before bulk actions.
 
-In 0.2.18, you can mark groups in **Current** view without loading the
+In 0.3.0, you can mark groups in **Current** view without loading the
 comparison. Select **Compare** on a processing plot when you are ready.
 The initial view includes all groups through 64 spectra. Larger sets open in
 **Preview 12**, which keeps the current spectrum and samples the other marks
@@ -234,7 +234,7 @@ at evenly spaced positions in group order. Choose **Plot all** for up to 2,048
 spectra or **Cancel loading** to return to the current spectrum. The active
 batch of up to eight spectra may finish after cancellation.
 
-The [comparison loader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app/comparison.rs)
+The [comparison loader](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/app/comparison.rs)
 reserves up to 128 MiB for the additional curves’ x and y coordinates across
 the five processing plots. The current spectrum, processing caches and renderer
 use separate memory. If the budget is reached, the plot is labeled partial.

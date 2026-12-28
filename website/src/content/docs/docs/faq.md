@@ -23,7 +23,7 @@ in-situ measurement series quickly and reproducibly.
 
 **Is the software finished?**
 The desktop is stable on macOS, with Windows and Linux previews. This manual
-covers 0.2.18. **Next** documents the source checkout. See
+covers 0.3.0. **Next** documents the source checkout. See
 [release history](/releases/).
 
 ## Scope
@@ -53,7 +53,7 @@ the x64 packages. Windows ARM64 requires Windows 11 for its bundled x64 FEFF10
 helper. See [ARM64 availability](/docs/getting-started/install/#arm64-availability).
 
 **Which scattering engine is used?**
-The 0.2.18 desktop includes ReFEFF 0.6.0 and FEFF10. Rust exposes them as
+The 0.3.0 desktop includes ReFEFF 0.6.0 and FEFF10. Rust exposes them as
 optional features. The browser scattering preview loads ReFEFF 0.6.0
 separately. Record the engine and version used to calculate your paths.
 The [Methods draft](/docs/desktop/publication/#analysis-folder-contents)

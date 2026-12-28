@@ -60,6 +60,28 @@ historical 100-mixture test fixtures described below.
 
 ## Documentation screenshots
 
+<span id="desktop-030-captures"></span>
+
+### Desktop 0.3.0 development captures
+
+The [capture manifest](/screenshots/0.3.0/capture.json) records the source
+files and SHA-256 hashes for two 2880 × 1864 desktop windows. Both show
+the measured 150 K copper example in macOS development builds. The site
+uses the original indexed PNG files from the tagged validation record.
+
+- [Gradient progress](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å)
+  shows a fit through 5 Å with the energy shift fixed at zero. This build
+  predates the separate full and outer residuals and the shift readout.
+- [Shell and angle measurements](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-structures/README.md#measured-copper-at-150-k)
+  use a separate fit through 4 Å and a 3.1 Å neighbor cutoff.
+
+### Desktop 0.2.18 development captures
+
+The [original manifest](/screenshots/0.2.18/capture.json) identifies
+the two copper examples captured on Apple Silicon before signing 0.2.18.
+The [walkthrough](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/validation/2026-12-28-gradient/README.md#desktop-walkthrough)
+records the earlier controls and settings.
+
 <span id="desktop-0214-release-captures"></span>
 
 ### Desktop 0.2.14 release captures

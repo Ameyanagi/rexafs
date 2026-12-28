@@ -1,6 +1,6 @@
 # Install rexafs
 
-This guide targets 0.2.18. The [download page](https://rexafs.com/download/) lists
+This guide targets 0.3.0. The [download page](https://rexafs.com/download/) lists
 current packages and checksums. Starting with 0.2.12, macOS desktop and Python
 wheels support Apple Silicon only. Intel Mac users can retain the archived
 [0.2.11 release](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.11);
@@ -16,16 +16,22 @@ Choose your platform on the [latest release](https://github.com/Ameyanagi/rexafs
 | Windows x86-64 / ARM64 preview | Run the matching setup executable, or extract its ZIP for a portable copy. |
 | Linux x86-64 / ARM64 preview | Extract the matching archive and run `./rexafs` from its folder. See the runtime requirements below. |
 
-The latest-release link follows new stable versions automatically. For 0.2.18,
-see the [downloads and checksums](validation/2026-12-28-release-0.2.18/published-artifacts.md)
-and the [qualification record](validation/2026-12-28-release-0.2.18/review.md).
+The latest-release link follows new stable versions automatically. For 0.3.0,
+see the [downloads and checksums](validation/2026-12-29-release-0.3.0/published-artifacts.md)
+and the [qualification record](validation/2026-12-29-release-0.3.0/review.md).
 Windows ARM64 requires Windows 11 because its FEFF10 helper runs as an x64
 process. rexafs and ReFEFF run natively. See [native development](desktop-development.md)
 for source builds.
 
-If you plan to resume or refine an [older RMC checkpoint](rmc-desktop-workflow.md#opening-an-older-checkpoint),
-keep the app that created it. Version 0.2.18 uses ReFEFF 0.6.0. You can inspect
-and export older results even when the calculator version has changed.
+Keep a copy of your project and the installer for the version that wrote it.
+Versions 0.2.18 and 0.3.0 use ReFEFF 0.6.0. In 0.3.0, a saved gradient fit
+without a path choice retains single-scattering derivatives. The 0.2.18
+reader can reject [new gradient report fields](project-compatibility.md).
+Use **Save As** if you need to reopen the original with 0.2.18.
+
+You can inspect and export an [older RMC checkpoint](rmc-desktop-workflow.md#opening-an-older-checkpoint)
+even when the scattering engine version has changed. Use the original app
+to continue a fit made with an earlier engine.
 
 ### Linux portable archive
 
@@ -84,7 +90,7 @@ For Python, create a project with the current stable
 ```sh
 uv init --python 3.12 rexafs-analysis
 cd rexafs-analysis
-uv add rexafs==0.2.18
+uv add rexafs==0.3.0
 uv run python -c "import rexafs; print(rexafs.__version__)"
 ```
 
@@ -94,8 +100,10 @@ activation. Keep the project files with your analysis scripts; see
 [uv's project workflow](https://docs.astral.sh/uv/guides/projects/).
 
 For TypeScript/JavaScript, use the current stable
-[Bun](https://bun.sh/docs/installation) and run `bun add rexafs@0.2.18` in your
-application directory. For Rust, use `cargo add rexafs@0.2.18` in a Cargo project.
+[Bun](https://bun.sh/docs/installation) and run `bun add rexafs@0.3.0` in your
+application directory. For Rust, use `cargo add rexafs@0.3.0` in a Cargo project.
+Enable `refeff-runner` for gradient fits. Check the [Rust migration
+table](release-notes-0.3.0.md#update-rust-code) before updating RMC code.
 Package registries supply the Python wheels, source distribution, npm/Wasm
 package, and Rust crate; these are not duplicated in the desktop release assets.
 
@@ -111,7 +119,7 @@ destination. uv does not provide a `pip download` subcommand, so use pip in a
 temporary uv-managed environment for this preparation step:
 
 ```sh
-uv run --no-project --python 3.12 --with pip python -m pip download --only-binary=:all: rexafs==0.2.18 --dest wheelhouse
+uv run --no-project --python 3.12 --with pip python -m pip download --only-binary=:all: rexafs==0.3.0 --dest wheelhouse
 ```
 
 On the offline computer, create the project:
@@ -125,7 +133,7 @@ Copy `wheelhouse` into this project directory, then add the dependency and run
 Python:
 
 ```sh
-uv add --offline --no-index --find-links wheelhouse rexafs==0.2.18
+uv add --offline --no-index --find-links wheelhouse rexafs==0.3.0
 uv run --offline python -c "import rexafs; print(rexafs.__version__)"
 ```
 
@@ -137,14 +145,14 @@ complete cross-platform package archive. See [uv's project
 workflow](https://docs.astral.sh/uv/guides/projects/).
 
 For TypeScript/JavaScript, install Bun on the destination first. Download the
-[0.2.18 package archive](https://registry.npmjs.org/rexafs/-/rexafs-0.2.18.tgz)
+[0.3.0 package archive](https://registry.npmjs.org/rexafs/-/rexafs-0.3.0.tgz)
 on the connected computer, copy it to your project on the offline computer, and run:
 
 ```sh
-bun add ./rexafs-0.2.18.tgz
+bun add ./rexafs-0.3.0.tgz
 ```
 
-The rexafs 0.2.18 archive includes its WebAssembly binaries and has no runtime
+The rexafs 0.3.0 archive includes its WebAssembly binaries and has no runtime
 package dependencies. Your application may have other dependencies that need to
 be prepared separately. Bun supports [installing local
 tarballs](https://bun.sh/docs/pm/cli/add). For Rust, use `cargo vendor` in your

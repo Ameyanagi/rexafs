@@ -9,11 +9,11 @@ audience: user
 Install with [Bun](https://bun.sh/docs/installation):
 
 ```sh
-bun add rexafs@0.2.18
+bun add rexafs@0.3.0
 ```
 
 The package runs in Node 22+ and browsers with WebAssembly support. You can also
-install it with `npm install rexafs@0.2.18` or `pnpm add rexafs@0.2.18`.
+install it with `npm install rexafs@0.3.0` or `pnpm add rexafs@0.3.0`.
 Use ECMAScript modules and TypeScript `moduleResolution: "NodeNext"` for Node or
 `"Bundler"` for browser bundlers. Typed declarations are included; see the
 [stable API reference](/docs/reference/stable/typescript/spectrum/).
@@ -74,7 +74,7 @@ try {
 }
 ```
 
-In 0.2.18, [`preview()` and `diagnostics()`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/js-rexafs/types.d.ts#L1452-L1468)
+In 0.3.0, [`preview()` and `diagnostics()`](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/js-rexafs/types.d.ts#L1452-L1468)
 let you inspect a file without copying every sample into JavaScript.
 `preview()` returns original scan row counts and up to three samples per
 column or dataset vector. It limits each header, metadata value and

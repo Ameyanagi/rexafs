@@ -40,7 +40,7 @@ construction](https://github.com/Ameyanagi/rexafs/blob/v0.2.4/crates/rexafs-gui/
 
 ## Calculate and select paths
 
-Choose the engine and cluster radius, then **Calculate paths**. The 0.2.18
+Choose the engine and cluster radius, then **Calculate paths**. The 0.3.0
 desktop offers ReFEFF 0.6.0 and FEFF10. See the
 [Windows ARM64 requirement](/docs/getting-started/install/#arm64-availability).
 Record the engine and settings in your methods.
@@ -85,7 +85,7 @@ for a joint fit.
    and confirm. This also removes its paths and any variables that the
    remaining model no longer uses.
 
-See the [path controls](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app/shell/path_picker.rs)
+See the [path controls](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/app/shell/path_picker.rs)
 and [project storage options](/docs/desktop/projects/#raw-data-paths-or-embedded-originals).
 
 ## Path parameters

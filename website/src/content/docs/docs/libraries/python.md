@@ -12,7 +12,7 @@ analysis project. rexafs supports CPython 3.10–3.14; this example uses 3.12:
 ```sh
 uv init --python 3.12 rexafs-analysis
 cd rexafs-analysis
-uv add rexafs==0.2.18 numpy
+uv add rexafs==0.3.0 numpy
 uv run python -c "import rexafs; print(rexafs.__version__)"
 ```
 
@@ -20,9 +20,9 @@ Three stable-ABI wheels cover Linux x64, Windows x64 and Apple Silicon macOS.
 From **0.2.12**, macOS wheels support **Apple Silicon only**. Intel Mac wheels
 remain available for 0.2.11; new Intel source builds are not qualified.
 Each platform wheel supports GIL-enabled CPython 3.10–3.14; free-threaded Python
-is not qualified. The [package metadata](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/pyproject.toml)
+is not qualified. The [package metadata](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/pyproject.toml)
 requires NumPy 1.23 or later. For other architectures, see
-[source builds](https://github.com/Ameyanagi/rexafs/tree/v0.2.18/py-rexafs#build-from-source).
+[source builds](https://github.com/Ameyanagi/rexafs/tree/v0.3.0/py-rexafs#build-from-source).
 
 `uv run` uses the project's `.venv` automatically. Commit `pyproject.toml`,
 `.python-version` and `uv.lock` to preserve dependencies; exclude `.venv`.
@@ -132,7 +132,7 @@ several channels, select names or indices explicitly, for example
 `measurement.arrays(energy="energy", i0="i0", it="it")` for transmission.
 If there are only datasets, inspect `document["datasets"]` and choose
 matching vectors with `select_datasets()`. The
-[Python reader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/py-rexafs/python/rexafs/io.pyi)
+[Python reader](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/py-rexafs/python/rexafs/io.pyi)
 returns a full copy for `document`. Arrays retain acquisition order.
 Reading does not run processing or detector corrections.
 See [reading measurements](/docs/reference/stable/measurement-reading/)

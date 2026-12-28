@@ -50,6 +50,11 @@ linked project that contains embedded files. Keep a separate copy before
 using an older application. If a project predates this change and its FEFF
 files are missing, see [Recover a missing calculation](/docs/desktop/structures/#recover-a-missing-calculation).
 
+If you work with [gradient fits](/docs/desktop/rmc/#try-a-gradient-fit),
+keep a copy before saving in 0.3.0. Version 0.2.18 can reject the extra
+path and energy fields in a new fit report. Opening an older project in
+0.3.0 preserves its saved path settings.
+
 Relative paths resolve against the **project's directory**. For example,
 `run.rxs` beside a `data` folder stores `data/cu.xmu`; a project inside `projects`
 stores `../data/cu.xmu`. Save As recalculates references to the same files.
@@ -68,7 +73,7 @@ You can save a linked project when a source file is missing. That file has
 no saved size or checksum. A linked spectrum that is present at save time
 gets a checksum, but rexafs reads its current contents when you reopen the
 project. It does not compare the spectrum with its saved checksum. The
-[project loader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/project/storage.rs)
+[project loader](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/project/storage.rs)
 checks the embedded files during extraction.
 
 Switching from **Include source files** to **Link source files** can leave
@@ -119,7 +124,7 @@ complete original bytes. Limits are 512 MiB per project file and 1 GiB for
 expanded inputs. Missing/corrupt embedded payloads and unsafe archive paths
 produce errors.
 
-In 0.2.18, each Series measurement or fit run stores identical processing
+In 0.3.0, each Series measurement or fit run stores identical processing
 settings once. Live and series fits also share identical copies of the frozen
 FEFF scattering files in both storage modes. Each model keeps its own file
 names, labels and expressions. Opening a project verifies the frozen bytes

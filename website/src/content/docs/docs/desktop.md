@@ -58,7 +58,7 @@ your computer.
 ## Keyboard navigation
 
 Use **Cmd** on macOS and **Ctrl** on Windows/Linux for the modifier below. See the
-[0.2.18 keyboard bindings](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app.rs).
+[0.3.0 keyboard bindings](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/app.rs).
 Most workspace shortcuts yield while the Assistant has focus, and text fields
 retain their normal editing shortcuts.
 
