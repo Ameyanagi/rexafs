@@ -8,6 +8,16 @@ Import spectra, process and fit them, and export results from one project.
 The desktop runs on macOS, Windows and Linux without Python or Rust installed.
 Start with [your first analysis](/docs/getting-started/first-analysis/).
 
+## Open or resume an analysis
+
+On the start screen, choose **Import spectra…** for measurements or
+**Open project…** for a saved `.rxs` file. If **Reopen** appears, check the
+project name beside it before selecting it.
+
+Choose **Open Cu example** to inspect one measured copper spectrum. For a
+collection to compare or fit, choose [**Synthetic copper reduction…**](/docs/desktop/synthetic-copper/)
+to explore 50 simulated spectra.
+
 ## The workspace
 
 The **Groups** panel on the left lists spectra and derived results. The center plots the
@@ -47,9 +57,8 @@ your computer.
 
 ## Keyboard navigation
 
-Use **Cmd** on macOS and **Ctrl** on Windows/Linux for the modifier below. These
-are the shortcuts in [rexafs
-0.2.4](https://github.com/Ameyanagi/rexafs/blob/v0.2.4/crates/rexafs-gui/src/app.rs#L484).
+Use **Cmd** on macOS and **Ctrl** on Windows/Linux for the modifier below. See the
+[0.2.18 keyboard bindings](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app.rs).
 Most workspace shortcuts yield while the Assistant has focus, and text fields
 retain their normal editing shortcuts.
 

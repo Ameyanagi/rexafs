@@ -23,7 +23,7 @@ in-situ measurement series quickly and reproducibly.
 
 **Is the software finished?**
 The desktop is stable on macOS, with Windows and Linux previews. This manual
-covers 0.2.11; **Next** documents the source checkout. See
+covers 0.2.18. **Next** documents the source checkout. See
 [release history](/releases/).
 
 ## Scope
@@ -53,10 +53,11 @@ the x64 packages. Windows ARM64 requires Windows 11 for its bundled x64 FEFF10
 helper. See [ARM64 availability](/docs/getting-started/install/#arm64-availability).
 
 **Which scattering engine is used?**
-Every 0.2.11 desktop package includes ReFEFF and FEFF10. Rust exposes them as
-optional features. Record the engine and version you used. Older desktop
-calculations may record only the engine name. The browser scattering preview
-uses ReFEFF 0.6.0 separately.
+The 0.2.18 desktop includes ReFEFF 0.6.0 and FEFF10. Rust exposes them as
+optional features. The browser scattering preview loads ReFEFF 0.6.0
+separately. Record the engine and version used to calculate your paths.
+The [Methods draft](/docs/desktop/publication/#analysis-folder-contents)
+flags older ReFEFF calculations whose version was not recorded.
 
 **How does rexafs relate to Athena, Artemis and XrayLarch?**
 It is an independent implementation with its own engine, defaults and project
@@ -93,10 +94,14 @@ Browser spectrum and scattering inputs also stay local. The website's Cloudflare
 hosting collects [page-performance metrics](https://developers.cloudflare.com/web-analytics/data-metrics/data-origin-and-collection/).
 
 **How do I share an analysis with a colleague?**
-Save the project with **Raw: embedded** so original spectra and FEFF inputs are
-included, then send the `.rxs` file. For a paper, **Export analysis folder**
-writes figures, tables, processed data, a methods draft and references. See
-[projects](/docs/desktop/projects/) and [publication](/docs/desktop/publication/).
+Choose **Save project → Include source files** to send a portable `.rxs`
+file with original spectra and referenced FEFF inputs. **Link source files**
+still requires access to the original spectra. From 0.2.17 it also saves a
+copy of the available FEFF calculation. Check [project compatibility](/docs/desktop/projects/#raw-data-paths-or-embedded-originals)
+before sharing with colleagues using an earlier release.
+
+For a paper, **Publish → Publish report…** writes figures, tables, processed
+data, a methods draft and references. See [publication](/docs/desktop/publication/).
 
 **Can I recover a project after a bad save or a crash?**
 Copy the `.rxs.bak` file beside your project to a new `.rxs` filename and open it.

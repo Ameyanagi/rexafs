@@ -9,6 +9,9 @@ The desktop and prebuilt Python/npm packages do not require a Rust compiler.
 ## Desktop
 
 Use the [download page](/download/) to select your operating system and processor.
+If you plan to continue a saved reverse Monte Carlo (RMC) fit, check the
+[upgrade notes](/docs/getting-started/updates/#saved-projects-and-rmc-fits)
+before replacing your current application.
 
 | Platform | Install | Support |
 |---|---|---|
@@ -32,9 +35,9 @@ The rexafs Windows executable and installer are not publisher-signed in this rel
 
 ### ARM64 availability
 
-**ARM64 downloads are available for macOS, Windows and Linux in 0.2.16.**
-Select your architecture on the [download page](/download/). Windows and Linux
-remain desktop previews.
+The [0.2.18 desktop targets](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/.github/workflows/release-build.yml#L295-L321)
+include ARM64 for macOS, Windows and Linux. Windows and Linux remain
+desktop previews.
 
 Linux ARM64 runs rexafs, ReFEFF and FEFF10 natively. Windows ARM64 runs rexafs
 and ReFEFF natively; its bundled x64 FEFF10 helper uses [Windows 11
@@ -63,13 +66,18 @@ checksum file before opening the package. For example:
 
 ```sh
 # macOS
-shasum -a 256 rexafs-0.2.16-aarch64-apple-darwin.dmg
+shasum -a 256 rexafs-0.2.18-aarch64-apple-darwin.dmg
 # Linux
-sha256sum rexafs-0.2.16-x86_64-unknown-linux-gnu.tar.gz
+sha256sum rexafs-0.2.18-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-On Windows, use `Get-FileHash -Algorithm SHA256` in PowerShell. The hash should
-match the published checksum for that exact file.
+On Windows, use PowerShell. This example checks the x64 installer.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\rexafs-0.2.18-x86_64-pc-windows-msvc-setup.exe
+```
+
+Match the hash to the checksum for that exact file and architecture.
 
 ## Libraries
 
@@ -78,19 +86,19 @@ match the published checksum for that exact file.
   ```sh
   uv init --python 3.12 rexafs-analysis
   cd rexafs-analysis
-  uv add rexafs==0.2.16
+  uv add rexafs==0.2.18
   uv run python -c "import rexafs; print(rexafs.__version__)"
   ```
 
-- [TypeScript / JavaScript](/docs/libraries/typescript/): `bun add rexafs@0.2.16`.
-- [Rust](/docs/libraries/rust/): `cargo add rexafs@0.2.16`.
+- [TypeScript / JavaScript](/docs/libraries/typescript/): `bun add rexafs@0.2.18`.
+- [Rust](/docs/libraries/rust/): `cargo add rexafs@0.2.18`.
 
 Install [uv](https://docs.astral.sh/uv/getting-started/installation/) for the
 Python commands or [Bun](https://bun.sh/docs/installation) for the JavaScript
 command. The language guides cover alternatives, environment setup and editor
 configuration.
 
-Python supports CPython 3.10–3.14; Node requires 22 or newer. Browser use requires
-WebAssembly initialization.
+Use CPython 3.10–3.14, Node 22 or newer, or Rust 1.98 or newer for the
+corresponding library. Browser use requires WebAssembly initialization.
 
 Continue with [your first analysis](/docs/getting-started/first-analysis/).

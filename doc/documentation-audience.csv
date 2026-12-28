@@ -1,6 +1,8 @@
 path,audience,website_action,proposed_route,notes
 doc/release-notes-0.2.18.md,user,adapt,/releases/,Publish download links after verifying the release artifacts.
 doc/validation/2026-12-28-release-0.2.18/review.md,developer,exclude,,Source and distribution qualification for version 0.2.18.
+doc/validation/2026-12-28-release-0.2.18/published-artifacts.md,developer,exclude,,Registry and desktop checksums for the published 0.2.18 release.
+doc/validation/2026-12-28-release-0.2.18/published-consumers.md,developer,exclude,,Rust and Python and Node.js checks of the published 0.2.18 libraries.
 doc/validation/2026-12-28-gradient/README.md,developer,exclude,,Copper timing and geometry controls for gradient fits and phase uncertainty.
 doc/validation/2026-12-28-gradient/refinement.md,developer,exclude,,Paired spectral and structural errors at three limits on gradient refinement.
 doc/validation/2026-12-28-desktop/README.md,developer,exclude,,Keyboard and desktop workflow evidence from the application audit.

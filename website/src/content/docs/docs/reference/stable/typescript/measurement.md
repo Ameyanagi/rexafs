@@ -5,11 +5,11 @@ audience: user
 pagefind: true
 ---
 
-**Stable 0.2.16.** These signatures match the released npm package. Explanations are maintained in source JSDoc and reviewed against this release.
+**Stable 0.2.18.** These signatures match the released npm package. Explanations are maintained in source JSDoc and reviewed against this release.
 
 [Installation and version guide](/docs/reference/) · [TypeScript tutorial](/docs/libraries/typescript/)
 
-[Declaration source](https://github.com/Ameyanagi/rexafs/blob/v0.2.16/js-rexafs/types.d.ts) · [JSDoc source](https://github.com/Ameyanagi/rexafs/blob/main/js-rexafs/types.d.ts)
+[Declaration source](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/js-rexafs/types.d.ts) · [JSDoc source](https://github.com/Ameyanagi/rexafs/blob/main/js-rexafs/types.d.ts)
 
 Owned universal reader (since 0.2.6). Supports text/CSV, beamline layouts,
 historical binary, Athena Perl/JSON, Larix 1.0 sessions, XTUNES, gzip and HDF5. Browser callers first await
@@ -34,6 +34,28 @@ readonly document: MeasurementDocument;
 ```
 
 Copy metadata and raw arrays. Nonfinite source cells are represented by null.
+
+## preview
+
+```typescript
+preview(): { document: MeasurementDocument; rowCounts: number[] };
+```
+
+Copy an inspection preview and original row counts in scan order (since 0.2.18).
+Each column, real or imaginary dataset vector has up to three samples.
+Headers and metadata or attribute values have at most 32 KiB of UTF-8 text
+each. Shapes, mappings and warnings are unchanged. Use document for export.
+The preview remains usable after free(). Calling this after free() throws.
+
+## diagnostics
+
+```typescript
+diagnostics(scan?: number): { format: string; warnings: string[] };
+```
+
+Copy the format and combined container and scan warnings without copying
+samples (since 0.2.18). The zero-based scan defaults to 0. An invalid index
+or a call after free() throws.
 
 ## arrays
 

@@ -12,7 +12,8 @@ window.
 
 ## 1. Open and verify the data
 
-Choose **Import…** and select `cu_metal_rt.xdi`. In the preview, keep
+On the start screen, choose **Import spectra…** and select
+`cu_metal_rt.xdi`. In an open workspace, choose **Import…**. In the preview, keep
 **Stored signal · mutrans** checked and inspect **Detected energy**. The XDI
 header declares energy in eV. Choose **Import 1 spectrum**. This file already
 contains absorption: do not apply a second logarithm.
@@ -65,13 +66,14 @@ Transform stage. rexafs 0.2.11, macOS.*
 
 ## 4. Save and export
 
-Choose **Save project**. **Link source files** keeps references to your inputs;
-**Include source files** makes a portable project with embedded original bytes.
-Choose a new `.rxs` filename. See [projects and recovery](/docs/desktop/projects/).
+Choose **Save project**, keep **Include source files** selected and choose
+a new `.rxs` filename. This saves a portable copy of the original spectrum.
+If you choose **Link source files**, keep the measurement file with the
+project. See [projects and recovery](/docs/desktop/projects/).
 
-Open **Publish**, choose a figure and PNG or SVG, then **Export…**. Choose
-**Analysis folder** as the format to export figures, data, captions, methods and
-references together.
+Open **Publish** and select a figure. Choose **PNG** or **SVG** beside
+**Save figure** to save that figure alone. Choose **Publish report…** to
+export figures, data, captions, methods and references together.
 Review the figure labels and experimental details before sharing them.
 
 Next, [fit a first coordination shell](/docs/desktop/fitting/) or read

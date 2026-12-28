@@ -4,7 +4,7 @@ description: Automatic beamline, HDF5, Athena, Larix and XTUNES import since 0.2
 audience: user
 ---
 
-**Stable API · 0.2.9.** These examples use the published Rust, Python and
+**Stable API · 0.2.18.** These examples use the Rust, Python and
 TypeScript packages. Existing specialized readers remain available.
 
 ## Reader corrections since 0.2.7
@@ -17,8 +17,8 @@ TypeScript packages. Existing specialized readers remain available.
 - Athena export retains historical `(undef)` markers before current optional
   arrays, so edited `i0`, `signal` and `stddev` values survive saving and reopening.
 
-The Rust core supplies
-the same reader behavior to Python, TypeScript, desktop and browser imports.
+Python, TypeScript, desktop and browser imports share the
+[Rust reader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/io/reader/mod.rs).
 
 ## Inspect and select
 
@@ -30,13 +30,23 @@ detector arithmetic.
 
 ```python
 from rexafs.io import read_measurement
+
 measurement = read_measurement("measurement.dat")
-print(measurement.document["scans"][0]["signals"])
-energy_ev, signal = measurement.arrays()
+document = measurement.document
+print(document["warnings"])
+for index, scan in enumerate(document["scans"]):
+    print(index, scan["signals"], scan["warnings"])
+if not document["scans"]:
+    print([dataset["path"] for dataset in document["datasets"]])
 ```
 
-Omitting a mapping uses the sole detected signal. Zero or multiple choices
-require an explicit selection. For example, after confirming the column order:
+In [Python](/docs/reference/stable/python/io-measurement/),
+`energy_ev, signal = measurement.arrays()` uses the first scan's sole
+detected signal. If no scan was detected, check the
+[available datasets](#containers-and-archived-results). A scan with zero
+or several signal choices needs an explicit selection. For a scan with
+energy in keV followed by incident and transmitted intensities, use this
+mapping.
 
 ```python
 mapping = {
@@ -69,19 +79,36 @@ axis calibration, including Bragg and relative energy conversions. Set it to
 `"eV"` or `"keV"` for an explicit override. Unknown units require a choice.
 Column keywords and a mapping dictionary cannot be combined.
 
-TypeScript uses the same mapping object or an options object:
+TypeScript accepts the same mapping or an options object. This example
+inspects four rows of stored absorption and converts energy from keV to eV.
 
 ```ts
 import init, { read_measurement } from "rexafs";
 await init();
-const measurement = read_measurement("energy (keV),mu\n7.1,1\n7.2,2\n");
+const measurement = read_measurement("energy (keV),mu\n7.1,1\n7.2,2\n7.3,3\n7.4,4\n");
 try {
+  const { document, rowCounts } = measurement.preview();
+  console.log(rowCounts[0], document.scans[0]?.signals);
+  console.log(measurement.diagnostics(0));
   const { energy, mu } = measurement.arrays();
-  console.log(energy, mu, measurement.document.warnings);
+  console.log(energy, mu);
 } finally {
   measurement.free();
 }
 ```
+
+Since 0.2.18, [`preview()` and `diagnostics()`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/js-rexafs/types.d.ts#L1452-L1468)
+can inspect a measurement without copying every sample into JavaScript.
+`rowCounts` reports the original lengths in scan order. The preview copies
+up to three samples per column or dataset vector and up to 32 KiB of UTF-8
+text per header, metadata value or attribute value. Use
+`measurement.document` for a complete snapshot. Conversion with `arrays()`
+still returns all four rows in this example.
+
+`diagnostics(0)` copies the format and combined file and first-scan warnings
+without samples. The scan defaults to zero. For an unknown file, check that
+the scan exists first. An invalid scan index throws. Copies remain valid after
+`free()`. Calling either inspection method after `free()` throws.
 
 For detector data, use `measurement.arrays({energy: "energy", i0: "i0", it: "it"})`.
 Use `iff: "iff"` instead of `it` for fluorescence, or `i0: "it", it: "ir"` for
@@ -92,7 +119,8 @@ options means automatic detection, which requires a sole detected signal.
 Python accepts paths or `parse_measurement(bytes_or_text)`. TypeScript accepts
 text or `Uint8Array`, including Node `Buffer`. Rust provides
 `rexafs::io::read_measurement(path)` and `parse_measurement(bytes)`, followed by
-`scan.arrays(mapping)` or `scan.to_spectrum(mapping)`.
+[`scan.arrays(None)` or `scan.to_spectrum(None)`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/io/reader/model.rs#L136-L155)
+for a single detected signal. Use `Some(&mapping)` for an explicit mapping.
 
 Rust also provides `SpectrumSelection::direct(energy, mu)`,
 `SpectrumSelection::transmission(energy, i0, it)` and
@@ -165,7 +193,9 @@ uncalibrated pixel-to-energy conversion remain unsupported.
 HDF5 returns numeric dataset paths, shapes, attributes and values. To combine
 vectors across groups, call `select_datasets(["/energy", "/detector"])` in a
 binding and use its returned scan index. Select at least two distinct nonempty
-vectors of equal length. Rust returns a new scan from `dataset_scan(&paths)`.
+real vectors of equal length from the same acquisition. Their order determines
+the column indices. Rust returns a new scan from
+[`dataset_scan(&paths)`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/io/reader/model.rs#L332-L365).
 Images need an explicit detector reduction. External links, some soft-link
 aliases and nonnumeric dataset types are unsupported. BLISS alias-group
 warnings indicate partial recovery; canonical instrument arrays remain
@@ -187,7 +217,8 @@ workspace uses an 8 MiB file limit and a 100,000-point processing limit.
 
 ## Interfaces
 
-In the desktop, use **Import…** or drop a single measurement file. The same
+On the desktop start screen, choose **Import spectra…**. In an open workspace,
+use **Import…** or drop a measurement file. The same
 plotted preview handles beamline text, Athena, XTUNES and Larix files. Choose
 **Scan** when several records are available. Detected signals appear as visible
 checkboxes, initially checked when conversion succeeds. QAS inputs with the
@@ -215,8 +246,10 @@ detector group was recovered.
 See the [desktop import guide](/docs/desktop/import/) for the release workflow
 and its versioned screenshot.
 
-Folders and multiple-file imports retain their batch recipe workflow; import
-containers individually. The browser's **Custom columns and units** controls
+For folders and multiple files, inspect containers under **Pending import**.
+Plain text and XDI batches still use recipes. You can
+[confirm matching files together](/docs/desktop/import/#confirm-matching-files-together).
+The browser's **Custom columns and units** controls
 also support explicit relative-energy origins. Recognized relative-energy and
 motor-step calibrations are retained automatically in the desktop preview.
 KEK-PF `.qd` measurements using the 9809 layout are read by content: tested
@@ -226,8 +259,11 @@ transmission-only detector Mode codes, select the signal arithmetic explicitly;
 the reader reports that conflict. `.qc` measurement-condition files are not
 imported as spectra. Other `.qd` dialects are not implied by the extension.
 
-The browser workspace offers scan/signal choices, original-header previews,
-warnings and HDF5 vector selection. Processing runs locally in its worker.
+The [browser workspace](/app/) offers scan and signal choices, header
+previews, warnings and HDF5 vector selection. When datasets are available
+but no scan was detected, **Dataset selection and saved arrays** opens
+automatically. Choose **Use selected vectors** to apply the selection or
+**Restore selection** to return to the last applied vectors. Processing runs locally in its worker.
 Exported provenance identifies the source bytes, scan, mapping and dataset
 paths. No source data is uploaded.
 

@@ -558,14 +558,25 @@ new directory:
 | `README.md`, `manifest.json` | Figure index, figure/table numbering, captions, presentation settings, source/fit associations and unavailable or stale results |
 
 The export covers the current spectrum, marked spectra, assigned fit spectra
-and recorded results. **Copy Markdown** copies the analysis record without
-exporting figures. These files can also supply context to an external language model.
+and recorded results. **Copy analysis record** copies the Markdown text
+without exporting figures. These files can also supply context to an external
+language model.
+
+In 0.2.18, check `methods.md` for the ReFEFF version recorded with each
+calculation. New paths record ReFEFF 0.6.0. Older paths may say
+**ReFEFF (version unrecorded)**. Look for the version in your original
+calculation records before publishing. The version of the application
+exporting the report cannot identify the engine used for those paths.
+See the [Methods draft implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/publication/methods.rs).
 
 Existing destinations are never overwritten. The project uses the selected
 [raw-data mode](/docs/desktop/projects/#raw-data-paths-or-embedded-originals).
 **Include source files** embeds compressed original spectra and referenced FEFF
-inputs. **Link source files** keeps relative links to the original spectra where
-possible. The project header records sources and checksums.
+inputs. Since 0.2.17, **Link source files** embeds the available FEFF
+calculation but keeps links to the original spectra, using relative paths
+where possible. Include the source files if a colleague needs to open
+`project.rxs` without access to the original spectra. The project header
+records sources and checksums.
 Processed arrays are included in full. Archived fit statistics remain exportable
 when plot arrays are unavailable; the manifest reports missing figures. Auto
 requests and historical settings are distinguished from current, resolved values.
