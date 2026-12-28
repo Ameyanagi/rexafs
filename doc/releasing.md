@@ -14,7 +14,16 @@ successful app launch alone does not qualify the updater. The
 0.2.10/0.2.11 failure and the source correction. Do not reuse the older qualification
 as evidence that signed in-app updates work.
 
-## Preparing 0.2.17
+## Preparing 0.2.18
+
+The [release notes](release-notes-0.2.18.md) and
+[qualification record](validation/2026-12-28-release-0.2.18/review.md) cover
+atomic refinement with ReFEFF 0.6.0, desktop recovery, compatibility and
+the updated dependencies. The browser scattering preview separately verifies
+the [ReFEFF 0.6.0 archive](webassembly.md#refeff-060-integration).
+Qualify the signed desktop builds and registry packages on the release tag.
+
+## 0.2.17
 
 The [0.2.17 notes](release-notes-0.2.17.md) and
 [qualification record](validation/2026-11-02-release-0.2.17/review.md) track

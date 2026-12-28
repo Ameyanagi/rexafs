@@ -1,7 +1,7 @@
 # rexafs documentation
 
-The [documentation audience inventory](documentation-audience.csv) classifies
-every existing prose document as user, developer, or mixed content. The
+The [documentation audience inventory](documentation-audience.csv) identifies
+user, developer and mixed content for website maintenance. The
 [rexafs.com plan](documentation-site-plan.md) explains how to split mixed guides
 and publish only user-facing content. These two planning files are developer
 documents. The curated [public manual](https://rexafs.com/docs/getting-started/)
@@ -28,7 +28,8 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
   covariance, standard errors and interpretation limits.
 - [Experimental RMC with ReFEFF](rmc.md) covers atomic-coordinate refinement,
   Rust examples, resumable mixtures, evolutionary search and scientific limitations.
-  See also [a checked gradient fit before RMC](rmc-gradient.md),
+  See also [checked gradient fits for RMC and genetic searches](rmc-gradient.md),
+  [Cu replay and phase coverage tests](validation/2026-12-28-gradient/README.md),
   [measured acceleration and validation](rmc-performance.md),
   [prepared paths and current Rust additions](rmc-acceleration.md),
   [hybrid search and adaptive basis stages](rmc-search-upgrade.md),
@@ -43,11 +44,12 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
   developer record of reviewed areas, corrections, checks and scope limits.
 - [Documentation and API priorities](documentation-api-roadmap.md): concise
   website ownership, binding improvements and ARM64 distribution work.
-- [WebAssembly assessment](webassembly.md): browser processing and ReFEFF 0.5.0,
+- [WebAssembly assessment](webassembly.md): browser processing and ReFEFF 0.6.0,
   historical compile probes and remaining portability work.
 
 ## Release and migration
 
+- [Version 0.2.18](release-notes-0.2.18.md) covers gradient fitting and saved runs.
 - [Rebranding plan](rebranding-plan.md): decisions, implementation order and release gates.
 - [Migration guide](migration.md): imports, packages and existing desktop data.
 - [Release runbook](releasing.md): builds, verification and publication.
@@ -60,7 +62,7 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
 - [Storage and installer cleanup](desktop-storage.md): inspect hidden folders and remove managed installers and inactive updater copies.
 - [Windows installation and packaging](windows-installers.md)
 - [Linux and Windows development and repository hooks](desktop-development.md)
-- [Universal measurement reader](measurement-reader.md): unreleased beamline, HDF5 and XTUNES support.
+- The [universal measurement reader](measurement-reader.md) supports beamline text, HDF5 and XTUNES since 0.2.6.
 - [Larix session import](larix-import.md): stored absorption, complex arrays and inert session metadata; [implementation plan](larix-import-plan.md).
 - [Demeter and Larch format audit](reference-format-audit.md): pinned sources, new original fixtures and qualified reader behavior.
 - [Source repository research](beamline-source-repositories.md): pinned GitHub sources and fixture license evidence.
