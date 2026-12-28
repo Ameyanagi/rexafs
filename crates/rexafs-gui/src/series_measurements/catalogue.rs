@@ -63,8 +63,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
-fn timestamp(text: Option<&str>) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc3339(text?).ok()
+fn timestamp(text: Option<&str>) -> Option<time::OffsetDateTime> {
+    crate::timestamp::parse(text?)
 }
 
 impl SeriesDefinition {
@@ -187,7 +187,7 @@ impl SeriesDefinition {
                 );
             }
             if let Some(text) = &row.acquired_at {
-                chrono::DateTime::parse_from_rfc3339(text).map_err(|_| "Use RFC 3339 timestamps with UTC offsets, for example 2026-09-16T12:00:00+09:00")?;
+                crate::timestamp::parse(text).ok_or("Use RFC 3339 timestamps with UTC offsets, for example 2026-09-16T12:00:00+09:00")?;
             }
             frame.coordinate = row.coordinate;
             frame.acquired_at = row.acquired_at;
@@ -215,7 +215,7 @@ impl SeriesRun {
                 TrendAxis::Coordinate => row.frame.coordinate.filter(|v| v.is_finite()),
                 TrendAxis::ElapsedAcquisition => {
                     let t = timestamp(row.frame.acquired_at.as_deref())?;
-                    Some(t.signed_duration_since(origin?).num_milliseconds() as f64 / 1000.)
+                    Some((t - origin?).whole_milliseconds() as f64 / 1000.)
                 }
             })
             .collect()

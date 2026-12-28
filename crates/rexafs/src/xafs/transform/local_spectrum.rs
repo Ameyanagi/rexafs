@@ -305,6 +305,12 @@ impl LocalSpectrumTransform {
         )?;
         Ok(result)
     }
+    /// Borrow the validated weights in coefficient order. An empty mask gives
+    /// every cell unit weight.
+    pub(crate) fn mask(&self) -> &[f64] {
+        &self.settings.mask
+    }
+
     pub(crate) fn score(&self, residual: &[f64]) -> Result<f64, TransformError> {
         let coefficients = self.transform(residual)?;
         if self.settings.mask.is_empty() {

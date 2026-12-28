@@ -372,7 +372,7 @@ impl StudioApp {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(460.))
+                    .max_w(px(500.))
                     .flex()
                     .flex_col()
                     .gap_3()
@@ -408,27 +408,99 @@ impl StudioApp {
                                     .on_click(cx.listener(|app, _, _, cx| app.open_project(cx))),
                             ),
                     )
+                    .when(self.status_kind() == crate::app::StatusKind::Error, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(t.error)
+                                .child(self.status.clone()),
+                        )
+                    })
+                    .when_some(
+                        self.structure.settings.recent_projects.first().cloned(),
+                        |d, path| {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned();
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        button(&t, "empty-recent", "Reopen", false)
+                                            .description(path.display().to_string())
+                                            .on_click(cx.listener(move |app, _, _, cx| {
+                                                app.open_recent_project(path.clone(), cx)
+                                            })),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(name)),
+                            )
+                        },
+                    )
                     .child(
                         div()
+                            .border_t_1()
+                            .border_color(t.border)
+                            .pt_3()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
-                            .child(div().text_color(t.text_muted).child("Try the workflow:"))
                             .child(
-                                button(&t, "empty-example", "Open Cu example", false)
-                                    .h(px(32.))
-                                    .on_click(cx.listener(|app, _, _, cx| app.open_example(cx))),
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Try an example"),
                             )
                             .child(
-                                button(
-                                    &t,
-                                    "empty-copper-series",
-                                    "Synthetic copper reduction…",
-                                    false,
-                                )
-                                .h(px(32.))
-                                .on_click(cx.listener(|app, _, _, cx| app.open_copper_series(cx))),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button(&t, "empty-example", "Open Cu example", false)
+                                            .description("Inspect one copper spectrum")
+                                            .h(px(32.))
+                                            .on_click(
+                                                cx.listener(|app, _, _, cx| app.open_example(cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.text_muted)
+                                            .text_size(px(12.))
+                                            .child("Inspect one copper spectrum"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        button(
+                                            &t,
+                                            "empty-copper-series",
+                                            "Synthetic copper reduction…",
+                                            false,
+                                        )
+                                        .description("Explore a series of 50 simulated spectra")
+                                        .h(px(32.))
+                                        .on_click(
+                                            cx.listener(|app, _, _, cx| app.open_copper_series(cx)),
+                                        ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(t.text_muted)
+                                            .text_size(px(12.))
+                                            .child("Compare 50 simulated spectra"),
+                                    ),
                             ),
                     ),
             )

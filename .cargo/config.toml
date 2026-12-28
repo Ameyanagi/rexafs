@@ -3,3 +3,17 @@ target-dir = "target"
 
 [target.aarch64-apple-darwin]
 linker = "clang"
+
+[env]
+# Use Apple's SDK and ARM feature defaults even when cc points to GNU Fortran's GCC.
+AWS_LC_SYS_CC_aarch64_apple_darwin = "/usr/bin/clang"
+
+# Keep native scattering calculations within worker timeouts in parallel tests.
+[profile.test.package.refeff-engine]
+opt-level = 2
+
+[profile.test.package.refeff-core]
+opt-level = 2
+
+[profile.test.package.refeff-linalg]
+opt-level = 2

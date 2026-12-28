@@ -14,7 +14,16 @@ successful app launch alone does not qualify the updater. The
 0.2.10/0.2.11 failure and the source correction. Do not reuse the older qualification
 as evidence that signed in-app updates work.
 
-## Preparing 0.2.17
+## Preparing 0.2.18
+
+The [release notes](release-notes-0.2.18.md) and
+[qualification record](validation/2026-12-28-release-0.2.18/review.md) cover
+atomic refinement with ReFEFF 0.6.0, desktop recovery, compatibility and
+the updated dependencies. The browser scattering preview separately verifies
+the [ReFEFF 0.6.0 archive](webassembly.md#refeff-060-integration).
+Qualify the signed desktop builds and registry packages on the release tag.
+
+## 0.2.17
 
 The [0.2.17 notes](release-notes-0.2.17.md) and
 [qualification record](validation/2026-11-02-release-0.2.17/review.md) track
@@ -268,7 +277,7 @@ Python:
 uv venv --python 3.12 /tmp/rexafs-wheel-check
 uvx maturin build --release --locked --manifest-path py-rexafs/Cargo.toml \
   --interpreter /tmp/rexafs-wheel-check/bin/python --out /tmp/rexafs-release-check
-uvx maturin sdist --manifest-path py-rexafs/Cargo.toml --out /tmp/rexafs-release-check
+uv run scripts/build-python-sdist.py --out /tmp/rexafs-release-check
 uv pip install --python /tmp/rexafs-wheel-check/bin/python /tmp/rexafs-release-check/rexafs-*.whl
 /tmp/rexafs-wheel-check/bin/python py-rexafs/tests/test_api.py
 npm --prefix js-rexafs ci
@@ -278,6 +287,12 @@ REXAFS_PYTHON=/tmp/rexafs-wheel-check/bin/python npm --prefix js-rexafs run test
 These shell examples use POSIX temporary paths. On Windows, use an empty
 directory under `$env:TEMP` and the environment's `Scripts/python.exe`. Choose
 fresh output directories so a wildcard cannot select wheels from an earlier build.
+Use the source distribution script to stage the core and Python crates with
+the citationberg patch and omit the desktop patches. The script checks the
+reduced dependency set against the workspace lockfile before running maturin. Unpack the archive and run
+`cargo metadata --locked --format-version 1` there to check that the vendored
+patches resolve without modifying the lockfile.
+
 Use another fresh environment to rebuild/install the sdist, run
 `scripts/check-python-sdist.py` on it, and run the same runtime tests. Test each
 supported CPython minor (3.10–3.14), OS and architecture. Linux
@@ -305,7 +320,7 @@ JavaScript:
 ```bash
 mkdir -p /tmp/rexafs-release-check
 npm --prefix js-rexafs ci
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 npm --prefix js-rexafs run build
 npm --prefix js-rexafs test
 npm pack --prefix js-rexafs ./js-rexafs --pack-destination /tmp/rexafs-release-check
@@ -445,7 +460,7 @@ The four-wheel ABI3 profile was introduced in **0.2.6**; 0.2.5 retains its 20
 published per-interpreter wheels. **0.2.12** removes the Intel macOS wheel and
 requires three wheels. PyO3's `abi3-py310` feature selects the CPython stable
 binary interface with a 3.10 minimum. This qualification covers GIL-enabled
-interpreters only; see [PyO3's ABI documentation](https://pyo3.rs/v0.29.2/building-and-distribution.html#py_limited_apiabi3abi3t).
+interpreters only; see [PyO3's ABI documentation](https://pyo3.rs/v0.30.1/building-and-distribution.html#py_limited_apiabi3abi3t).
 The workflow verifies wheel names, metadata, platform baselines and installed
 package bytes, preserves the Linux 3.12 editor check, and checks that the sdist
 retains the stable-ABI feature before rebuilding and testing it. Publication

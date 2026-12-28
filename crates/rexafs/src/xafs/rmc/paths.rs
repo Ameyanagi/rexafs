@@ -1,5 +1,5 @@
 //! Stable, explicit scattering walks; no crystal degeneracy is frozen into disorder.
-use super::geometry::{distance, image_bounds};
+use super::geometry::{centered_image_bounds, distance, image_bounds};
 use super::*;
 
 /// Stable atom and lattice-image identity, independent of neighbor sorting.
@@ -20,14 +20,20 @@ impl AtomImage {
             c.cell.is_some() || self.image == [0; 3],
             "finite cluster has a lattice image",
         )?;
+        let shift = self.offset(c);
         Ok(std::array::from_fn(|axis| {
-            c.atoms[self.atom].position[axis]
-                + c.cell.map_or(0., |cell| {
-                    (0..3)
-                        .map(|i| cell[i][axis] * self.image[i] as f64)
-                        .sum::<f64>()
-                })
+            c.atoms[self.atom].position[axis] + shift[axis]
         }))
+    }
+
+    pub(super) fn offset(&self, c: &Configuration) -> [f64; 3] {
+        c.cell.map_or([0.; 3], |cell| {
+            std::array::from_fn(|axis| {
+                (0..3)
+                    .map(|i| cell[i][axis] * f64::from(self.image[i]))
+                    .sum()
+            })
+        })
     }
 }
 
@@ -64,7 +70,8 @@ impl ScatteringPath {
             image: [0; 3],
         }
         .position(c)?;
-        let mut result = vec![origin];
+        let mut result = Vec::with_capacity(self.scatterers.len() + 2);
+        result.push(origin);
         for v in &self.scatterers {
             result.push(v.position(c)?);
         }
@@ -111,7 +118,7 @@ pub struct PathCatalogue {
     reference: Configuration,
     settings: PathCatalogueSettings,
     paths: Vec<ScatteringPath>,
-    by_atom: Vec<Vec<usize>>,
+    pub(super) by_atom: Vec<Vec<usize>>,
 }
 
 /// Since 0.2.12: progress through deterministic geometric path enumeration.
@@ -348,6 +355,10 @@ pub(super) fn neighbor_images(
             <= 10_000_000,
         "path neighbor search exceeds ten million images",
     )?;
+    let cutoff = radius + 1e-10;
+    let bounds = lattice
+        .as_ref()
+        .map_or(bounds, |l| centered_image_bounds(l, cutoff, bounds));
     let mut vertices = Vec::new();
     for (atom, a) in c.atoms.iter().enumerate() {
         let nearest = lattice
@@ -365,7 +376,7 @@ pub(super) fn neighbor_images(
                         continue;
                     }
                     let vertex = AtomImage { atom, image };
-                    if distance(vertex.position(c)?, origin) <= radius + 1e-10 {
+                    if distance(vertex.position(c)?, origin) <= cutoff {
                         vertices.push(vertex);
                     }
                 }

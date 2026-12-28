@@ -2,12 +2,11 @@
 //! physics; this module avoids repeated file handoffs after electronic setup.
 use super::*;
 use ::refeff::{core, io, ArtifactSelection};
-use core::{GenfmtDriverSetup, TransitionBMatrix};
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2};
 use num_complex::Complex64;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 fn backend(e: impl std::fmt::Display) -> RmcError {
     RmcError::Calculator(e.to_string())
@@ -28,7 +27,7 @@ pub struct PathScattering {
 }
 impl PathScattering {
     /// Evaluate the ReFEFF path on a requested increasing k grid in Å⁻¹. Uses
-    /// ReFEFF's cubic `terp1` amplitude/phase interpolation onto its 0.05 Å⁻¹
+    /// ReFEFF's linear `terp1` amplitude/phase interpolation onto its 0.05 Å⁻¹
     /// output grid, then the RMC calculator's linear resampling. This matches
     /// ordinary EXAFS FF2X without S₀², energy corrections or extra damping.
     /// Typed values avoid the pipeline's text/PAD rounding; expect small rounding
@@ -39,7 +38,7 @@ impl PathScattering {
     pub(super) fn sample_length(&self, k: &[f64], length: f64) -> Result<Vec<f64>, RmcError> {
         self.table()?.sample(k, length)
     }
-    pub(super) fn table(&self) -> Result<PathTable, RmcError> {
+    fn validate(&self) -> Result<(), RmcError> {
         require(
             self.k.len() >= 2
                 && self.k.len() == self.amplitude.len()
@@ -54,14 +53,11 @@ impl PathScattering {
                 && self.half_length.is_finite()
                 && self.half_length > 0.,
             "invalid path scattering table",
-        )?;
-        let start = (self.k[0] / 0.05).trunc() as i64 + i64::from(self.k[0] > 0.);
-        let count =
-            ((self.k.last().unwrap() - start as f64 * 0.05) / 0.05 + 1e-3).floor() as usize + 1;
-        require(count <= 10000, "path output grid exceeds 10000 points")?;
-        let grid: Vec<f64> = (0..count)
-            .map(|i| (start + i as i64) as f64 * 0.05)
-            .collect();
+        )
+    }
+    pub(super) fn table(&self) -> Result<PathTable, RmcError> {
+        self.validate()?;
+        let grid = output_grid(&self.k)?;
         let amplitude = grid
             .iter()
             .map(|&q| core::terp1(&self.k, &self.amplitude, q).map_err(backend))
@@ -76,6 +72,63 @@ impl PathScattering {
             phase,
         })
     }
+}
+
+fn output_grid(k: &[f64]) -> Result<Vec<f64>, RmcError> {
+    let start = (k[0] / 0.05).trunc() as i64 + i64::from(k[0] > 0.);
+    let count = ((k[k.len() - 1] - start as f64 * 0.05) / 0.05 + 1e-3).floor() as usize + 1;
+    require(count <= 10000, "path output grid exceeds 10000 points")?;
+    Ok((0..count)
+        .map(|i| (start + i as i64) as f64 * 0.05)
+        .collect())
+}
+
+// The electronic state fixes both the GENFMT grid and the 0.05 Å⁻¹ FF2X
+// grid. Share the interval search across paths, keeping the multiplication
+// before the division exactly as in refeff::core::terp1.
+struct OutputSampling {
+    grid: Vec<f64>,
+    intervals: Vec<(usize, f64, f64)>,
+}
+
+impl OutputSampling {
+    fn new(k: &[f64]) -> Result<Self, RmcError> {
+        let grid = output_grid(k)?;
+        let intervals = grid
+            .iter()
+            .map(|&q| {
+                let i = core::locate_below(q, k).saturating_sub(1).min(k.len() - 2);
+                (i, q - k[i], k[i + 1] - k[i])
+            })
+            .collect();
+        Ok(Self { grid, intervals })
+    }
+
+    fn sample(&self, path: &PathScattering, k: &[f64]) -> Result<Vec<f64>, RmcError> {
+        path.validate()?;
+        validate_sampling(k, path.half_length)?;
+        let chi: Vec<_> = self
+            .grid
+            .iter()
+            .zip(&self.intervals)
+            .map(|(&q, &(i, dx, width))| {
+                let lerp = |y: &[f64]| y[i] + dx * (y[i + 1] - y[i]) / width;
+                lerp(&path.amplitude) * (2. * q * path.half_length + lerp(&path.phase)).sin()
+            })
+            .collect();
+        super::refeff::interpolate(&self.grid, &chi, k)
+    }
+}
+
+fn validate_sampling(k: &[f64], length: f64) -> Result<(), RmcError> {
+    require(
+        k.len() >= 2
+            && k.iter().all(|v| v.is_finite())
+            && k.windows(2).all(|v| v[1] > v[0])
+            && length.is_finite()
+            && length > 0.,
+        "invalid path sampling grid or length",
+    )
 }
 
 pub(super) struct PathTable {
@@ -103,14 +156,7 @@ impl PathTable {
         super::refeff::interpolate(&self.grid, &chi, k)
     }
     pub fn sample(&self, k: &[f64], length: f64) -> Result<Vec<f64>, RmcError> {
-        require(
-            k.len() >= 2
-                && k.iter().all(|v| v.is_finite())
-                && k.windows(2).all(|v| v[1] > v[0])
-                && length.is_finite()
-                && length > 0.,
-            "invalid path sampling grid or length",
-        )?;
+        validate_sampling(k, length)?;
         let chi: Vec<_> = self
             .grid
             .iter()
@@ -136,21 +182,196 @@ pub struct PreparedRefeffContext {
     electronic: Arc<ElectronicContext>,
 }
 struct ElectronicContext {
+    #[cfg(test)]
     genfmt: io::GenfmtInput,
-    global: io::GlobalInput,
+    #[cfg(test)]
     phase: io::PhaseBinData,
-    tables: io::PhaseBinGenfmtData,
-    setup: GenfmtDriverSetup,
-    bmatrix: TransitionBMatrix,
-    angular_momenta: Array1<i32>,
-    radial: Array3<Complex64>,
-    legendre: Array2<f64>,
+    global: io::GlobalInput,
+    spin: i32,
+    active_spins: usize,
+    available_spins: usize,
+    initial_l: usize,
+    main_energies: usize,
+    output_k: Vec<f64>,
+    sampling: OutputSampling,
+    path_plan: io::GenfmtOrdinaryPathPlan,
+    evaluator: core::GenfmtOrdinaryPathEvaluator,
     edge_start: usize,
     potentials: BTreeMap<u8, usize>,
     identity: String,
     stats: RefeffCacheStats,
 }
+
+impl ElectronicContext {
+    // ReFEFF 0.6.0 pads both magnetic axes of the transition matrix to ±4.
+    // Its driver sets ilinit to the core orbital angular momentum plus one.
+    // The terminating matrix uses only the first group of angular channels
+    // (the initial lambda prefix), whose magnetic indices m satisfy |m| ≤ ilinit.
+    // The rotation offset also bounds |m| for every channel on this path.
+    // For example, an unpolarized order-two M4 or M5 multiple-scattering path
+    // has rotations through |m| = 2 while ilinit = 3. Requesting the unused
+    // ±3 entries would index beyond the rotations. Limit only the output
+    // magnetic axes, preserving all spin, transition and scattering channels.
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-io/src/phase_bin/genfmt.rs#L562-L584
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/lambda.rs#L42-L53
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/path.rs#L98-L116
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L506-L514
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/matrices.rs#L883-L901
+    fn transition_matrices(
+        &self,
+        setup: &core::GenfmtPathSetup,
+    ) -> Result<core::GenfmtOrdinaryTransitionMatrices, RmcError> {
+        let b = self.path_plan.transition_b_matrix();
+        let rotations = setup
+            .rotations
+            .transition_rotations(setup.angles.eta_values.view(), self.global.control.ipol > 0)
+            .map_err(backend)?;
+        core::genfmt_ordinary_transition_matrices(core::GenfmtOrdinaryTransitionMatricesInput {
+            spin_selector: self.global.control.ispin,
+            active_spin_channel_count: self.active_spins,
+            available_spin_channels: self.available_spins,
+            transition_angular_momenta: ndarray::ArrayView1::from(&b.orbital_momenta[..]),
+            transition_b_matrix: b.matrix.view(),
+            transition_magnetic_offset: b.l_offset,
+            initial_l: self.initial_l,
+            magnetic_limit: self.initial_l.min(setup.rotations.rotation_magnetic_offset),
+            rotation_magnetic_offset: setup.rotations.rotation_magnetic_offset,
+            rotations,
+        })
+        .map_err(backend)
+    }
+}
+
+fn prepare_evaluator(
+    setup: &core::GenfmtDriverSetup,
+    phase: &io::PhaseBinData,
+    plan: &io::GenfmtOrdinaryPathPlan,
+    tables: &io::PhaseBinGenfmtData,
+) -> Result<core::GenfmtOrdinaryPathEvaluator, RmcError> {
+    let radial = io::genfmt_ordinary_spin_radial_factors_from_phase(phase).map_err(backend)?;
+    let legendre = io::genfmt_core_legendre_normalization_from_feff_dims().map_err(backend)?;
+    core::GenfmtOrdinaryPathEvaluator::new(core::GenfmtOrdinaryPathEvaluatorInput {
+        driver_setup: setup,
+        angular_limits: tables.angular_limits.view(),
+        spin_phase_shifts: tables.spin_phase_shifts.view(),
+        signed_angular_offset: tables.signed_angular_offset,
+        momentum_zero_epsilon: 1e-16,
+        xnlm: legendre.view(),
+        transition_angular_momenta: ndarray::ArrayView1::from(
+            &plan.transition_b_matrix().orbital_momenta[..],
+        ),
+        spin_radial_factors: radial.view(),
+    })
+    .map_err(backend)
+}
+
+// All lookups use one sampling grid and the calculator keeps each electronic
+// context alive. Weak entries never retain an evicted curve. Only workers
+// evaluating the same key wait for one another's serial GENFMT calculation.
+const MAX_SHARED_CURVES: usize = 16_384;
+type CurveSlot = Arc<Mutex<Weak<Vec<f64>>>>;
+pub(super) struct CurveIndex {
+    pub k: Arc<[f64]>,
+    entries: Mutex<HashMap<ExactPathKey, CurveSlot>>,
+}
+
+impl CurveIndex {
+    pub fn for_grid(k: &[f64], previous: Option<Self>) -> Self {
+        if let Some(mut index) = previous {
+            // Start fresh once the index fills so long runs can keep sharing
+            // new paths without any unbounded growth or per-move scans.
+            let count = index
+                .entries
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if count < MAX_SHARED_CURVES
+                && k.len() == index.k.len()
+                && k.iter()
+                    .zip(index.k.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return index;
+            }
+        }
+        Self {
+            k: Arc::from(k),
+            entries: Mutex::default(),
+        }
+    }
+}
+
+#[derive(Eq, PartialEq, Hash)]
+struct ExactPathKey {
+    electronics: usize,
+    potentials: Vec<usize>,
+    geometry: Vec<u64>,
+}
+
 impl PreparedRefeffContext {
+    // Use every geometry input to ReFEFF's ordinary GENFMT kernel after
+    // canonicalization. Its effective length comes from these Bohr leg lengths.
+    // The ordered potentials fix the number of legs. The electronic context
+    // fixes the polarization, including the extra rotation and both end angles.
+    fn exact_key(&self, path: &io::PathsDatGenfmtPath) -> Result<ExactPathKey, RmcError> {
+        let angles = core::path_rotation_angles(core::PathRotationInput {
+            positions: path.positions_bohr.view(),
+            polarized: self.electronic.global.control.ipol > 0,
+        })
+        .map_err(backend)?;
+        Ok(ExactPathKey {
+            electronics: Arc::as_ptr(&self.electronic).addr(),
+            potentials: path.potential_indices.to_vec(),
+            geometry: angles
+                .leg_lengths
+                .iter()
+                .chain(&angles.beta_angles)
+                .chain(&angles.eta_values)
+                .map(|x| x.to_bits())
+                .collect(),
+        })
+    }
+
+    // The catalogue has already validated the absorber, topology, leg count
+    // and displacement envelope. Return whether a sampled curve was reused.
+    pub(super) fn sample_catalogue_path(
+        &self,
+        path: &ScatteringPath,
+        c: &Configuration,
+        length: f64,
+        k: &[f64],
+        curves: Option<&CurveIndex>,
+    ) -> Result<(Arc<Vec<f64>>, bool), RmcError> {
+        let data = self.path_data(path, c, length)?;
+        let slot = if let Some(index) = curves {
+            let key = self.exact_key(&data)?;
+            let mut entries = index.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if entries.len() < MAX_SHARED_CURVES {
+                Some(Arc::clone(entries.entry(key).or_default()))
+            } else {
+                entries.get(&key).cloned()
+            }
+        } else {
+            None
+        };
+        // The map lock is released before the serial ReFEFF calculation.
+        let entry = slot
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(chi) = entry.as_ref().and_then(|weak| weak.upgrade()) {
+            return Ok((chi, true));
+        }
+        let chi = Arc::new(
+            self.electronic
+                .sampling
+                .sample(&self.scattering_data(data)?, k)?,
+        );
+        if let Some(mut weak) = entry {
+            *weak = Arc::downgrade(&chi);
+        }
+        Ok((chi, false))
+    }
+
     /// Run electronic setup once. Copies the reference and settings; failed
     /// setup returns an error. FEFF's path amplitude criteria are deliberately
     /// disabled for explicit-path evaluation, so weak paths are not lost through
@@ -269,13 +490,46 @@ impl PreparedRefeffContext {
         )?;
         genfmt.control.critcw = 0.;
         let tables = phase.to_genfmt_data().map_err(backend)?;
-        let setup = io::genfmt_driver_setup_from_handoffs("refeff-rust", &genfmt, &global, &phase)
-            .map_err(backend)?;
-        let bmatrix = io::genfmt_ordinary_transition_b_matrix_from_handoffs(&global, &phase)
-            .map_err(backend)?;
-        let angular_momenta = Array1::from_vec(bmatrix.orbital_momenta.to_vec());
-        let radial = io::genfmt_ordinary_spin_radial_factors_from_phase(&phase).map_err(backend)?;
-        let legendre = io::genfmt_core_legendre_normalization_from_feff_dims().map_err(backend)?;
+        let mut setup =
+            io::genfmt_driver_setup_from_handoffs("refeff-rust", &genfmt, &global, &phase)
+                .map_err(backend)?;
+        // Keep the complete contour for electronic preparation. GENFMT evaluates
+        // energies independently and unwraps phases forwards. The returned EXAFS
+        // curve ends at the first non-increasing k, and path importance still
+        // needs every main energy. Later contour points affect neither result.
+        let grid = &setup.header.wave_numbers;
+        let n = grid
+            .windows(2)
+            .into_iter()
+            .position(|w| w[1] <= w[0])
+            .map_or(grid.len(), |i| i + 1);
+        require(n >= 2, "prepared phase has no increasing EXAFS grid")?;
+        let output_k: Vec<_> = grid
+            .iter()
+            .take(n)
+            .map(|v| v / core::FEFF_BOHR_ANGSTROM)
+            .collect();
+        let end = n.max(phase.main_energy_count);
+        let spin = &mut setup.spin_momentum_grid;
+        if end < spin.complex_momenta.nrows() {
+            let prefix = ndarray::Slice::from(..end);
+            spin.complex_momenta
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+            spin.complex_momentum_magnitudes
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+            spin.wave_numbers
+                .slice_axis_inplace(ndarray::Axis(0), prefix);
+        }
+        // Angular limits and transition parameters depend on the pinned
+        // electronic inputs. Only the path geometry changes in a trial.
+        let path_plan =
+            io::GenfmtOrdinaryPathPlan::new(&genfmt, &global, &phase).map_err(backend)?;
+        let evaluator = prepare_evaluator(&setup, &phase, &path_plan, &tables)?;
+        let spin = if phase.spin_count > 1 {
+            global.control.ispin.abs()
+        } else {
+            global.control.ispin
+        };
         let edge_start = io::genfmt_edge_start_index_from_phase(&phase).map_err(backend)?;
         let potentials = tables
             .atomic_numbers
@@ -293,7 +547,7 @@ impl PreparedRefeffContext {
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        let identity = format!("refeff-0.4.0/typed-path-v1/{hash}");
+        let identity = format!("refeff-{REFEFF_VERSION}/typed-path-v1/{hash}");
         let mut stats = calculator.stats();
         stats.full_calculations = 1;
         Ok(Self {
@@ -301,15 +555,21 @@ impl PreparedRefeffContext {
             absorber,
             options,
             electronic: Arc::new(ElectronicContext {
+                #[cfg(test)]
                 genfmt,
                 global,
+                spin,
+                active_spins: setup.spin_channel_count,
+                available_spins: phase.spin_count,
+                initial_l: usize::try_from(setup.header.initial_angular_momentum)
+                    .map_err(backend)?,
+                main_energies: phase.main_energy_count,
+                #[cfg(test)]
                 phase,
-                tables,
-                setup,
-                bmatrix,
-                angular_momenta,
-                radial,
-                legendre,
+                sampling: OutputSampling::new(&output_k)?,
+                output_k,
+                path_plan,
+                evaluator,
                 edge_start,
                 potentials,
                 identity,
@@ -332,6 +592,31 @@ impl PreparedRefeffContext {
     /// Borrow the options used for electronic setup.
     pub fn options(&self) -> &RefeffOptions {
         &self.options
+    }
+    // For an orientational average the direction of a two-leg path is immaterial.
+    // Construct it on the x axis without modifying an atom or its periodic images.
+    pub(super) fn sample_radial(
+        &self,
+        element: u8,
+        distance: f64,
+        k: &[f64],
+    ) -> Result<Vec<f64>, RmcError> {
+        let potential = *self
+            .electronic
+            .potentials
+            .get(&element)
+            .ok_or_else(|| backend(format!(
+                "no reference potential for scatterer Z={element} in the gradient displacement envelope. Increase cluster_radius to cover path_radius plus twice the displacement limit"
+            )))?;
+        let r = distance / core::FEFF_BOHR_ANGSTROM;
+        let path = self.scattering_data(io::PathsDatGenfmtPath {
+            index: 1,
+            degeneracy: 1.,
+            effective_half_path_length_bohr: r,
+            potential_indices: Array1::from_vec(vec![potential, 0]),
+            positions_bohr: ndarray::arr2(&[[r, 0., 0.], [0., 0., 0.]]),
+        })?;
+        self.electronic.sampling.sample(&path, k)
     }
     /// Evaluate an explicit path's scattering table using current geometry and
     /// the prepared phase shifts. This operation is thread-safe and independent
@@ -356,9 +641,17 @@ impl PreparedRefeffContext {
             (1..=5).contains(&path.scatterers.len()),
             "prepared path requires 2..=6 legs",
         )?;
+        self.scattering_data(self.path_data(path, c, path.half_length(c)?)?)
+    }
+    fn path_data(
+        &self,
+        path: &ScatteringPath,
+        c: &Configuration,
+        length: f64,
+    ) -> Result<io::PathsDatGenfmtPath, RmcError> {
         let positions = path.positions(c)?;
         let origin = positions[0];
-        let mut potentials = Vec::new();
+        let mut potentials = Vec::with_capacity(path.scatterers.len() + 1);
         for vertex in &path.scatterers {
             potentials.push(if vertex.atom == self.absorber && vertex.image == [0; 3] {
                 0
@@ -387,12 +680,12 @@ impl PreparedRefeffContext {
         let mut path_data = io::PathsDatGenfmtPath {
             index: 1,
             degeneracy: 1.,
-            effective_half_path_length_bohr: path.half_length(c)? / core::FEFF_BOHR_ANGSTROM,
+            effective_half_path_length_bohr: length / core::FEFF_BOHR_ANGSTROM,
             potential_indices: Array1::from_vec(potentials),
             positions_bohr,
         };
         self.canonicalize(&mut path_data)?;
-        self.scattering_data(path_data)
+        Ok(path_data)
     }
     // ReFEFF's path search chooses one canonical time direction before GENFMT.
     // The two raw directions differ numerically in the backend; evaluating both
@@ -423,11 +716,7 @@ impl PreparedRefeffContext {
                 path_indices: &indices,
                 atom_potentials: &potentials,
                 polarization: self.electronic.global.control.ipol,
-                spin: if self.electronic.phase.spin_count > 1 {
-                    self.electronic.global.control.ispin.abs()
-                } else {
-                    self.electronic.global.control.ispin
-                },
+                spin: self.electronic.spin,
                 electric_vector: self.electronic.global.evec,
                 incident_vector: self.electronic.global.xivec,
                 symmetry_case_override: None,
@@ -449,73 +738,53 @@ impl PreparedRefeffContext {
         &self,
         path_data: io::PathsDatGenfmtPath,
     ) -> Result<PathScattering, RmcError> {
-        let paths = [path_data];
-        let setups = io::genfmt_ordinary_path_setups_from_handoffs(
-            &self.electronic.genfmt,
-            &self.electronic.global,
-            &self.electronic.phase,
-            &paths,
-        )
-        .map_err(backend)?;
-        let transitions = io::genfmt_ordinary_transition_matrices_from_handoff_setups(
-            &self.electronic.global,
-            &self.electronic.phase,
-            &setups,
-            &self.electronic.bmatrix,
-        )
-        .map_err(backend)?;
-        let output = core::genfmt_ordinary_path_evaluation_from_driver_setup(
-            core::GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
-                energy_grid: core::GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-                    driver_setup: &self.electronic.setup,
-                    path_setup: &setups[0],
-                    path_potential_indices: paths[0].potential_indices.view(),
-                    angular_limits: self.electronic.tables.angular_limits.view(),
-                    spin_phase_shifts: self.electronic.tables.spin_phase_shifts.view(),
-                    signed_angular_offset: self.electronic.tables.signed_angular_offset,
-                    momentum_zero_epsilon: 1e-16,
-                    xnlm: self.electronic.legendre.view(),
-                    transition_angular_momenta: self.electronic.angular_momenta.view(),
-                    spin_radial_factors: self.electronic.radial.view(),
-                    transition_matrices: transitions[0].matrices.view(),
-                    transition_magnetic_offset: (transitions[0].matrices.shape()[1] - 1) / 2,
-                },
+        let plan = &self.electronic.path_plan;
+        let setup = plan
+            .path_setup(path_data.positions_bohr.view())
+            .map_err(backend)?;
+        let transitions = self.electronic.transition_matrices(&setup)?;
+        self.evaluate_transition(&path_data, &setup, &transitions)
+    }
+
+    fn evaluate_transition(
+        &self,
+        path_data: &io::PathsDatGenfmtPath,
+        setup: &core::GenfmtPathSetup,
+        transitions: &core::GenfmtOrdinaryTransitionMatrices,
+    ) -> Result<PathScattering, RmcError> {
+        let output = self
+            .electronic
+            .evaluator
+            .evaluate(core::GenfmtOrdinaryPathInput {
+                path_setup: setup,
+                path_potential_indices: path_data.potential_indices.view(),
+                transition_matrices: transitions.matrices.view(),
+                transition_magnetic_offset: (transitions.matrices.shape()[1] - 1) / 2,
                 path_index: 1,
                 print_level: 0,
                 curved_wave_criterion_percent: 0.,
                 edge_start_index: self.electronic.edge_start,
-                active_energy_count: self.electronic.phase.main_energy_count,
+                active_energy_count: self.electronic.main_energies,
                 degeneracy: 1.,
                 current_normalization: -1.,
-                positions: paths[0].positions_bohr.view(),
+                positions: path_data.positions_bohr.view(),
                 phase_epsilon: 1e-16,
-            },
-        )
-        .map_err(backend)?;
+            })
+            .map_err(backend)?;
         let retained = output
             .finalization
             .output_decision
             .retained_output
             .ok_or_else(|| backend("unscreened ReFEFF path was not retained"))?;
-        let grid = &self.electronic.setup.header.wave_numbers;
-        let n = grid
-            .windows(2)
-            .into_iter()
-            .position(|w| w[1] <= w[0])
-            .map_or(grid.len(), |i| i + 1);
-        require(n >= 2, "prepared phase has no increasing EXAFS grid")?;
-        let mut phase = retained.phases.to_vec();
+        let n = self.electronic.output_k.len();
+        let mut phase: Vec<_> = retained.phases.iter().take(n).copied().collect();
         for i in 1..phase.len() {
             phase[i] = core::remove_phase_jump(phase[i], phase[i - 1]).map_err(backend)?;
         }
         Ok(PathScattering {
-            k: grid
-                .iter()
-                .take(n)
-                .map(|v| v / core::FEFF_BOHR_ANGSTROM)
-                .collect(),
+            k: self.electronic.output_k.clone(),
             amplitude: retained.amplitudes.iter().take(n).copied().collect(),
-            phase: phase[..n].to_vec(),
+            phase,
             half_length: retained.effective_half_path_length_bohr * core::FEFF_BOHR_ANGSTROM,
         })
     }
@@ -524,6 +793,255 @@ impl PreparedRefeffContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_sampling_preserves_terp1_rounding_and_support() {
+        let path = PathScattering {
+            k: vec![-0.16, 0., 0.13, 0.25, 0.6, 0.85],
+            amplitude: vec![0., 0.33, 0.531, 0.59, -0.121, 0.098],
+            phase: vec![0.1, -0.4, -2.12, 1.3, 1.95, -0.2],
+            half_length: 2.542,
+        };
+        let prepared = OutputSampling::new(&path.k).unwrap();
+        let k = [
+            0.,
+            0.018,
+            0.25_f64.next_down(),
+            0.25,
+            0.25_f64.next_up(),
+            0.544,
+            0.85,
+        ];
+        for grid in [&k[..], &prepared.grid] {
+            let actual = prepared.sample(&path, grid).unwrap();
+            let direct = path.sample(grid).unwrap();
+            assert!(actual
+                .iter()
+                .zip(&direct)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        for bad in [[0., 1.], [0., f64::NAN], [0.2, 0.2]] {
+            assert!(prepared.sample(&path, &bad).is_err());
+        }
+    }
+
+    fn copper_cluster() -> Configuration {
+        Configuration {
+            cell: None,
+            atoms: [[0.; 3], [2.5, 0., 0.], [0., 2.5, 0.], [0., 0., 2.5]]
+                .map(|position| Atom {
+                    atomic_number: 29,
+                    position,
+                })
+                .to_vec(),
+        }
+    }
+
+    #[test]
+    fn compact_transition_matrices_match_refeff_centered_slice() {
+        for (edge, polarization, limit) in [
+            (Edge::K, None, 1),
+            (Edge::K, Some([1., 0., 0.]), 1),
+            (Edge::L3, None, 2),
+            (Edge::L3, Some([0.36, 0.48, 0.8]), 2),
+            (Edge::M4, None, 3),
+            (Edge::M4, Some([0.36, 0.48, 0.8]), 3),
+            (Edge::M5, None, 3),
+            (Edge::M5, Some([0.36, 0.48, 0.8]), 3),
+        ] {
+            let mut cluster = copper_cluster();
+            if limit == 3 {
+                // Probe a filled 3d core shell with a gold absorber.
+                for atom in &mut cluster.atoms {
+                    atom.atomic_number = 79;
+                }
+            }
+            let context = PreparedRefeffContext::prepare(
+                cluster,
+                0,
+                edge,
+                RefeffOptions {
+                    polarization,
+                    path_criteria: [0.; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let e = &context.electronic;
+            assert_eq!(e.global.control.ipol > 0, polarization.is_some());
+            assert_eq!(e.initial_l, limit);
+            // Positions in Bohr, ending at the absorber. Exercise both a
+            // straight return path and a noncoplanar multiple-scattering path.
+            for positions in [
+                ndarray::arr2(&[[4.5, 0., 0.], [0.; 3]]),
+                ndarray::arr2(&[[4., 1., 0.], [1., 4., 0.5], [0., 1., 4.], [0.; 3]]),
+            ] {
+                let mut setup = e.path_plan.path_setup(positions.view()).unwrap();
+                let compact = e.transition_matrices(&setup).unwrap();
+                let mut output_limit = limit;
+                if limit == 3 && polarization.is_none() && positions.nrows() > 2 {
+                    // Reproduce the unmodified ReFEFF 0.6.0 failure, then ask
+                    // its rotation kernel for the wider table needed by its
+                    // full transition matrix. Keep the original path angles
+                    // and lambda indices for the independent spectral check.
+                    assert_eq!(setup.rotations.rotation_magnetic_offset, 2);
+                    let error = e.path_plan.transition_matrices(&setup).unwrap_err();
+                    assert!(error
+                        .to_string()
+                        .contains("rotation axis m1 length 5 is smaller than required 6"));
+                    output_limit = 2;
+                    assert!(setup.lambda.m_indices.iter().all(|m| m.unsigned_abs() <= 2));
+                    setup.rotations =
+                        core::genfmt_path_rotation_tables(core::GenfmtPathRotationTablesInput {
+                            beta_angles: setup.angles.beta_angles.view(),
+                            leg_count: setup.rotations.real_leg_count,
+                            lmaxp1: setup.rotations.rotations.shape()[1],
+                            mmaxp1: limit + 1,
+                            polarized_extra: None,
+                        })
+                        .unwrap();
+                }
+                let full = e.path_plan.transition_matrices(&setup).unwrap();
+                assert_eq!(compact.b_matrix_spin_indices, full.b_matrix_spin_indices);
+                let (spins, m1, k1, m2, k2) = full.matrices.dim();
+                assert_eq!((m1, m2), (9, 9));
+                let width = 2 * output_limit + 1;
+                assert_eq!(compact.matrices.dim(), (spins, width, k1, width, k2));
+                let start = (m1 - width) / 2;
+                let kept = start..start + width;
+                for ((s, i, a, j, b), expected) in full.matrices.indexed_iter() {
+                    if kept.contains(&i) && kept.contains(&j) {
+                        let actual = compact.matrices[(s, i - start, a, j - start, b)];
+                        assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+                        assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+                    } else if i.abs_diff(m1 / 2) > limit || j.abs_diff(m2 / 2) > limit {
+                        assert_eq!(*expected, Complex64::new(0., 0.));
+                    }
+                }
+                let mut potentials = Array1::ones(positions.nrows());
+                potentials[positions.nrows() - 1] = 0;
+                let path = io::PathsDatGenfmtPath {
+                    index: 1,
+                    degeneracy: 1.,
+                    effective_half_path_length_bohr: 0.,
+                    potential_indices: potentials,
+                    positions_bohr: positions,
+                };
+                let oracle = context.evaluate_transition(&path, &setup, &full).unwrap();
+                let actual = context.scattering_data(path).unwrap();
+                assert_eq!(oracle, actual);
+                for (expected, value) in oracle
+                    .amplitude
+                    .iter()
+                    .chain(&oracle.phase)
+                    .zip(actual.amplitude.iter().chain(&actual.phase))
+                {
+                    assert_eq!(expected.to_bits(), value.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_curves_match_full_energy_grid_for_directed_paths() {
+        // Compare every sampled value with an independent calculation on the
+        // original driver grid, including its descending complex-energy tail.
+        let c = copper_cluster();
+        let mut trial = c.clone();
+        trial.atoms[1].position[2] += 0.025;
+        let k = [2.01, 3.7, 7.2, 10., 11.98];
+        let paths: Vec<_> = [
+            &[1][..],
+            &[2],
+            &[3],
+            &[1, 2],
+            &[2, 1],
+            &[1, 0, 2],
+            &[1, 2, 3, 1, 2],
+        ]
+        .into_iter()
+        .map(|atoms| ScatteringPath {
+            absorber: 0,
+            scatterers: atoms
+                .iter()
+                .map(|&atom| AtomImage {
+                    atom,
+                    image: [0; 3],
+                })
+                .collect(),
+        })
+        .collect();
+        for polarization in [None, Some([1., 0., 0.])] {
+            let mut context = PreparedRefeffContext::prepare(
+                c.clone(),
+                0,
+                Edge::K,
+                RefeffOptions {
+                    polarization,
+                    path_criteria: [0.; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(context
+                .identity()
+                .starts_with(&format!("refeff-{REFEFF_VERSION}/typed-path-v1/")));
+            let curves = CurveIndex::for_grid(&k, None);
+            let mut sampled = Vec::new();
+            for (moved, geometry) in [(false, &c), (true, &trial)] {
+                for (i, path) in paths.iter().enumerate() {
+                    let length = path.half_length(geometry).unwrap();
+                    let (chi, reused) = context
+                        .sample_catalogue_path(path, geometry, length, &k, Some(&curves))
+                        .unwrap();
+                    if moved {
+                        // Only the first single-scattering path moves. The
+                        // next two still have their original geometry.
+                        match i {
+                            0 => assert!(!reused),
+                            1 | 2 => assert!(reused),
+                            _ => {}
+                        }
+                    }
+                    sampled.push((geometry, path, chi));
+                }
+            }
+            let electronic = Arc::get_mut(&mut context.electronic).unwrap();
+            let full = io::genfmt_driver_setup_from_handoffs(
+                "refeff-rust",
+                &electronic.genfmt,
+                &electronic.global,
+                &electronic.phase,
+            )
+            .unwrap();
+            assert!(
+                full.spin_momentum_grid.complex_momenta.nrows()
+                    > electronic.output_k.len().max(electronic.main_energies)
+            );
+            electronic.evaluator = prepare_evaluator(
+                &full,
+                &electronic.phase,
+                &electronic.path_plan,
+                &electronic.phase.to_genfmt_data().unwrap(),
+            )
+            .unwrap();
+            for (geometry, path, chi) in sampled {
+                let expected = context
+                    .scattering(path, geometry)
+                    .unwrap()
+                    .sample(&k)
+                    .unwrap();
+                assert_eq!(chi.len(), expected.len());
+                for (value, reference) in chi.iter().zip(expected) {
+                    assert_eq!(
+                        value.to_bits(),
+                        reference.to_bits(),
+                        "{path:?}, {polarization:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn canonical_electronic_inputs_keep_chemistry_and_orientation() {
         use std::collections::BTreeSet;

@@ -167,6 +167,15 @@ not make arbitrary scales a measurement-noise model. Set `kstep` explicitly
 on a nondefault grid: when it is `None`, transform spacing is inferred from
 the input, while this noise conversion still assumes 0.05 Å⁻¹.
 
+**Unreleased Rust and desktop changes.** The
+[fit transform](https://github.com/Ameyanagi/rexafs/blob/dev/crates/rexafs/src/xafs/fitting/transform.rs)
+now defaults to `kstep=None`. Fits use each dataset’s uniform k spacing for
+Fourier axes, masks and noise scaling, including in joint fits. An explicit
+spacing must match the data. The transform accounts for a nonzero first k
+coordinate and includes all selected R bins above 10 Å. Unsupported R ranges
+return an error. For the standalone noise conversion helpers, which receive
+no grid, still supply `kstep` explicitly on grids other than 0.05 Å⁻¹.
+
 `estimate_noise()` instead measures the root mean square per real/imaginary
 component in the high-R interval 15–30 Å, corrected by the mean k-window.
 Writing that result as $\widehat\epsilon_R$, its returned k-space scale is

@@ -38,7 +38,10 @@ impl MonitorGuard {
                     last_memory = Instant::now();
                 }
                 let description = match progress.stage {
-                    PreparedStage::Idle => "Waiting between calculations".to_string(),
+                    PreparedStage::Idle if progress.stats.requests == 0 => {
+                        "Starting the calculator".to_string()
+                    }
+                    PreparedStage::Idle => "Preparing results".to_string(),
                     PreparedStage::Paths => format!(
                         "Building paths for atom {} · {} candidate extensions · {} paths retained",
                         progress.absorber.unwrap_or(0) + 1,
@@ -63,7 +66,7 @@ impl MonitorGuard {
                 cache.limit_bytes = monitor.cache_bytes();
                 let cache_warning = cache.warning().or_else(|| {
                     last_miss.filter(|time| time.elapsed() < Duration::from_secs(30)).map(|_| {
-                        format!("Repeated cache misses are causing recalculation ({} total; {} evictions). More cache memory may help; inspect Run details before changing the limit.", cache.repeat_misses, cache.evictions)
+                        "Some site snapshots were unavailable. Check Active path reuse in Run details before raising the cache limit.".to_string()
                     })
                 });
                 let budget = memory::CacheBudget {
@@ -74,6 +77,8 @@ impl MonitorGuard {
                 *telemetry.lock().unwrap_or_else(|p| p.into_inner()) = Some(CalculationProgress {
                     description,
                     elapsed_seconds: started.elapsed().as_secs_f64(),
+                    gradient_starts: progress.stats.gradient_starts,
+                    gradient_passes: progress.stats.gradient_passes,
                     cache,
                     budget,
                     cache_warning,

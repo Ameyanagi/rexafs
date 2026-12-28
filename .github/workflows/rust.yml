@@ -32,6 +32,7 @@ jobs:
         python scripts/check-release-version.py
         python scripts/test-ci-scope.py
         python scripts/test-ci-results.py
+        python scripts/test-rmc-replicates.py
     - id: select
       env:
         CI_EVENT: ${{ github.event_name }}
@@ -72,6 +73,12 @@ jobs:
     - name: Test optional ndarray compatibility backend
       if: runner.os == 'Linux' && matrix.toolchain == '1.98.1'
       run: cargo +${{ matrix.toolchain }} test --locked -p rexafs --features ndarray-compat
+    - name: Check the native gradient, ensemble and mixture examples
+      if: runner.os == 'Linux' && matrix.toolchain == 'stable'
+      run: |
+        cargo +stable test --locked -p rexafs --features refeff-runner --lib \
+          --example rmc_ensemble --example rmc_hypotheses --example rmc_mixture \
+          --example rmc_gradient --example rmc_posterior --example rmc_search_benchmark
     - name: Check Windows benchmark portability
       if: runner.os == 'Windows'
       run: cargo +${{ matrix.toolchain }} check --locked -p rexafs --all-targets

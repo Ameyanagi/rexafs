@@ -107,7 +107,11 @@ fn stable_version(tag: &str) -> Option<semver::Version> {
 fn nightly_order(tag: &str) -> Option<(&str, u64)> {
     let (date, run) = tag.strip_prefix("nightly-")?.split_once('-')?;
     if date.len() != 8
-        || chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_err()
+        || time::Date::parse(
+            date,
+            time::macros::format_description!("[year][month][day]"),
+        )
+        .is_err()
         || run.is_empty()
         || !run.bytes().all(|c| c.is_ascii_digit())
     {
@@ -421,6 +425,16 @@ mod tests {
             assets: vec![],
         }
     }
+    #[test]
+    fn nightly_tags_require_valid_compact_calendar_dates() {
+        assert_eq!(
+            nightly_order("nightly-20240229-123"),
+            Some(("20240229", 123))
+        );
+        assert!(nightly_order("nightly-20260229-123").is_none());
+        assert!(nightly_order("nightly-2026-12-01-123").is_none());
+    }
+
     #[test]
     fn channels_do_not_cross_and_stable_orders_by_version() {
         let releases = vec![

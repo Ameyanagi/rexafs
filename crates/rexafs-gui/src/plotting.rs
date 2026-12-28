@@ -1,9 +1,6 @@
-//! Builders turning a processed `XASSpectrum` into ruviz `Plot`s for the four
-//! Explore quadrants: mu(E), normalized mu(E), k-weighted chi(k), |chi(R)|.
-//!
-//! ruviz 0.5 retains native rotated y labels and adds the interactive APIs used
-//! by the operando plots. Card headers remain plot titles rather than serving as
-//! a workaround for broken vertical text.
+//! Builders for Explore spectra, fit comparisons and parameter trends.
+//! Explore shows μ(E), normalized μ(E), k-weighted χ(k) and |χ(R)|.
+//! Card headers supply the titles and ruviz draws the axis labels.
 
 use rexafs::prelude::BackgroundMethod;
 use rexafs::prelude::XASSpectrum;
@@ -18,59 +15,178 @@ use crate::theme::Theme;
 mod alignment;
 pub(crate) mod analysis;
 
-/// Plot retained parameter estimates with gaps and optional ±1 standard errors.
-/// Missing covariance does not create a zero-width error bar.
+/// Compare retained data and model with context outside the fit interval.
+/// Shade the residual domain only when the displayed coordinate matches it.
+/// The R view shows magnitudes, although the fit uses both complex components.
+pub(crate) fn fit_comparison(
+    result: &rexafs::prelude::FeffFitResult,
+    r_space: bool,
+    theme: &Theme,
+) -> (Plot, String) {
+    use rexafs::prelude::FitSpace;
+
+    let weight = result.kweight;
+    let (x, data, model, axis, signal) = if r_space {
+        let n = result
+            .r
+            .iter()
+            .take_while(|r| **r <= result.rmax.unwrap_or(3.) + 1.5)
+            .count();
+        (
+            &result.r.as_slice()[..n],
+            result
+                .data_chir_re
+                .iter()
+                .zip(&result.data_chir_im)
+                .take(n)
+                .map(|(re, im)| re.hypot(*im))
+                .collect::<Vec<_>>(),
+            result
+                .model_chir_mag
+                .iter()
+                .take(n)
+                .copied()
+                .collect::<Vec<_>>(),
+            R_AXIS,
+            chir_label(weight),
+        )
+    } else {
+        let k = result.k.as_slice();
+        let weighted = |chi: &nalgebra::DVector<f64>| {
+            k.iter()
+                .zip(chi)
+                .map(|(k, y)| y * k.powf(weight))
+                .collect::<Vec<_>>()
+        };
+        (
+            k,
+            weighted(&result.data_chi),
+            weighted(&result.model_chi),
+            K_AXIS,
+            chik_label(weight),
+        )
+    };
+    let mut plot: Plot = Plot::new()
+        .theme(theme.plot_theme())
+        .line(x, &data)
+        .color(trace_color(theme, 0))
+        .label("Data")
+        .line(&x, &model)
+        .color(trace_color(theme, 1))
+        .label("Fit")
+        .xlabel(axis)
+        .ylabel(signal)
+        .legend_position(LegendPosition::UpperRight)
+        .into();
+
+    let (space, interval, unit, matches_view) = match result.fitspace {
+        FitSpace::R => ("R", result.rmin.zip(result.rmax), "Å", r_space),
+        FitSpace::K => ("k", result.kmin.zip(result.kmax), "Å⁻¹", !r_space),
+        FitSpace::Q => ("q", result.kmin.zip(result.kmax), "Å⁻¹", false),
+    };
+    let mut caption = format!("{space} fit");
+    if let Some((lo, hi)) = interval {
+        caption.push_str(&format!(" {lo}–{hi} {unit}"));
+        if matches_view {
+            plot = plot.axvspan(lo, hi);
+            caption.push_str(" (shaded)");
+        }
+    }
+    if result.kweights.len() > 1 {
+        let weights = result
+            .kweights
+            .iter()
+            .map(f64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        caption.push_str(&format!(" · k-weights {weights} · showing {weight}"));
+    } else {
+        caption.push_str(&format!(" · k-weight {weight}"));
+    }
+    (plot, caption)
+}
+
+/// Plot retained estimates with gaps at unavailable frames. Only positive
+/// standard errors produce bars. Draw the active frame last for visibility.
 pub(crate) fn parameter_trend(
     values: &[(Option<f64>, Option<crate::fit_details::Estimate>)],
+    active: usize,
     label: &str,
     xlabel: &str,
     errors: bool,
     theme: &Theme,
-    size: (f32, f32),
 ) -> Option<Plot> {
-    if !values.iter().any(|(x, e)| x.is_some() && e.is_some()) {
+    let color = trace_color(theme, 0);
+    let mut plot = Plot::new()
+        .theme(theme.plot_theme())
+        .xlabel(xlabel)
+        .ylabel(label);
+    // ruviz rejects NaNs. A separate line per contiguous run leaves gaps,
+    // while isolated estimates remain visible as individual markers.
+    for run in values.split(|(x, e)| x.is_none() || e.is_none()) {
+        if run.len() > 1 {
+            let (x, y): (Vec<_>, Vec<_>) = run
+                .iter()
+                .filter_map(|(x, e)| Some(((*x)?, e.as_ref()?.value)))
+                .unzip();
+            plot = plot.line(&x, &y).color(color).into();
+        }
+    }
+    let (mut points_x, mut points_y) = (Vec::new(), Vec::new());
+    let (mut bars_x, mut bars_y, mut stderr) = (Vec::new(), Vec::new(), Vec::new());
+    let mut selected = None;
+    for (i, (coordinate, estimate)) in values.iter().enumerate() {
+        let (Some(xx), Some(e)) = (*coordinate, estimate) else {
+            continue;
+        };
+        let error = e.stderr.filter(|v| errors && v.is_finite() && *v > 0.);
+        if i == active {
+            selected = Some((xx, e.value, error));
+        } else {
+            points_x.push(xx);
+            points_y.push(e.value);
+            if let Some(error) = error {
+                bars_x.push(xx);
+                bars_y.push(e.value);
+                stderr.push(error);
+            }
+        }
+    }
+    if points_x.is_empty() && selected.is_none() {
         return None;
     }
-    let x: Vec<_> = values.iter().map(|(x, _)| x.unwrap_or(f64::NAN)).collect();
-    let y: Vec<_> = values
-        .iter()
-        .map(|(_, e)| e.as_ref().map_or(f64::NAN, |e| e.value))
-        .collect();
-    let mut plot: Plot = Plot::new()
-        .size(size.0, size.1)
-        .theme(theme.plot_theme())
-        .line(&x, &y)
-        .color(trace_color(theme, 0))
-        .xlabel(xlabel)
-        .ylabel(label)
-        .into();
-    let valid: Vec<_> = values
-        .iter()
-        .filter_map(|(x, e)| Some(((*x)?, e.as_ref()?.value)))
-        .collect();
-    let xx: Vec<_> = valid.iter().map(|v| v.0).collect();
-    let yy: Vec<_> = valid.iter().map(|v| v.1).collect();
-    plot = plot.scatter(&xx, &yy).color(trace_color(theme, 0)).into();
-    if errors {
-        let bars: Vec<_> = values
-            .iter()
-            .filter_map(|(x, e)| {
-                let e = e.as_ref()?;
-                Some((
-                    (*x)?,
-                    e.value,
-                    e.stderr.filter(|v| v.is_finite() && *v > 0.)?,
-                ))
-            })
-            .collect();
-        if !bars.is_empty() {
-            let xx: Vec<_> = bars.iter().map(|v| v.0).collect();
-            let yy: Vec<_> = bars.iter().map(|v| v.1).collect();
-            let ee: Vec<_> = bars.iter().map(|v| v.2).collect();
+    if !stderr.is_empty() {
+        plot = plot
+            .error_bars(&bars_x, &bars_y, &stderr)
+            .cap_size(2.)
+            .error_line_width(0.7)
+            .error_alpha(0.3)
+            .marker_size(2.)
+            .color(color)
+            .into();
+    }
+    if !points_x.is_empty() {
+        plot = plot
+            .scatter(&points_x, &points_y)
+            .marker_size(3.)
+            .color(color)
+            .into();
+    }
+    if let Some((xx, yy, error)) = selected {
+        let accent = trace_color(theme, 1);
+        if let Some(error) = error {
             plot = plot
-                .error_bars(&xx, &yy, &ee)
-                .cap_size(5.)
-                .color(trace_color(theme, 0))
+                .error_bars(&[xx], &[yy], &[error])
+                .cap_size(6.)
+                .error_line_width(1.5)
+                .marker_size(6.)
+                .color(accent)
+                .into();
+        } else {
+            plot = plot
+                .scatter(&[xx], &[yy])
+                .marker_size(6.)
+                .color(accent)
                 .into();
         }
     }
@@ -117,8 +233,6 @@ pub enum TraceLayout {
 /// Explore-view display options (see doc/gui-ux-design.md).
 #[derive(Clone, Copy)]
 pub struct ViewOptions {
-    /// Preview samples at most 12 traces; false plots the full comparison set.
-    pub sample_overlay: bool,
     /// Continuous Viridis colors in comparison order, without changing group colors.
     pub gradient: bool,
     /// Display-only energy bounds relative to the current E0; None shows all data.
@@ -153,7 +267,6 @@ pub struct ViewOptions {
 impl Default for ViewOptions {
     fn default() -> Self {
         Self {
-            sample_overlay: false,
             gradient: false,
             energy_view_range: None,
             layout: TraceLayout::Overlay,
@@ -329,16 +442,18 @@ pub(crate) struct PlotCoverage {
     total: usize,
     sampled_out: usize,
     unavailable: usize,
+    failed: usize,
     incompatible: usize,
 }
 
 impl PlotCoverage {
-    pub fn new(total: usize, sampled: usize, loaded: usize, plotted: usize) -> Self {
+    pub fn new(total: usize, sampled: usize, loaded: usize, plotted: usize, failed: usize) -> Self {
         Self {
             plotted,
             total,
             sampled_out: total.saturating_sub(sampled),
-            unavailable: sampled.saturating_sub(loaded),
+            unavailable: sampled.saturating_sub(loaded + failed),
+            failed,
             incompatible: loaded.saturating_sub(plotted),
         }
     }
@@ -356,7 +471,8 @@ impl PlotCoverage {
         for (count, reason) in [
             (self.sampled_out, "omitted by sampling"),
             (self.incompatible, "without data for this plot"),
-            (self.unavailable, "failed or not loaded"),
+            (self.unavailable, "unavailable"),
+            (self.failed, "failed"),
         ] {
             if count > 0 {
                 text.push_str(&format!(" · {count} {reason}"));
@@ -394,7 +510,13 @@ impl QuadrantSpec {
         }
     }
 
-    pub(crate) fn coverage(&self, total: usize, sampled: usize, loaded: usize) -> PlotCoverage {
+    pub(crate) fn coverage(
+        &self,
+        total: usize,
+        sampled: usize,
+        loaded: usize,
+        failed: usize,
+    ) -> PlotCoverage {
         let plotted = self
             .series
             .iter()
@@ -404,7 +526,7 @@ impl QuadrantSpec {
             })
             .collect::<std::collections::BTreeSet<_>>()
             .len();
-        PlotCoverage::new(total, sampled, loaded, plotted)
+        PlotCoverage::new(total, sampled, loaded, plotted, failed)
     }
 
     /// Hash of the structure only (never the values). Two specs with equal
@@ -1578,6 +1700,86 @@ mod tests {
     use super::{chik_label, chir_label, heatmap_y_extent, middle_truncate};
 
     #[test]
+    fn retained_fit_shading_follows_the_residual_space_and_keeps_context() {
+        use super::*;
+        use nalgebra::DVector;
+        use rexafs::prelude::{FeffFitResult, FitSpace};
+        use ruviz::core::Annotation;
+
+        let grid = DVector::from_vec(vec![0., 1., 2., 3., 4.]);
+        let mut fit = FeffFitResult {
+            k: grid.clone(),
+            r: grid.clone(),
+            data_chi: grid.clone(),
+            model_chi: grid.clone(),
+            data_chir_re: grid.clone(),
+            data_chir_im: grid.clone(),
+            model_chir_mag: grid,
+            rmin: Some(1.),
+            rmax: Some(3.),
+            kmin: Some(2.),
+            kmax: Some(3.),
+            kweight: 2.,
+            kweights: vec![2., 3.],
+            ..Default::default()
+        };
+        let theme = Theme::light();
+        for (space, r_space, start) in [(FitSpace::R, true, 1.), (FitSpace::K, false, 2.)] {
+            fit.fitspace = space;
+            let (plot, caption) = fit_comparison(&fit, r_space, &theme);
+            assert!(matches!(plot.get_annotations(),
+                [Annotation::HSpan { x_min, x_max, .. }] if *x_min == start && *x_max == 3.));
+            assert!(caption.contains("shaded"));
+            assert!(caption.contains("k-weights 2, 3 · showing 2"));
+            let bounds = plot
+                .prepare_interactive()
+                .view_bounds_snapshot()
+                .base_bounds;
+            assert!(bounds.min.x <= 0. && bounds.max.x >= 4.);
+            let (alternate, caption) = fit_comparison(&fit, !r_space, &theme);
+            assert!(alternate.get_annotations().is_empty());
+            assert!(!caption.contains("shaded"));
+        }
+        fit.fitspace = FitSpace::Q;
+        let (plot, caption) = fit_comparison(&fit, false, &theme);
+        assert!(plot.get_annotations().is_empty());
+        assert!(caption.starts_with("q fit 2–3 Å⁻¹"));
+    }
+
+    #[test]
+    fn retained_parameter_trend_handles_missing_values_errors_and_active_points() {
+        use super::*;
+        use crate::fit_details::Estimate;
+        let estimate = |value, stderr| {
+            Some(Estimate {
+                value,
+                stderr,
+                fixed: false,
+            })
+        };
+        let values = [
+            (Some(1.), estimate(1., Some(0.5))),
+            (Some(2.), None),
+            (None, estimate(2., Some(1.))),
+            (Some(4.), estimate(3., None)),
+            (Some(5.), estimate(4., None)),
+        ];
+        let theme = Theme::dark();
+        let build = |active, errors| {
+            parameter_trend(&values, active, "a", "Frame", errors, &theme).unwrap()
+        };
+        // A line, historical uncertainty, historical points and a highlighted
+        // current point. A missing estimate must not highlight the previous one.
+        let plot = build(3, true);
+        plot.render().expect("a gap should not invalidate the plot");
+        assert_eq!(plot.prepare_interactive().series_count(), 4);
+        assert_eq!(build(1, true).prepare_interactive().series_count(), 3);
+        assert_eq!(build(3, false).prepare_interactive().series_count(), 3);
+        assert_eq!(build(0, true).prepare_interactive().series_count(), 3);
+        assert!(parameter_trend(&values[1..3], 0, "a", "Frame", true, &theme).is_none());
+    }
+
+    #[test]
     fn normalization_fit_overlay_follows_method_units_toggle_and_active_trace() {
         use super::*;
         use crate::params::{PipelineParams, process_file};
@@ -1732,18 +1934,18 @@ mod tests {
             false,
             Quantity::default(),
         );
-        assert_eq!(specs[0].coverage(13, 12, 12).plotted, 12);
-        let coverage = specs[2].coverage(13, 12, 12);
-        assert_eq!(coverage, PlotCoverage::new(13, 12, 12, 1));
+        assert_eq!(specs[0].coverage(13, 12, 12, 0).plotted, 12);
+        let coverage = specs[2].coverage(13, 12, 12, 0);
+        assert_eq!(coverage, PlotCoverage::new(13, 12, 12, 1, 0));
         assert_eq!(
             coverage.disclosure().unwrap(),
             "1 of 13 spectra plotted · 1 omitted by sampling · 11 without data for this plot"
         );
         assert_eq!(
-            PlotCoverage::new(13, 12, 10, 1).disclosure().unwrap(),
-            "1 of 13 spectra plotted · 1 omitted by sampling · 9 without data for this plot · 2 failed or not loaded"
+            PlotCoverage::new(13, 12, 10, 1, 1).disclosure().unwrap(),
+            "1 of 13 spectra plotted · 1 omitted by sampling · 9 without data for this plot · 1 unavailable · 1 failed"
         );
-        assert_eq!(PlotCoverage::new(1, 1, 1, 1).disclosure(), None);
+        assert_eq!(PlotCoverage::new(1, 1, 1, 1, 0).disclosure(), None);
     }
 
     #[test]

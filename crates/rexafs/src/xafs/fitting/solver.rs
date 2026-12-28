@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 #[cfg(feature = "trust-region")]
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[cfg(feature = "trust-region")]
 use apex_solver::core::problem::Problem as ApexProblem;
@@ -9,11 +10,11 @@ use apex_solver::factors::Factor as ApexFactor;
 #[cfg(feature = "trust-region")]
 use apex_solver::linalg::{JacobianMode as ApexJacobianMode, LinearSolverType};
 #[cfg(feature = "trust-region")]
-use apex_solver::manifold::ManifoldType;
-#[cfg(feature = "trust-region")]
 use apex_solver::optimizer::dog_leg::{DogLeg, DogLegConfig};
 #[cfg(feature = "trust-region")]
 use apex_solver::optimizer::OptimizationStatus;
+#[cfg(feature = "trust-region")]
+use apex_solver::ManifoldType;
 use levenberg_marquardt::{LeastSquaresProblem, LevenbergMarquardt};
 use nalgebra::{DMatrix, DVector, Dyn, Owned};
 #[cfg(feature = "trust-region")]
@@ -21,16 +22,16 @@ use nalgebra_apex::DVector as ApexDVector;
 use rayon::prelude::*;
 
 use super::errors::FittingError;
-use super::path_model::ff2chi;
+use super::path_model::PreparedPaths;
 use super::transform::{
     apply_dataset_transform, apply_kweight_transform, compute_n_idp, epsilon_r_for_kweight,
-    residual_for_dataset, resolve_epsilon_ks, validate_transform, DatasetTransform,
+    forward_fft, larch_chiq, r_window, residual_for_dataset, resolve_epsilon_ks, DatasetTransform,
 };
 #[cfg(feature = "trust-region")]
 use super::types::FeffFitJacobianMode;
 use super::types::{
     DatasetResult, FeffBatchExecutionStrategy, FeffBatchOptions, FeffFitDataset, FeffFitOptions,
-    FeffFitResult, FeffFitSolverMethod, FitSolverReport, FitVariables, KweightResult,
+    FeffFitResult, FeffFitSolverMethod, FitSolverReport, FitSpace, FitVariables, KweightResult,
     PathContribution, PathParamSpec,
 };
 use super::variables::try_extract_symbols;
@@ -83,18 +84,50 @@ pub fn feffit_joint_with_options(
         return Err(FittingError::NoVaryingVariables);
     }
 
-    let problem = FeffFitMultiProblem::new(datasets.to_vec(), variables.clone(), varying_names)?;
+    let mut initial = variables.clone();
+    if options.solver_method == FeffFitSolverMethod::TrustRegionDogLeg {
+        // Apex 1.7 rejects registered bounds. Keep physical limits in rexafs
+        // for the initial cost, every factor evaluation and the returned fit.
+        for name in &varying_names {
+            let variable = initial
+                .vars
+                .get_mut(name)
+                .expect("varying name from variables");
+            let lower = variable.min.unwrap_or(f64::NEG_INFINITY);
+            let upper = variable.max.unwrap_or(f64::INFINITY);
+            if lower.is_nan()
+                || upper.is_nan()
+                || lower > upper
+                || lower == f64::INFINITY
+                || upper == f64::NEG_INFINITY
+            {
+                return Err(FittingError::InvalidDataset {
+                    reason: format!("invalid bounds for variable '{name}': [{lower}, {upper}] must contain a finite value"),
+                });
+            }
+            variable.value = variable.clamp(variable.value);
+        }
+    }
+    let problem = FeffFitMultiProblem::new(datasets.to_vec(), initial, varying_names)?;
     let (solved, solver_report) = solve_fit_problem(problem, options)?;
-    let residual = solved.current_residual()?;
 
     let mut solved_variables = solved.variables.clone();
-    let raw_chi_square = residual.dot(&residual);
-    let n_data = residual.len();
+    let values = solved_variables.resolve_values()?;
+    for (name, variable) in &mut solved_variables.vars {
+        if variable.expr.is_some() {
+            variable.value = values[name];
+            // Covariance covers independent variables only. A previous fit's
+            // uncertainty would be misleading on a newly constrained value.
+            variable.stderr = None;
+        }
+    }
+    let raw_chi_square = 2.0 * solver_report.final_cost;
+    let n_data = solved.residual_len;
     let n_vary = solved.variable_names.len();
     let global_n_idp = solved
         .datasets
         .iter()
-        .map(|dataset| compute_n_idp(&dataset.transform))
+        .map(|prepared| compute_n_idp(&prepared.dataset.transform))
         .sum::<f64>();
     let n_idp_dof = (global_n_idp - n_vary as f64).max(1.0e-12);
     let chi_square = raw_chi_square * global_n_idp / n_data.max(1) as f64;
@@ -131,20 +164,19 @@ pub fn feffit_joint_with_options(
         correlation = Some(matrix_to_nested(&corr));
     }
 
-    let model_evaluations = solved.evaluate_models(&solved.variables)?;
     let mut datasets_out = Vec::with_capacity(solved.datasets.len());
 
     let mut global_data_norm = 0.0;
     let mut global_model_diff_norm = 0.0;
 
-    for ((dataset, data_transform), model_eval) in solved
-        .datasets
-        .iter()
-        .zip(solved.data_transforms.iter())
-        .zip(model_evaluations)
-    {
-        let ds_residual =
-            dataset_residual(dataset, data_transform, Some(&model_eval.model_transform))?;
+    for prepared in &solved.datasets {
+        let dataset = &prepared.dataset;
+        let data_transform = &prepared.data_transform;
+        let model = prepared
+            .paths
+            .evaluate(&dataset.paths, &solved.variables, &dataset.k, true)?;
+        let model_transform = apply_dataset_transform(&dataset.k, &model.chi, &dataset.transform)?;
+        let ds_residual = dataset_residual(dataset, data_transform, Some(&model_transform))?;
         let ds_data_residual = dataset_residual(dataset, data_transform, None)?;
         let ds_raw_chi_square = ds_residual.dot(&ds_residual);
         let ds_n_data = ds_residual.len();
@@ -165,8 +197,8 @@ pub fn feffit_joint_with_options(
         };
 
         let transform = &dataset.transform;
-        let q = larch_q_grid(transform, &dataset.k);
-        let path_contributions = model_eval
+        let q = DVector::from_vec(data_transform.primary().q_grid(transform.kmax));
+        let path_contributions = model
             .path_chi
             .iter()
             .filter_map(|(label, chi)| {
@@ -192,7 +224,7 @@ pub fn feffit_joint_with_options(
         let kweight_results = data_transform
             .blocks
             .iter()
-            .zip(model_eval.model_transform.blocks.iter())
+            .zip(model_transform.blocks.iter())
             .enumerate()
             .map(|(index, (data_block, model_block))| {
                 let epsilon_k = epsilon_ks.get(index).copied().unwrap_or(1.0);
@@ -218,7 +250,7 @@ pub fn feffit_joint_with_options(
             .collect::<Vec<_>>();
 
         let data_primary = data_transform.primary();
-        let model_primary = model_eval.model_transform.primary();
+        let model_primary = model_transform.primary();
         datasets_out.push(DatasetResult {
             n_data: ds_n_data,
             chi_square: ds_chi_square,
@@ -227,7 +259,7 @@ pub fn feffit_joint_with_options(
             n_idp: ds_n_idp,
             k: dataset.k.clone(),
             data_chi: dataset.chi.clone(),
-            model_chi: model_eval.model_chi,
+            model_chi: model.chi,
             kweight: transform.primary_kweight(),
             kmin: Some(transform.kmin),
             kmax: Some(transform.kmax),
@@ -279,7 +311,10 @@ fn solve_fit_problem(
     problem: FeffFitMultiProblem,
     options: &FeffFitOptions,
 ) -> Result<(FeffFitMultiProblem, FitSolverReport), FittingError> {
-    let initial_cost = problem.current_residual()?.norm_squared() * 0.5;
+    let initial_cost = problem
+        .residual_for_variables(&problem.variables)?
+        .norm_squared()
+        * 0.5;
     if !initial_cost.is_finite() {
         return Err(FittingError::SolverFailed {
             reason: "initial fit objective contains non-finite values".to_string(),
@@ -304,7 +339,10 @@ fn solve_fit_problem(
     // Evaluate the returned physical parameters so the report matches the model
     // shown to the caller, including bounds and expression constraints.
     report.initial_cost = initial_cost;
-    report.final_cost = solved.current_residual()?.norm_squared() * 0.5;
+    report.final_cost = solved
+        .residual_for_variables(&solved.variables)?
+        .norm_squared()
+        * 0.5;
     if !report.final_cost.is_finite() {
         return Err(FittingError::SolverFailed {
             reason: "fit objective contains non-finite values".to_string(),
@@ -325,19 +363,6 @@ fn dataset_residual(
         &dataset.transform,
         &resolve_epsilon_ks(dataset),
     )
-}
-
-/// Larch output q grid: `linspace(0, kmax + 2, int(1.05 + (kmax + 2) / kstep))`.
-fn larch_q_grid(transform: &super::types::FeffFitTransform, k: &DVector<f64>) -> DVector<f64> {
-    let kstep = transform
-        .kstep
-        .unwrap_or_else(|| if k.len() > 1 { k[1] - k[0] } else { 0.05 })
-        .max(1.0e-12);
-    let qmax_out = transform.kmax + 2.0;
-    let n = ((1.05 + qmax_out / kstep) as usize)
-        .min(transform.nfft / 2)
-        .max(2);
-    DVector::from_iterator(n, (0..n).map(|i| qmax_out * i as f64 / (n - 1) as f64))
 }
 
 fn truncate(values: &DVector<f64>, len: usize) -> DVector<f64> {
@@ -486,35 +511,120 @@ fn validate_dataset(dataset: &FeffFitDataset) -> Result<(), FittingError> {
             reason: "fit dataset requires at least 3 points".to_string(),
         });
     }
-    for index in 0..dataset.k.len() {
-        if !dataset.k[index].is_finite() || !dataset.chi[index].is_finite() {
-            return Err(FittingError::InvalidDataset {
-                reason: format!("non-finite value detected at index {index}"),
-            });
-        }
-        if index > 0 && dataset.k[index] < dataset.k[index - 1] {
-            return Err(FittingError::InvalidDataset {
-                reason: format!("k grid must be monotonic: k[{index}] < k[{}]", index - 1),
-            });
-        }
+    if let Some(index) = dataset.chi.iter().position(|v| !v.is_finite()) {
+        return Err(FittingError::InvalidDataset {
+            reason: format!("non-finite chi detected at index {index}"),
+        });
     }
     if dataset.paths.is_empty() {
         return Err(FittingError::EmptyPaths);
     }
-    validate_transform(&dataset.transform)
+    Ok(())
 }
 
-#[derive(Clone)]
-struct ModelEvaluation {
-    model_chi: DVector<f64>,
-    path_chi: Vec<(String, DVector<f64>)>,
-    model_transform: DatasetTransform,
+/// Data arrays and spline coefficients shared by the optimizer and the
+/// finite-difference covariance calculation. Every trial uses the same masks
+/// and divisors as the full transforms returned for plotting.
+struct PreparedDataset {
+    dataset: FeffFitDataset,
+    data_transform: DatasetTransform,
+    paths: PreparedPaths,
+    weights: Vec<(DVector<f64>, f64)>,
+    rwin: DVector<f64>,
+    residual_len: usize,
+}
+
+impl PreparedDataset {
+    fn new(mut dataset: FeffFitDataset) -> Result<Self, FittingError> {
+        let data_transform = apply_dataset_transform(&dataset.k, &dataset.chi, &dataset.transform)?;
+        let kstep = data_transform.primary().r_space.kstep;
+        dataset.transform.kstep = Some(kstep);
+        let transform = &dataset.transform;
+        let residual_len = data_transform
+            .blocks
+            .iter()
+            .map(|block| block.residual_len(transform.fitspace))
+            .sum();
+        if residual_len == 0 {
+            return Err(FittingError::InvalidTransform {
+                reason: format!(
+                    "{:?}-space residual is empty after masking",
+                    transform.fitspace
+                ),
+            });
+        }
+        let weights = data_transform
+            .blocks
+            .iter()
+            .zip(resolve_epsilon_ks(&dataset))
+            .map(|(block, epsilon_k)| {
+                let divisor = match transform.fitspace {
+                    FitSpace::K => epsilon_k,
+                    FitSpace::R | FitSpace::Q => {
+                        epsilon_r_for_kweight(transform, block.kweight, epsilon_k)
+                    }
+                };
+                (dataset.k.map(|k| k.powf(block.kweight)), divisor)
+            })
+            .collect();
+        let rwin = match transform.fitspace {
+            FitSpace::K => DVector::zeros(0),
+            FitSpace::R | FitSpace::Q => r_window(transform, kstep)?.1,
+        };
+        let paths = PreparedPaths::new(&dataset.paths)?;
+        Ok(Self {
+            dataset,
+            data_transform,
+            paths,
+            weights,
+            rwin,
+            residual_len,
+        })
+    }
+
+    /// Transform only the model components used by this residual. Preserve the
+    /// multiplication and subtraction order of the full transform, since the
+    /// Jacobian uses differences of nearby models.
+    fn append_residual(&self, vars: &FitVariables, out: &mut Vec<f64>) -> Result<(), FittingError> {
+        let dataset = &self.dataset;
+        let chi = self
+            .paths
+            .evaluate(&dataset.paths, vars, &dataset.k, false)?
+            .chi;
+        let transform = &dataset.transform;
+        for (block, (powers, divisor)) in self.data_transform.blocks.iter().zip(&self.weights) {
+            if transform.fitspace == FitSpace::K {
+                for &i in &block.k_mask {
+                    out.push((block.chik[i] - chi[i] * powers[i]) / divisor);
+                }
+                continue;
+            }
+            let kstep = block.r_space.kstep;
+            let weighted = DVector::from_iterator(
+                chi.len(),
+                (0..chi.len()).map(|i| chi[i] * powers[i] * block.r_space.kwin[i]),
+            );
+            let chir = forward_fft(&weighted, transform.nfft, kstep, dataset.k[0]);
+            if transform.fitspace == FitSpace::R {
+                for &i in &block.r_space.mask_indices {
+                    let difference = block.r_space.chir[i] - chir[i] * self.rwin[i];
+                    out.push(difference.re / divisor);
+                    out.push(difference.im / divisor);
+                }
+            } else {
+                let chiq = larch_chiq(&chir, &self.rwin, transform.nfft, kstep);
+                for &i in &block.q_mask {
+                    out.push((block.chiq[i] - chiq[i]) / divisor);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
 struct FeffFitMultiProblem {
-    datasets: Vec<FeffFitDataset>,
-    data_transforms: Vec<DatasetTransform>,
+    datasets: Vec<Arc<PreparedDataset>>,
     variables: FitVariables,
     variable_names: Vec<String>,
     residual_len: usize,
@@ -526,94 +636,32 @@ impl FeffFitMultiProblem {
         variables: FitVariables,
         variable_names: Vec<String>,
     ) -> Result<Self, FittingError> {
-        let mut data_transforms = Vec::with_capacity(datasets.len());
-        for dataset in &datasets {
-            data_transforms.push(apply_dataset_transform(
-                &dataset.k,
-                &dataset.chi,
-                &dataset.transform,
-            )?);
-        }
-
-        let mut problem = Self {
+        let datasets = datasets
+            .into_iter()
+            .map(|ds| PreparedDataset::new(ds).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()?;
+        let residual_len = datasets.iter().map(|ds| ds.residual_len).sum();
+        Ok(Self {
             datasets,
-            data_transforms,
             variables,
             variable_names,
-            residual_len: 0,
-        };
-        let initial_residual = problem.current_residual()?;
-        problem.residual_len = initial_residual.len();
-        Ok(problem)
-    }
-
-    fn evaluate_dataset_model(
-        dataset: &FeffFitDataset,
-        vars: &FitVariables,
-    ) -> Result<ModelEvaluation, FittingError> {
-        let model = ff2chi(&dataset.paths, vars, &dataset.k)?;
-        let model_transform = apply_dataset_transform(&dataset.k, &model.chi, &dataset.transform)?;
-        Ok(ModelEvaluation {
-            model_chi: model.chi,
-            path_chi: model.path_chi,
-            model_transform,
+            residual_len,
         })
     }
 
-    fn evaluate_models(&self, vars: &FitVariables) -> Result<Vec<ModelEvaluation>, FittingError> {
-        self.datasets
-            .iter()
-            .map(|dataset| Self::evaluate_dataset_model(dataset, vars))
-            .collect()
-    }
-
-    fn current_residual(&self) -> Result<DVector<f64>, FittingError> {
-        let models = self.evaluate_models(&self.variables)?;
-        let mut residual = Vec::new();
-        for ((dataset, data_transform), model) in self
-            .datasets
-            .iter()
-            .zip(self.data_transforms.iter())
-            .zip(models)
-        {
-            let ds_residual =
-                dataset_residual(dataset, data_transform, Some(&model.model_transform))?;
-            residual.extend(ds_residual.iter().copied());
-        }
-        if residual.is_empty() {
-            return Err(FittingError::InvalidDataset {
-                reason: "multi-dataset residual is empty".to_string(),
-            });
+    fn residual_for_variables(&self, vars: &FitVariables) -> Result<DVector<f64>, FittingError> {
+        let mut residual = Vec::with_capacity(self.residual_len);
+        for prepared in &self.datasets {
+            prepared.append_residual(vars, &mut residual)?;
         }
         Ok(DVector::from_vec(residual))
     }
 
     fn residual_for_parameter_vector(&self, params: &DVector<f64>) -> DVector<f64> {
         let mut vars = self.variables.clone();
-        if vars
-            .apply_parameter_vector(&self.variable_names, params)
-            .is_err()
-        {
-            return DVector::from_element(self.residual_len.max(2), 1.0e12);
-        }
-
-        match self.evaluate_models(&vars).and_then(|models| {
-            let mut residual = Vec::new();
-            for ((dataset, data_transform), model) in self
-                .datasets
-                .iter()
-                .zip(self.data_transforms.iter())
-                .zip(models)
-            {
-                let ds_residual =
-                    dataset_residual(dataset, data_transform, Some(&model.model_transform))?;
-                residual.extend(ds_residual.iter().copied());
-            }
-            Ok::<_, FittingError>(DVector::from_vec(residual))
-        }) {
-            Ok(residual) => residual,
-            Err(_) => DVector::from_element(self.residual_len.max(2), 1.0e12),
-        }
+        vars.apply_parameter_vector(&self.variable_names, params)
+            .and_then(|()| self.residual_for_variables(&vars))
+            .unwrap_or_else(|_| DVector::from_element(self.residual_len.max(2), 1.0e12))
     }
 
     fn approx_covariance(&self) -> Option<DMatrix<f64>> {
@@ -661,10 +709,16 @@ fn bounded_difference_step(
 }
 
 #[cfg(feature = "trust-region")]
-#[derive(Clone)]
+struct Linearization {
+    values: Vec<f64>,
+    residual: DVector<f64>,
+    columns: Vec<f64>,
+}
+
+#[cfg(feature = "trust-region")]
 struct FeffSpectrumFactor {
-    dataset: FeffFitDataset,
-    data_transform: DatasetTransform,
+    last: std::sync::Mutex<Option<Linearization>>,
+    prepared: Arc<PreparedDataset>,
     variables: FitVariables,
     variable_names: Vec<String>,
     residual_len: usize,
@@ -680,14 +734,9 @@ impl FeffSpectrumFactor {
             }
         }
 
-        match FeffFitMultiProblem::evaluate_dataset_model(&self.dataset, &vars).and_then(|model| {
-            dataset_residual(
-                &self.dataset,
-                &self.data_transform,
-                Some(&model.model_transform),
-            )
-        }) {
-            Ok(residual) => residual,
+        let mut residual = Vec::with_capacity(self.residual_len);
+        match self.prepared.append_residual(&vars, &mut residual) {
+            Ok(()) => DVector::from_vec(residual),
             Err(_) => DVector::from_element(self.residual_len, 1.0e12),
         }
     }
@@ -720,6 +769,26 @@ impl ApexFactor for FeffSpectrumFactor {
             .map(|param| param.first().copied().unwrap_or(0.0))
             .collect::<Vec<_>>();
         let values = self.clamped_values(&values);
+        // A rejected dogleg step changes the trust radius but leaves the
+        // linearization point unchanged. Trial costs must not evict it.
+        // Limit the retained numeric data to 64 KiB per spectrum.
+        let cache = self.residual_len * (values.len() + 1) + values.len() <= 8192;
+        if cache {
+            let last = self.last.lock().unwrap();
+            if let Some(saved) = last.as_ref().filter(|saved| saved.values == values) {
+                residual.copy_from_slice(saved.residual.as_slice());
+                if let Some(mut jacobian) = jacobian {
+                    for (column, entries) in
+                        saved.columns.chunks_exact(self.residual_len).enumerate()
+                    {
+                        for (row, &entry) in entries.iter().enumerate() {
+                            jacobian[(row, column)] = entry;
+                        }
+                    }
+                }
+                return;
+            }
+        }
         let base = self.residual_for_values(&values);
         residual.copy_from_slice(base.as_slice());
         let Some(mut jacobian) = jacobian else {
@@ -752,6 +821,17 @@ impl ApexFactor for FeffSpectrumFactor {
             for row in 0..diff.len() {
                 jacobian[(row, column)] = diff[row];
             }
+        }
+        if cache {
+            let mut columns = Vec::with_capacity(values.len() * base.len());
+            for column in 0..values.len() {
+                columns.extend((0..base.len()).map(|row| jacobian[(row, column)]));
+            }
+            *self.last.lock().unwrap() = Some(Linearization {
+                values,
+                residual: base,
+                columns,
+            });
         }
     }
 
@@ -798,51 +878,33 @@ fn solve_fit_problem_apex(
                 })?;
         let key = apex_problem.add_variable(
             ManifoldType::RN,
-            ApexDVector::from_vec(vec![variable.clamp(variable.value)]),
+            ApexDVector::from_vec(vec![variable.value]),
         );
         variable_keys.insert(name.clone(), key);
-        // Bounds are enforced by clamping in FeffSpectrumFactor and when the
-        // solution is applied; apex-solver rejects bounds it cannot enforce.
-        if let (Some(lower), Some(upper)) = (variable.min, variable.max) {
-            if lower > upper {
-                return Err(FittingError::InvalidDataset {
-                    reason: format!(
-                        "invalid bounds for variable '{name}': lower {lower} exceeds upper {upper}"
-                    ),
-                });
-            }
-        }
     }
 
-    for (dataset, data_transform) in problem
-        .datasets
-        .iter()
-        .cloned()
-        .zip(problem.data_transforms.iter().cloned())
-    {
-        let factor_names =
-            dataset_varying_names(&dataset, &problem.variables, &problem.variable_names)?;
-        let residual_len = dataset_residual(
-            &dataset,
-            &data_transform,
-            Some(
-                &FeffFitMultiProblem::evaluate_dataset_model(&dataset, &problem.variables)?
-                    .model_transform,
-            ),
-        )?
-        .len();
+    for prepared in &problem.datasets {
+        let factor_names = dataset_varying_names(
+            &prepared.dataset,
+            &problem.variables,
+            &problem.variable_names,
+        )?;
         let factor = FeffSpectrumFactor {
-            dataset,
-            data_transform,
+            last: Default::default(),
+            prepared: Arc::clone(prepared),
             variables: problem.variables.clone(),
             variable_names: factor_names.clone(),
-            residual_len,
+            residual_len: prepared.residual_len,
         };
         let factor_name_refs = factor_names
             .iter()
             .map(|name| variable_keys[name])
             .collect::<Vec<_>>();
-        apex_problem.add_residual_block(&factor_name_refs, Box::new(factor), None);
+        apex_problem
+            .add_residual_block(&factor_name_refs, Box::new(factor), None)
+            .map_err(|err| FittingError::SolverFailed {
+                reason: format!("cannot register the fit residual: {err}"),
+            })?;
     }
 
     let linear_solver_type = match jacobian_mode {
@@ -871,8 +933,7 @@ fn solve_fit_problem_apex(
         let value = result
             .parameters
             .get(variable_keys[name])
-            .map(|variable| variable.to_dvector())
-            .and_then(|vector| vector.get(0).copied())
+            .and_then(|variable| variable.as_param_slice().first().copied())
             .ok_or_else(|| FittingError::SolverFailed {
                 reason: format!("trust-region result missing variable '{name}'"),
             })?;
@@ -927,7 +988,7 @@ impl LeastSquaresProblem<f64, Dyn, Dyn> for FeffFitMultiProblem {
 
     fn residuals(&self) -> Option<DVector<f64>> {
         Some(
-            self.current_residual()
+            self.residual_for_variables(&self.variables)
                 .unwrap_or_else(|_| DVector::from_element(self.residual_len.max(2), 1.0e12)),
         )
     }
@@ -967,12 +1028,165 @@ mod tests {
     use super::*;
     use std::num::NonZeroUsize;
 
-    use crate::xafs::fitting::path_model::feffpath;
+    use crate::xafs::fitting::path_model::{feffpath, ff2chi};
     use crate::xafs::fitting::types::{
         FeffBatchExecutionStrategy, FeffBatchOptions, FeffFitJacobianMode, FeffFitOptions,
         FeffFlavor, FitVariable, PathParamSpec,
     };
     use crate::xafs::tests::TOP_DIR;
+
+    #[test]
+    fn fit_returns_and_serializes_nested_expression_values() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap();
+        let k = DVector::from_iterator(281, (0..281).map(|i| 0.05 * i as f64));
+        let truth = ff2chi(&[path.clone().set_s02(0.9)], &FitVariables::new(), &k).unwrap();
+        let fit = crate::xafs::fitting::FeffFit::new()
+            .data(&k, &truth.chi)
+            .krange(2.0, 11.0)
+            .add_path(path.set_s02("amp"))
+            .set_init("amp", 0.8)
+            .var_expr("twice", "2*amp")
+            .var_expr("combined", "twice + amp")
+            .fit_options(FeffFitOptions::levenberg_marquardt())
+            .fit()
+            .unwrap();
+
+        let saved = serde_json::to_vec(&fit).unwrap();
+        let restored: FeffFitResult = serde_json::from_slice(&saved).unwrap();
+        for result in [&fit, &restored] {
+            assert_eq!(result.varying_names, ["amp"]);
+            assert_eq!(result.covariance.as_ref().unwrap().len(), 1);
+            let resolved = result.variables.resolve_values().unwrap();
+            for (name, expr, expected) in
+                [("twice", "2*amp", 1.8), ("combined", "twice + amp", 2.7)]
+            {
+                let variable = result.variables.get(name).unwrap();
+                assert_eq!(variable.expr.as_deref(), Some(expr));
+                assert_eq!(variable.value, resolved[name]);
+                assert!((variable.value - expected).abs() < 1.0e-8);
+                assert_eq!(variable.init_value, 0.0);
+                assert_eq!(variable.stderr, None);
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_residual_matches_full_transforms_as_energy_shift_changes() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap()
+        .set_e0("shift");
+        let k = DVector::from_iterator(521, (0..521).map(|i| 1.0 + 0.025 * i as f64));
+        let dataset = FeffFitDataset::new()
+            .data(&k, &k.map(|k| (2.0 * k).sin()))
+            .add_path(path.clone().set_use_path(false))
+            .add_path(path)
+            .krange(3.0, 11.0)
+            .rrange(8.0, 12.0)
+            .kweights(&[1.0, 2.5])
+            .epsilon_ks(&[0.002, 0.003]);
+        for space in [FitSpace::K, FitSpace::R, FitSpace::Q] {
+            let prepared = PreparedDataset::new(dataset.clone().fitspace(space)).unwrap();
+            let ds = &prepared.dataset;
+            for shift in [0.0, 1.2, -0.5] {
+                let mut vars = FitVariables::new();
+                vars.insert("shift", FitVariable::new(shift, true));
+                let mut residual = Vec::new();
+                prepared.append_residual(&vars, &mut residual).unwrap();
+                let model = ff2chi(&ds.paths, &vars, &ds.k).unwrap();
+                let full = apply_dataset_transform(&ds.k, &model.chi, &ds.transform).unwrap();
+                let expected = dataset_residual(ds, &prepared.data_transform, Some(&full)).unwrap();
+                assert_eq!(prepared.residual_len, expected.len());
+                assert_eq!(residual, expected.as_slice(), "{space:?} at shift {shift}");
+            }
+        }
+    }
+
+    #[cfg(feature = "trust-region")]
+    #[test]
+    fn rejected_trials_reuse_only_the_matching_residual_and_jacobian() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap()
+        .set_s02("amp")
+        .set_e0("shift");
+        let k = DVector::from_iterator(281, (0..281).map(|i| 0.05 * i as f64));
+        let dataset = FeffFitDataset::new()
+            .data(&k, &k.map(|v| v.sin()))
+            .add_path(path)
+            .krange(2., 11.)
+            .fitspace(FitSpace::Q)
+            .epsilon_k(0.002);
+        let prepared = Arc::new(PreparedDataset::new(dataset).unwrap());
+        let mut variables = FitVariables::new();
+        variables.insert("amp", FitVariable::new(0.9, true));
+        variables.insert("shift", FitVariable::new(1.2, true));
+        let n = prepared.residual_len;
+        let factor = FeffSpectrumFactor {
+            last: Default::default(),
+            prepared,
+            variables,
+            variable_names: vec!["amp".into(), "shift".into()],
+            residual_len: n,
+        };
+        let evaluate = |shift| {
+            let mut residual = vec![f64::NAN; n];
+            let mut jac = faer::Mat::from_fn(n, 2, |_, _| f64::NAN);
+            factor.linearize(&[&[0.9], &[shift]], &mut residual, Some(jac.as_mut()));
+            (residual, jac)
+        };
+        let first = evaluate(1.2);
+        let mut trial = vec![0.; n];
+        factor.linearize(&[&[0.9], &[0.5]], &mut trial, None);
+        assert_ne!(trial, first.0);
+        assert_eq!(
+            factor.last.lock().unwrap().as_ref().unwrap().values,
+            [0.9, 1.2]
+        );
+        assert_eq!(evaluate(1.2), first);
+        let next = evaluate(0.5);
+        assert_eq!(next.0, trial);
+        assert_ne!(next.1, first.1);
+        assert_eq!(evaluate(1.2), first);
+    }
+
+    #[test]
+    fn fit_reports_measured_spacing_and_all_high_r_bins() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap();
+        let k = DVector::from_iterator(481, (0..481).map(|i| i as f64 * 0.025));
+        let truth = ff2chi(&[path.clone().set_s02(0.9)], &FitVariables::new(), &k).unwrap();
+        let dataset = FeffFitDataset::new()
+            .data(&k, &truth.chi)
+            .add_path(path.set_s02("amp"))
+            .krange(2.0, 12.0)
+            .rrange(11.0, 13.0)
+            .epsilon_k(0.002);
+        assert_eq!(dataset.transform.kstep, None);
+        let mut variables = FitVariables::new();
+        variables.insert("amp", FitVariable::new(0.8, true));
+        let fit = feffit(&dataset, &variables, &FeffFitOptions::levenberg_marquardt()).unwrap();
+        let step = std::f64::consts::PI / (2048.0 * 0.025);
+        let bins = (13.0 / step).floor() as usize + 1 - (11.0 / step).ceil() as usize;
+        assert_eq!(fit.r[1], step);
+        assert_eq!(fit.q[1], 0.025);
+        assert_eq!(fit.n_data, 2 * bins);
+        assert_eq!(fit.n_idp, 1.0 + 40.0 / std::f64::consts::PI);
+        let expected = 0.001
+            * (0.025 * (12.0_f64.powi(5) - 2.0_f64.powi(5)) / (5.0 * std::f64::consts::PI)).sqrt();
+        assert!((fit.kweight_results[0].epsilon_r - expected).abs() < 1e-12);
+    }
 
     #[test]
     fn covariance_jacobian_remains_valid_at_upper_bound() {
@@ -1003,6 +1217,69 @@ mod tests {
         assert!(reference.norm() > 0.0);
         assert!((&bounded_jacobian - &reference).norm() / reference.norm() < 1e-5);
         assert!(problem.approx_covariance().is_some());
+    }
+
+    #[cfg(feature = "trust-region")]
+    #[test]
+    fn trust_region_reports_invalid_bounds_with_the_parameter_name() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap()
+        .set_s02("amp");
+        let k = DVector::from_iterator(281, (0..281).map(|i| i as f64 * 0.05));
+        let dataset = FeffFitDataset::new()
+            .data(&k, &DVector::zeros(k.len()))
+            .krange(2.0, 11.0)
+            .add_path(path);
+        for lower in [1.5, f64::NAN] {
+            let mut variables = FitVariables::new();
+            variables.insert(
+                "amp",
+                FitVariable::new(0.9, true).with_bounds(Some(lower), Some(1.0)),
+            );
+            let error = feffit(&dataset, &variables, &FeffFitOptions::trust_region()).unwrap_err();
+            assert!(
+                matches!(error, FittingError::InvalidDataset { reason } if reason.contains("amp"))
+            );
+        }
+    }
+
+    #[cfg(feature = "trust-region")]
+    #[test]
+    fn trust_region_evaluates_and_reports_the_active_amplitude_bound() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap();
+        let k = DVector::from_iterator(281, (0..281).map(|i| i as f64 * 0.05));
+        let unit = ff2chi(std::slice::from_ref(&path), &FitVariables::new(), &k)
+            .unwrap()
+            .chi;
+        let dataset = FeffFitDataset::new()
+            .data(&k, &(&unit * 1.2))
+            .krange(2.0, 11.0)
+            .fitspace(FitSpace::K)
+            .kweight(0.0)
+            .add_path(path.set_s02("amp"));
+        let mut variables = FitVariables::new();
+        variables.insert(
+            "amp",
+            FitVariable::new(0.5, true).with_bounds(Some(0.7), Some(1.0)),
+        );
+        let result = feffit(&dataset, &variables, &FeffFitOptions::trust_region()).unwrap();
+        let amplitude = result.variables.get("amp").unwrap();
+        assert_eq!(amplitude.value, 1.0);
+        assert_eq!(amplitude.init_value, 0.5);
+        assert_eq!(result.model_chi, unit);
+        // With unit noise and zero k-weight, the objective is half the sum
+        // of squared differences over the half-open interval [2, 11) Å⁻¹.
+        let energy = unit.rows(40, 180).norm_squared() * 0.5;
+        let report = result.solver_report.unwrap();
+        assert!((report.initial_cost / energy - 0.5_f64.powi(2)).abs() < 1e-12);
+        assert!((report.final_cost / energy - 0.2_f64.powi(2)).abs() < 1e-12);
     }
 
     #[cfg(feature = "trust-region")]

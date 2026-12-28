@@ -111,7 +111,7 @@ def build_installer(bundle, output, metadata):
         provenance = Path(temporary) / "build.json"
         provenance.write_text(json.dumps(metadata, indent=2) + "\n")
         dmgbuild.build_dmg(str(output), f"{label} {metadata['version']} ({architecture})", settings={
-            "format": "UDZO", "filesystem": "HFS+", "compression_level": 9,
+            "format": "UDZO", "filesystem": "HFS+",
             "files": [str(app), str(instructions), str(provenance)],
             "symlinks": {"Applications": "/Applications"},
             "icon": str(app / "Contents/Resources/rexafs.icns"),

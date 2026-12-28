@@ -349,8 +349,14 @@ fn runtime_cache_resize_preserves_identity_and_recovers_from_capacity_misses() {
 
     monitor.set_cache_bytes(working_set / 2);
     let pressured = calculator.calculate_batch(&requests).unwrap();
-    assert!(calculator.stats().repeat_misses >= 2);
-    assert!(calculator.stats().budget_evictions >= 2);
+    // A cache one site short used to evict the next site on every request.
+    assert_eq!(calculator.stats().repeat_misses, 1);
+    assert_eq!(calculator.stats().budget_evictions, 1);
+    assert_eq!(calculator.stats().snapshot_hits, 1);
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+    assert_eq!(calculator.stats().repeat_misses, 2);
+    assert_eq!(calculator.stats().snapshot_hits, 2);
+    assert_eq!(calculator.stats().budget_evictions, 1);
     assert!(calculator.stats().cached_bytes <= working_set / 2);
     monitor.set_cache_bytes(working_set * 2);
     calculator.calculate_batch(&requests).unwrap();
@@ -520,6 +526,34 @@ fn prepared_multiple_scattering_matches_pipeline_and_rejected_trial_cache_is_saf
     trial.atoms[3].position[0] += 0.05;
     assert_eq!(prepared.calculate(&trial, 0, Edge::K, &k).unwrap(), initial);
     assert_eq!(prepared.stats().exact_paths, calls);
+    // The cached sum is valid for a distant move. A detailed report must
+    // still materialize every path, and a new grid must sample afresh.
+    let report_request = CalculationRequest {
+        structure: 0,
+        configuration: &trial,
+        absorber: 0,
+        edge: Edge::K,
+        k: &k,
+        options: None,
+        paths: true,
+    };
+    let warm = prepared.calculate_request(report_request).unwrap();
+    assert_eq!(warm.chi, initial);
+    assert!(!warm.paths.is_empty());
+    assert_eq!(prepared.stats().exact_paths, calls);
+    prepared.clear_cache();
+    assert_eq!(prepared.calculate_request(report_request).unwrap(), warm);
+    let mut invalid = trial.clone();
+    invalid.atoms[3].position[0] += 0.5;
+    assert!(prepared.calculate(&invalid, 0, Edge::K, &k).is_err());
+    trial.atoms[2].position[1] -= 0.04;
+    let changed = prepared.calculate(&trial, 0, Edge::K, &k).unwrap();
+    assert_ne!(changed, initial);
+    let shorter = prepared.calculate(&trial, 0, Edge::K, &k[1..]).unwrap();
+    assert_eq!(shorter, changed[1..]);
+    prepared.clear_cache();
+    assert_eq!(prepared.calculate(&trial, 0, Edge::K, &k).unwrap(), changed);
+
     let mut fast = PreparedRefeffCalculator::new(
         options,
         vec![c.clone()],

@@ -40,19 +40,19 @@ raw-window-handle = "0.6"
 anyhow = "1.0"
 base64 = "0.23"
 flate2 = { workspace = true }
-sha2 = "0.11.0"
-chrono = "0.4.45"
+sha2 = "0.11.3"
+time = { version = "0.3.55", features = ["formatting", "local-offset", "macros", "parsing"] }
 csv = "1.4.0"
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 xraydb = "0.4.1"
 futures = "0.3"
 rayon = { workspace = true }
 lru = "0.19"
-walkdir = "2.5"
+walkdir = "~3.0.0"
 tempfile = "3.27"
 libc = "0.2"
-tar = { version = "0.4.46", default-features = false }
-zip = { version = "9.1.1", default-features = false, features = ["deflate"] }
+tar = { version = "0.4.47", default-features = false }
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 ureq = { version = "3", features = ["json"] }
 semver = { workspace = true }
 unicode-segmentation = "1"
@@ -81,4 +81,4 @@ accesskit_windows = "0.35"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
-accesskit_unix = "0.23"
+accesskit_unix = "0.24"

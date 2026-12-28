@@ -1,14 +1,19 @@
 # WebAssembly build assessment
 
 **Implementation update:** `/app/` provides local spectrum processing, plots and
-CSV/provenance export. `/app/scattering/` runs the published ReFEFF 0.4.0 WASI
-engine in a separate Worker. Native rexafs 0.2.5 retains ReFEFF 0.3.0; the
-browser integration does not change that release's source or dependencies.
+CSV/provenance export. `/app/scattering/` runs the published ReFEFF 0.6.0 WASI
+engine in a separate Worker. Native rexafs 0.2.16 and
+[0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178)
+shipped with ReFEFF 0.4.0. The browser preview has its own release manifest.
 
-## ReFEFF 0.4.0 integration
+<a id="refeff-040-integration"></a>
+<a id="refeff-050-integration"></a>
 
-[ReFEFF 0.4.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.4.0)
-adds serial WASI execution and a browser adapter with a virtual filesystem,
+## ReFEFF 0.6.0 integration
+
+[ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
+supports serial execution through the WebAssembly System Interface (WASI).
+Its browser adapter provides a virtual filesystem,
 progress and cancellation. The website stages its published archive after
 checking the pinned SHA-256, retains its licenses and source identity, and loads
 the engine only when a scattering calculation starts. The Worker receives
@@ -16,16 +21,20 @@ user-selected input bytes; it does not upload calculation files.
 
 The processing engine remains a separate `wasm-bindgen` module. ReFEFF uses
 `wasm32-wasip1` and the upstream `browser_wasi_shim` adapter; it is not linked
-into the npm processing package. The [upstream guide](https://github.com/Ameyanagi/refeff/blob/v0.4.0/wasm/README.md)
+into the npm processing package. The [upstream guide](https://github.com/Ameyanagi/refeff/blob/v0.6.0/wasm/README.md)
 documents the runtime and native/browser ZnSe comparison. Browser calculations
 use one thread and memory-backed intermediate files. Compiling the full CLI
 does not qualify every FEFF workflow in a browser.
 
-The [browser qualification record](validation/2026-09-13-browser-refeff/review.md)
-retains the engine and native-reference identities, comparison of all 4,010
-numeric values in the ZnSe test outputs, and interface checks at both deployment
-paths. The unchanged historical input contains a Kr scatterer; this is a
-software-agreement case, not a validated model of pristine ZnSe.
+The [browser test](../website/tests/browser/scattering.spec.ts) compares all
+4,010 numeric values in `chi.dat` and `xmu.dat` with the
+[serial native 0.6.0 run](../website/tests/fixtures/refeff-0.6.0/provenance.json).
+The native executable matched the SHA-256 in the upstream release evidence.
+Its two spectra reproduced the retained 0.4.0 files byte for byte. The
+[earlier qualification record](validation/2026-09-13-browser-refeff/review.md)
+documents the original 0.4.0 comparison and checks at both deployment paths.
+The historical ZnSe input includes a krypton (Kr) scatterer. This example tests
+software agreement and does not establish the physical accuracy of a ZnSe model.
 
 The earlier probes below apply to the recorded 0.3.0 dependency. They explain
 why changing only rexafs's compilation target was insufficient; they do not
@@ -54,7 +63,7 @@ Reproduce from the repository root:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 npm --prefix js-rexafs ci
 npm --prefix js-rexafs run build
 npm --prefix js-rexafs test
@@ -158,5 +167,5 @@ provides host filesystem interfaces; ordinary `wasip1` does not support native
 thread/process spawning. [Emscripten's virtual filesystem](https://emscripten.org/docs/porting/files/file_systems_overview.html)
 can preserve legacy file handoffs. Changing targets alone did not resolve the
 recorded `atomic-wait` dependency failure, and neither target is a drop-in change
-to the processing package. ReFEFF 0.4.0 supplies the required upstream changes
-and uses WASI through its separate browser adapter.
+to the processing package. ReFEFF 0.4.0 introduced the required upstream changes
+and a separate WASI browser adapter.

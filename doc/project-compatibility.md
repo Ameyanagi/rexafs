@@ -15,16 +15,34 @@ in the analysis record. Saved derived-operation provenance, fit history and
 completed Assistant conversations are separate project records and remain
 available according to their own retention rules.
 
-Closing the window or quitting (**⌘Q**) with unsaved changes asks **Save…**,
-**Don't Save** or **Cancel**. **Save…** opens the normal save dialog and closes
-only after the project is written; cancelling that dialog or a failed save keeps
-the window open. A window with no imported data, derived groups, fit model,
-measurement records or Assistant conversations closes without asking. "Unsaved"
-means the project content differs from the last save or open, or the session
-has never been saved. The header and the cached parser diagnostics, which are
-refilled whenever a file is read, are not compared; after opening a project, the
-comparison is re-recorded once its sources finish reloading. The bundled example
-opens clean; a recovered copy opens unsaved.
+<a id="unsaved-work-unreleased"></a>
+
+### Unsaved work (since 0.2.18)
+
+A dot after the project name marks work that the project file does not contain.
+Settings, imported files, fits and other retained results count, including results
+that a background calculation adds. The current selection and marks do not count,
+although a save records them. The comparison runs shortly after a change, so the
+dot can take a moment to appear or, after **Undo**, to clear.
+
+Closing the window, quitting, opening another project and opening a measurement
+recovery copy first compare the exact current state. If something would be lost,
+rexafs offers these choices:
+
+- **Save…** asks for a location, writes the project and then continues. Cancelling
+  the location or a failed save keeps the analysis open.
+- **Discard** continues without saving.
+- **Cancel** keeps working.
+
+The question also names running calculations, because continuing stops them. A
+save contains what was complete when you chose the location. If more results
+arrive during the write, the status says that newer changes are not saved yet.
+
+An operating-system shutdown, a forced quit or **Quit** from the macOS Dock can
+end rexafs without this question. Save before using them.
+
+The comparison is implemented by [`ProjectFile::revision`](../crates/rexafs-gui/src/project/revision.rs)
+and the choices by the [unsaved-work module](../crates/rexafs-gui/src/app/shell/unsaved.rs).
 
 **From 0.2.15:** on macOS, clicking the Dock icon focuses the analysis window or
 creates a window after the previous one has closed. Opening an `.rxs` file from
@@ -45,9 +63,9 @@ choose links explicitly when you want them. See
 | Mode | Contents | Moving or sharing |
 |---|---|---|
 | **Include source files** (`Embedded`) | Losslessly compressed original spectra and referenced FEFF inputs | Reopen the `.rxs` file without its original input files |
-| **Link source files** (`Paths`) | Source references and metadata for spectra; the FEFF calculation is embedded (unreleased) | Move the project and source folders together, preserving their relative layout |
+| **Link source files** (`Paths`) | Source references and metadata for spectra; the FEFF calculation is embedded (since 0.2.17) | Move the project and source folders together, preserving their relative layout |
 
-**Unreleased:** a linked project also embeds its FEFF calculation: the path
+Since 0.2.17, a linked project also embeds its FEFF calculation, including the path
 files, `feff.inp`, the crystal record and the engine name. These files are
 generated in rexafs's own workspace (`~/.rexafs/feff`) rather than kept beside
 your data, so they would otherwise be lost when that folder is cleaned or the

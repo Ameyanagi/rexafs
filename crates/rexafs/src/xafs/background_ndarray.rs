@@ -26,9 +26,9 @@ use apex_solver::factors::Factor as ApexFactor;
 #[cfg(feature = "trust-region")]
 use apex_solver::linalg::{JacobianMode as ApexJacobianMode, LinearSolverType};
 #[cfg(feature = "trust-region")]
-use apex_solver::manifold::ManifoldType;
-#[cfg(feature = "trust-region")]
 use apex_solver::optimizer::dog_leg::{DogLeg, DogLegConfig};
+#[cfg(feature = "trust-region")]
+use apex_solver::ManifoldType;
 use levenberg_marquardt::{LeastSquaresProblem, LevenbergMarquardt};
 use nalgebra::{DMatrix, DVector, Dyn, Owned};
 #[cfg(feature = "trust-region")]
@@ -553,7 +553,11 @@ impl AUTOBK {
             ManifoldType::RN,
             ApexDVector::from_column_slice(problem.coefs.as_slice()),
         );
-        apex_problem.add_residual_block(&[coefs_key], Box::new(factor), None);
+        apex_problem
+            .add_residual_block(&[coefs_key], Box::new(factor), None)
+            .map_err(|err| BackgroundError::OptimizationFailed {
+                reason: format!("cannot register the AUTOBK spline residual: {err}"),
+            })?;
 
         let config = DogLegConfig::new()
             .with_linear_solver_type(LinearSolverType::DenseQR)
@@ -571,7 +575,7 @@ impl AUTOBK {
         let coefs = result
             .parameters
             .get(coefs_key)
-            .map(|variable| variable.to_dvector())
+            .map(|variable| variable.as_param_slice())
             .ok_or_else(|| BackgroundError::OptimizationFailed {
                 reason: "trust-region result missing spline coefficients".to_string(),
             })?;
@@ -587,7 +591,7 @@ impl AUTOBK {
         }
 
         let mut fit_result = problem;
-        fit_result.coefs = DVector::from_vec(coefs.as_slice().to_vec());
+        fit_result.coefs.copy_from_slice(coefs);
         Ok(fit_result)
     }
 

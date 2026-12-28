@@ -53,6 +53,8 @@ measurement.arrays(0, { ...mapping, energy: { kind: "offset_ev", offset_ev: 2000
 // @ts-expect-error Relative energy requires a declared origin
 measurement.arrays(0, { ...mapping, energy: { kind: "offset_ev" } });
 measurement.select_datasets(["/energy","/mu"]);
+const previewRows: number[] = measurement.preview().rowCounts;
+const messages: string[] = measurement.diagnostics(0).warnings;
 const sessionText: string | undefined = measurement.document.metadata["larix.session_text"];
 const imaginary: (number | null)[] | null = measurement.document.datasets[0].imaginary;
 console.log(sessionText, imaginary);

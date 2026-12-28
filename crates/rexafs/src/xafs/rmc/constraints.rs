@@ -220,6 +220,24 @@ impl Constraints {
         }
         Ok(())
     }
+    pub(super) fn allowed_position(
+        &self,
+        atom: &Atom,
+        reference: &Atom,
+        settings: &RmcSettings,
+    ) -> bool {
+        let limit = self
+            .displacements
+            .iter()
+            .find(|d| d.element == atom.atomic_number)
+            .map(|d| d.maximum)
+            .or(settings.max_displacement);
+        atom.position
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 1e8)
+            && limit.is_none_or(|l| distance(atom.position, reference.position) <= l)
+    }
+
     pub(super) fn allowed(
         &self,
         structures: &[WeightedStructure],
@@ -241,17 +259,7 @@ impl Constraints {
                 moved.map_or_else(|| (0..c.atoms.len()).collect(), |(_, a)| vec![a]);
             for i in indices {
                 let a = &c.atoms[i];
-                let limit = self
-                    .displacements
-                    .iter()
-                    .find(|d| d.element == a.atomic_number)
-                    .map(|d| d.maximum)
-                    .or(settings.max_displacement);
-                if !a.position.iter().all(|v| v.is_finite() && v.abs() <= 1e8)
-                    || limit.is_some_and(|l| {
-                        distance(a.position, original[s].configuration.atoms[i].position) > l
-                    })
-                {
+                if !self.allowed_position(a, &original[s].configuration.atoms[i], settings) {
                     return Ok(false);
                 }
                 if !visit_neighbors(c, i, radius, |j, r| {

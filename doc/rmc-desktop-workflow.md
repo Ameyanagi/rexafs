@@ -1,4 +1,159 @@
-# Desktop RMC workflow (0.2.11)
+# Desktop RMC workflow
+
+## Preview, run and recover a fit
+
+For a quick coordinate fit, choose **RMC** and keep ΔE₀ fixed with
+unpolarized scattering. Select **Gradient fit** in **3 · Fit settings**.
+Start with **Gradient starts** set to **1** and **Refinement passes** off. To spend
+longer improving the best start, set **Refinement passes** to **4** or
+**32** before fitting. Each pass uses the latest checked structure.
+The app stops early when another pass fails to improve the full score.
+The app searches with a single-scattering approximation, checks the candidate
+with all configured path orders and keeps only an improvement. **Results**
+shows the original and checked scores. Zero attempts means that no Monte Carlo
+moves have run. Choose **Start RMC** only if you want to continue. The
+[gradient guide](rmc-gradient.md) explains the trial count and limitations.
+**Export result…** includes `gradient-fit.json` with the search settings,
+proposal counts and outcome. Statistics across starts precede the extra
+passes. The export lists the passes separately.
+
+To explore several structures together, select **Genetic / EA** or
+**Hybrid EA–RMC** and turn **Use gradients** on. Choose **8** starts for
+a first comparison. The [combined search](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+checks each start and tries to improve each new best structure.
+**Moves per child** sets the number of local RMC attempts
+in hybrid mode. **Cancel resume** keeps the previous fit and the requested
+number of extra generations. Once the run bar
+shows **Stop and save**, the app can save the new progress.
+
+1. Open a processed spectrum and choose **Fit → Method → RMC**. For a first
+   run, try **Open Cu example** and select **Cu · Copper** in **1 · Structure**.
+   Choose **Use structure →** and check the repeat counts and total atoms in
+   **2 · Supercell**. Larger cells introduce more absorbing sites and paths.
+2. In **3 · Fit settings**, check the k and R intervals, the absorbing sites and
+   the calibration. Leave **Cache memory (MiB)** on **Auto** to adjust the
+   budget to available memory. Select **Preview initial fit** to check the
+   calculated curves before committing to a long search. **Run RMC →** starts
+   both stages if you already know the settings.
+3. The run bar shows preparation progress. **Cancel preview** stops this work.
+   Once the initial fit is saved, inspect the experiment and calculation in
+   **4 · Results**. Identical initial and best curves appear only once.
+   **Start optimization** reuses the prepared calculator. Use **3 · Fit
+   settings** to change the draft for a new calculation.
+4. During optimization, check completed attempts or generations and the rate
+   since the latest start or resume. **Pause** saves the current state at a
+   step boundary and keeps the calculator ready. **Resume** continues in
+   memory. **Stop and save** ends the worker. A completed budget alone cannot
+   establish convergence. Inspect the trend and structural diagnostics.
+
+If a cache warning appears, you can keep the fit running. Open **Run details**
+and compare **Active path reuse** with **Exact path calculations**. A site
+miss means the calculator could not use a saved snapshot for that absorber.
+It can still reuse [matching individual paths](rmc-acceleration.md#determinism-and-resources).
+To keep a snapshot for every absorber, use the **One snapshot per absorber**
+estimate as a starting point if memory permits. The estimate rounds up to
+whole MiB and excludes [other application memory](rmc-structural-evolution.md#cache-memory-and-responsive-preparation).
+For a saved run, the **last session** heading identifies the cache statistics
+recorded in the checkpoint. Changing a limit takes effect on the next start.
+The total active time includes earlier sessions and excludes pauses.
+
+To return after closing the app, choose **Open checkpoint…** for a specific
+`checkpoint.json` or **Recover latest run** for the latest recovery file.
+Both controls are available on every RMC step while idle. The checkpoint
+includes the spectrum, model, settings and random sequence. With the original
+build, you can resume with no groups open. A project that contains just the
+saved RMC run opens directly in **Fit → Results**. To change the scattering
+cache before resuming, enter a limit in **Cache memory (MiB)** next to
+**Resume saved run →** or clear the field for **Auto**. You can do this
+without choosing a structure again.
+The [numeric fields](../crates/rexafs-gui/src/widgets/numeric_field.rs)
+accept full-width digits such as `２７` and the minus sign `−` used on plots.
+Enter the number alone, without the unit or thousands separators. If the
+text is invalid, correct it or choose **Restore previous value**. The
+resume button becomes available when the displayed settings are valid.
+**Run details** describes the last session until the next one starts.
+
+Once a run reaches its limit, enter how many more steps to run in
+**Additional attempts** or, for a population search, **Additional generations**.
+Choose **Continue optimization →**. The increase must be positive and the
+new total must be at most 1,000,000,000. For example, adding two attempts
+after two completed attempts gives four in total. The
+[continuation logic](../crates/rexafs-gui/src/rmc_fitting.rs) keeps the
+saved model, random sequence and cooling schedule.
+
+If the active spectrum differs, **Resume saved run →** still uses the saved
+inputs. **Run RMC →** uses the current draft.
+
+Checkpoints are saved after preparation, about every 30 seconds at step
+boundaries, on pause and when stopping or finishing. The desktop streams the
+JSON to a temporary file and replaces the previous file after flushing and
+syncing the new one. Both reading and writing have a 512 MiB limit. A failed
+write does not turn unsaved progress into a resumable result. Canceling a cold
+resume leaves the saved state available. Canceling a fresh run before the
+initial evaluation produces no new checkpoint.
+
+Pause, stop or finish and select **Export result…**. Start with `REPORT.md` for
+scores, fit ranges, calibration, trend interpretation and links to the files.
+The applied parameters are in `fit-parameters.json`. A separate calibration
+preview is included only when its ReFEFF version and original or applied
+inputs match the saved run. Older previews may lack a record of the applied inputs.
+`search-history.csv` contains the retained portion of the search.
+
+- RMC rows give the attempt number, current, best and trial objective values,
+  acceptance and hard-constraint rejection. A blank trial value means no score
+  was recorded. Acceptance describes the proposed move. The current and best
+  values include any subsequent energy refinement.
+- Population rows give the generation, best and mean objective, positional
+  diversity in Å and local move counts. A historical record can lack a mean.
+  Use the population history to interpret these runs. The single-chain
+  residual plateau test applies only to RMC.
+
+The [worker and exporter](../crates/rexafs-gui/src/rmc_fitting.rs) and
+[desktop controls](../crates/rexafs-gui/src/app/shell/rmc.rs) implement these
+steps. The [Cu desktop checks](validation/2026-12-27-rmc/README.md) cover
+recovery and export. The [paired release runs](validation/2026-12-28-rmc/README.md)
+measure setup, coordinate moves and memory use on the same example.
+
+### Opening an older checkpoint
+
+Open the checkpoint or its project to inspect the original curves and history.
+**Run details** shows the ReFEFF version used to calculate the fit.
+**Export result…** keeps that version in the report and the full calculator
+identity in the checkpoint. To continue that sequence or run
+**Refine best…**, use the app build that created the checkpoint.
+For example, [rexafs 0.2.17](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.17)
+shipped with [ReFEFF 0.4.0](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178).
+The checkpoint records the calculator identity. It cannot identify the
+exact desktop build. Resume also [checks the recalculated states](rmc.md#checkpoints-failures-and-analysis),
+so use the original platform and build when available.
+
+Save a copy before using an older desktop version. In the
+[copper replay](validation/2026-12-28-refeff/README.md), version 0.2.17
+preserved the numerical edge step but omitted the newer
+[record of how it was chosen](../crates/rexafs/src/xafs/normalization.rs).
+
+If the checkpoint used ReFEFF 0.4.0 or 0.5.0, **Preview new fit** in **Results**
+recalculates the original starting structure with 0.6.0. It reuses the saved
+scientific inputs, including the spectrum, seed and applied calibration.
+Choose **Cache memory (MiB)** next to the button or leave it blank for
+**Auto**. This changes the memory budget for the new session. The new
+fit starts at zero and pauses after preparation. Check the new curves before
+selecting **Start optimization**. **Fit settings** shows an older calibration
+estimate, its engine version and any bound warning for reference. To use a
+new estimate, run **Estimate calibration…** again. Builds without ReFEFF
+can display saved estimates and export saved fits.
+
+The [desktop](../crates/rexafs-gui/src/app/shell/rmc.rs) creates a separate
+recovery file. The original checkpoint on disk stays intact. A successful
+preview replaces the active result in the workspace. If the only copy of the
+old run is embedded in a project, export that result before saving over the
+project. **Cancel preview** restores the previous result on screen. If the
+worker already wrote a checkpoint before the preview appeared, the app
+keeps it as `cancelled-preview.json` in its own recovery folder.
+**Recover latest run** skips that file. After the preview appears, **Stop
+and save** keeps the new checkpoint available for recovery.
+
+## Historical desktop workflow
 
 For the 0.2.12 adaptive cache, Structural evolution view, and genetic/hybrid
 controls, see [the follow-up guide](rmc-structural-evolution.md). The versioned
@@ -102,9 +257,23 @@ optimal step size for every material. Continuing a run does not restart cooling.
 **Estimate calibration…** searches theoretical ΔE₀ and bounded S₀² with the
 starting geometry held fixed. Inspect the estimate and any bound warning, then
 choose **Use calibration** explicitly. Changed inputs invalidate the preview.
-Advanced settings exposes the search interval (default −15…+15 eV in 0.5 eV
-increments) and amplitude bounds (default 0.5…1.2). A poor structural reference
-can bias either value. S₀² remains fixed; ΔE₀ stays fixed unless refinement is selected.
+**Advanced settings** exposes the search interval and amplitude bounds
+(default 0.5…1.2). A poor structural reference can bias either value.
+S₀² remains fixed. ΔE₀ stays fixed unless refinement is selected.
+
+In the 0.2.18 desktop, the first spectrum in a new fit sets the
+initial calibration and refinement intervals. The [desktop](../crates/rexafs-gui/src/rmc_fitting.rs)
+starts at −15…+15 eV, moving the endpoints inward in 0.5 eV steps so that
+the [shifted wave numbers](rmc.md#geometry-data-and-weighted-structures)
+stay within 0…30 Å⁻¹. It includes the Fourier taper and one sample of
+interpolation margin at each end. For the bundled Cu example with a
+2…15 Å⁻¹ fit range, a 1 Å⁻¹ taper and 0.05 Å⁻¹ sampling, the first sample
+is 1.45 Å⁻¹. The scan ends at +8 eV because +8.5 eV would require a negative
+squared wave number. The current scan appears next to **Estimate calibration…**.
+This is a numerical limit. Review it against your reference spectrum.
+Changing the fit window later leaves the search bounds unchanged. If a
+saved or edited scan exceeds the available range, adjust its bounds in
+**Advanced settings** or revise the fit window before estimating again.
 
 **ΔE₀: Fixed / Refine** selects optional energy refinement for a new run. **Fixed**
 is the default and preserves existing projects. **Refine** keeps S₀² fixed,
@@ -297,7 +466,7 @@ objective. The RMC-compatible Morlet and Gaussian STFT implementation remains in
 These are distinct wavelet conventions; no numerical equivalence is implied.
 The earlier Morlet desktop preview is superseded by the Cauchy workspace.
 
-## Scope and implementation
+## Scope and implementation in 0.2.11
 
 Hybrid EA–RMC, multiple weighted structures, joint datasets, automatic copying of
 path-fit calibration, advanced proposal/annealing controls, structural distributions

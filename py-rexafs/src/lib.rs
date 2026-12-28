@@ -65,7 +65,7 @@ fn arrays(
 /// Processing does not replace None fields in your original settings object.
 /// Reassign fresh or reset settings when you want retained automatic choices
 /// recalculated after changing the data or an earlier stage.
-#[pyclass(name = "PrePostEdge", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "PrePostEdge", module = "rexafs")]
 #[derive(Clone)]
 struct PyPrePostEdge {
     inner: rexafs::PrePostEdge,
@@ -269,7 +269,7 @@ impl PyPrePostEdge {
 /// Processing does not replace None fields in your original settings object.
 /// Reassign fresh or reset settings when you want retained automatic choices
 /// recalculated after changing the data or an earlier stage.
-#[pyclass(name = "AUTOBK", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "AUTOBK", module = "rexafs")]
 #[derive(Clone)]
 struct PyAUTOBK {
     inner: rexafs::AUTOBK,
@@ -767,7 +767,7 @@ impl PyAUTOBK {
 /// Processing does not replace None fields in your original settings object.
 /// Reassign fresh or reset settings when you want retained automatic choices
 /// recalculated after changing the data or an earlier stage.
-#[pyclass(name = "XrayFFTF", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "XrayFFTF", module = "rexafs")]
 #[derive(Clone)]
 struct PyXrayFFTF {
     inner: rexafs::XrayFFTF,
@@ -863,6 +863,8 @@ impl PyXrayFFTF {
         self.inner.rmax_out = value;
     }
     /// Low-k window taper parameter. Default: 1.0. None also resolves to 1.0.
+    /// From rexafs 0.2.18, zero dk with KaiserBessel selects a
+    /// rectangular window including both limits. Omit dk2 or set it to zero.
     ///
     /// For Hanning-like windows it describes a width in inverse angstroms.
     /// KaiserBessel also uses this numeric value to set the Bessel-function shape,
@@ -1045,7 +1047,7 @@ impl PyXrayFFTF {
 /// Processing does not replace None fields in your original settings object.
 /// Reassign fresh or reset settings when you want retained automatic choices
 /// recalculated after changing the data or an earlier stage.
-#[pyclass(name = "XrayFFTR", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "XrayFFTR", module = "rexafs")]
 #[derive(Clone)]
 struct PyXrayFFTR {
     inner: rexafs::XrayFFTR,
@@ -1109,6 +1111,8 @@ impl PyXrayFFTR {
         self.inner.qmax_out = value;
     }
     /// Low-R window taper parameter. Default: 1.0. None also resolves to 1.0.
+    /// From rexafs 0.2.18, zero dr with KaiserBessel selects a
+    /// rectangular window including both limits. Omit dr2 or set it to zero.
     ///
     /// For width-based windows the unit is angstroms. KaiserBessel also uses this
     /// numeric value as its Bessel-function shape parameter. A wider taper smooths
@@ -1261,7 +1265,7 @@ impl PyXrayFFTR {
 /// result to Spectrum.set_normalization_method(). Creating a method does not
 /// process data. The no-argument MBack selector has no absorber/edge and cannot
 /// normalize. The MBACK algorithm was unimplemented through version 0.2.9.
-#[pyclass(name = "NormalizationMethod", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "NormalizationMethod", module = "rexafs")]
 #[derive(Clone)]
 struct PyNormalizationMethod {
     inner: rexafs::NormalizationMethod,
@@ -1312,7 +1316,7 @@ impl PyNormalizationMethod {
 /// or new_autobk() for the recommended defaults, then pass the result to
 /// Spectrum.set_background_method(). Creating a method does not process
 /// data. ILPBkg is a named placeholder and is not implemented.
-#[pyclass(name = "BackgroundMethod", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "BackgroundMethod", module = "rexafs")]
 #[derive(Clone)]
 struct PyBackgroundMethod {
     inner: rexafs::BackgroundMethod,
@@ -1375,7 +1379,7 @@ impl PyBackgroundMethod {
 /// See [processing theory](https://rexafs.com/docs/science/processing/) for
 /// equations, interpretation and limitations. Groups and structural fitting
 /// are not currently exposed by this Python Spectrum API.
-#[pyclass(name = "Spectrum", module = "rexafs", skip_from_py_object)]
+#[pyclass(name = "Spectrum", module = "rexafs")]
 struct PySpectrum {
     inner: rexafs::Spectrum,
 }

@@ -1,5 +1,6 @@
 //! Live controls distinguish actions, persistent options, and display choices.
 use super::super::controls::{disclosure, icon, icon_button};
+use super::monitor::LiveIssues;
 use super::*;
 use crate::{accessibility::Control, icons::Icon};
 use gpui::{AnyElement, Window};
@@ -125,6 +126,25 @@ fn row(t: &Theme, label: &str, content: impl IntoElement) -> gpui::Div {
         .child(div().min_w_0().flex_1().child(content))
 }
 
+const MENU_ROW_HEIGHT: f32 = 32.;
+
+fn next_menu_item(enabled: &[usize], current: Option<usize>, backwards: bool) -> Option<usize> {
+    if backwards {
+        enabled
+            .iter()
+            .rev()
+            .find(|&&i| current.is_none_or(|c| i < c))
+            .or_else(|| enabled.last())
+            .copied()
+    } else {
+        enabled
+            .iter()
+            .find(|&&i| current.is_none_or(|c| i > c))
+            .or_else(|| enabled.first())
+            .copied()
+    }
+}
+
 impl StudioApp {
     fn open_live_menu(
         &mut self,
@@ -135,14 +155,30 @@ impl StudioApp {
         cx: &mut Context<Self>,
     ) {
         self.live.menu = Some(menu);
-        self.live.menu_cursor = None;
         self.live.menu_floating = floating;
         self.live.menu_position = event.position();
         self.live.return_focus = window.focused(cx);
-        self.live
+        let options = self.live_menu_options(menu, floating);
+        self.live.menu_items = options.iter().map(|_| cx.focus_handle()).collect();
+        self.live.menu_scroll = gpui::ScrollHandle::new();
+        let overlay = self
+            .live
             .menu_focus
-            .get_or_insert_with(|| cx.focus_handle())
-            .focus(window, cx);
+            .get_or_insert_with(|| cx.focus_handle());
+        if let Some(i) = options
+            .iter()
+            .position(|o| o.1 && o.2)
+            .or_else(|| options.iter().position(|o| o.2))
+        {
+            // GPUI only knows the scroll viewport after the first layout.
+            // Start at the selected row and let layout clamp the offset.
+            self.live
+                .menu_scroll
+                .set_offset(gpui::point(px(0.), px(-(i as f32) * MENU_ROW_HEIGHT)));
+            self.live.menu_items[i].focus(window, cx);
+        } else {
+            overlay.focus(window, cx);
+        }
         cx.notify();
     }
     fn close_live_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,58 +243,85 @@ impl StudioApp {
         .on_click(cx.listener(|app, _, _, cx| app.toggle_live_pause(cx)))
     }
     pub(super) fn live_follow_control(&self, cx: &mut Context<Self>) -> AnyElement {
+        let position = self.live.cursor;
+        let follow = self.live.follow;
+        let mut label = position
+            .map(|p| p.label(follow))
+            .unwrap_or_else(|| "Waiting for data".into());
+        if self.live.plot_updating {
+            label.push_str(" · Loading…");
+        }
+        let previous = position.is_some_and(|p| p.index > 0);
+        let next = position.is_some_and(|p| p.index + 1 < p.total);
+        let catch_up = !follow && (next || position.is_some_and(|p| p.revised));
+        let description = if follow {
+            format!("{label}. Turn off to hold this spectrum while acquisition continues.")
+        } else {
+            format!("{label}. Turn on to catch up and follow new spectra.")
+        };
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_1()
             .child(
-                check(
-                    &self.theme,
-                    "live-follow",
-                    "Follow latest",
-                    self.live.follow,
-                )
-                .on_click(cx.listener(|app, _, _, cx| {
-                    app.toggle_live_follow(cx);
-                    cx.notify();
-                })),
+                check(&self.theme, "live-follow", "Follow latest", follow)
+                    .description(description)
+                    .disabled(position.is_none())
+                    .when(position.is_none(), |d| d.opacity(0.45))
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.toggle_live_follow(cx);
+                        cx.notify();
+                    })),
             )
-            .when(!self.live.follow, |d| {
+            .when(!follow, |d| {
                 d.child(
-                    icon_button(
-                        &self.theme,
-                        "live-previous",
-                        Icon::ChevronLeft,
-                        "Previous spectrum",
-                        false,
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| app.live_step(-1, cx))),
-                )
-                .child(
-                    icon_button(
-                        &self.theme,
-                        "live-next",
-                        Icon::ChevronRight,
-                        "Next spectrum",
-                        false,
-                    )
-                    .on_click(cx.listener(|app, _, _, cx| app.live_step(1, cx))),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            icon_button(
+                                &self.theme,
+                                "live-previous",
+                                Icon::ChevronLeft,
+                                "Previous spectrum",
+                                false,
+                            )
+                            .disabled(!previous)
+                            .when(!previous, |d| d.opacity(0.4))
+                            .on_click(cx.listener(|app, _, _, cx| app.live_step(-1, cx))),
+                        )
+                        .child(
+                            icon_button(
+                                &self.theme,
+                                "live-next",
+                                Icon::ChevronRight,
+                                "Next spectrum",
+                                false,
+                            )
+                            .disabled(!next)
+                            .when(!next, |d| d.opacity(0.4))
+                            .on_click(cx.listener(|app, _, _, cx| app.live_step(1, cx))),
+                        ),
                 )
             })
+            .child(
+                div()
+                    .px_1()
+                    .text_size(px(11.))
+                    .text_color(if catch_up {
+                        self.theme.accent
+                    } else {
+                        self.theme.text_muted
+                    })
+                    .child(label),
+            )
             .into_any_element()
     }
-    pub(crate) fn live_menu_overlay(
-        &self,
-        floating: bool,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let kind = self.live.menu?;
-        if self.live.menu_floating != floating {
-            return None;
-        }
-        let focus = self.live.menu_focus.as_ref()?;
+    fn live_menu_options(&self, kind: LiveMenu, floating: bool) -> Vec<(String, bool, bool)> {
         // Menu labels and selected values come from the same session as the plot.
-        let options: Vec<(String, bool, bool)> = match kind {
+        match kind {
             LiveMenu::FitTrend => self
                 .live_fit_trend_choices()
                 .iter()
@@ -419,9 +482,25 @@ impl StudioApp {
                     !self.live.running && !self.live.busy,
                 ),
             ],
-        };
+        }
+    }
+    pub(crate) fn live_menu_overlay(
+        &mut self,
+        floating: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let kind = self.live.menu?;
+        if self.live.menu_floating != floating {
+            return None;
+        }
+        let focus = self.live.menu_focus.as_ref()?;
+        let options = self.live_menu_options(kind, floating);
+        self.live
+            .menu_items
+            .resize_with(options.len(), || cx.focus_handle());
         let mut menu = div()
             .id("live-choice-menu")
+            .track_scroll(&self.live.menu_scroll)
             .w(px(265.))
             .max_h(px(360.))
             .overflow_y_scroll()
@@ -440,10 +519,6 @@ impl StudioApp {
             .filter(|(_, o)| o.2)
             .map(|(i, _)| i)
             .collect();
-        let cursor = self
-            .live
-            .menu_cursor
-            .or_else(|| options.iter().position(|o| o.1 && o.2));
         for (i, (label, selected, enabled)) in options.into_iter().enumerate() {
             let t = self.theme;
             menu = menu.child(
@@ -455,7 +530,9 @@ impl StudioApp {
                 .tab_index(0)
                 .key_context("Control")
                 .disabled(!enabled)
-                .h(px(32.))
+                .when(enabled, |item| item.track_focus(&self.live.menu_items[i]))
+                .flex_none()
+                .h(px(MENU_ROW_HEIGHT))
                 .px_2()
                 .flex()
                 .items_center()
@@ -465,7 +542,6 @@ impl StudioApp {
                 .text_color(t.text)
                 .cursor_pointer()
                 .selected(selected)
-                .when(cursor == Some(i), |d| d.bg(t.surface))
                 .when(!enabled, |d| d.opacity(0.4))
                 .hover(|d| d.bg(t.surface))
                 .focus(|d| d.bg(t.surface))
@@ -488,57 +564,31 @@ impl StudioApp {
                 .track_focus(focus)
                 .on_key_down(
                     cx.listener(move |app, event: &gpui::KeyDownEvent, window, cx| {
-                        if matches!(
-                            event.keystroke.key.as_str(),
-                            "up" | "down" | "enter" | "space" | "escape"
-                        ) {
-                            window.prevent_default();
-                        }
-                        if matches!(event.keystroke.key.as_str(), "up" | "down")
-                            && !enabled_items.is_empty()
-                        {
-                            let old =
-                                cursor.and_then(|i| enabled_items.iter().position(|v| *v == i));
-                            let next = if event.keystroke.key == "down" {
-                                old.map_or(0, |i| (i + 1) % enabled_items.len())
-                            } else {
-                                old.map_or(enabled_items.len() - 1, |i| {
-                                    (i + enabled_items.len() - 1) % enabled_items.len()
-                                })
-                            };
-                            app.live.menu_cursor = Some(enabled_items[next]);
-                            if let Some(focus) = &app.live.menu_focus {
-                                focus.focus(window, cx);
+                        let key = event.keystroke.key.as_str();
+                        match key {
+                            "up" | "down" | "tab" => {
+                                let backwards =
+                                    key == "up" || key == "tab" && event.keystroke.modifiers.shift;
+                                let focused = app
+                                    .live
+                                    .menu_items
+                                    .iter()
+                                    .position(|f| f.is_focused(window));
+                                if let Some(next) =
+                                    next_menu_item(&enabled_items, focused, backwards)
+                                {
+                                    app.live.menu_scroll.scroll_to_item(next);
+                                    app.live.menu_items[next].focus(window, cx);
+                                    cx.notify();
+                                }
                             }
-                            cx.notify();
-                            cx.stop_propagation();
-                        } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                            cx.stop_propagation();
-                        } else if event.keystroke.key == "escape" {
-                            app.close_live_menu(window, cx);
-                            cx.stop_propagation();
+                            // GPUI clicks the focused menu item on key release.
+                            "enter" | "space" => {}
+                            "escape" => app.close_live_menu(window, cx),
+                            _ => return,
                         }
-                    }),
-                )
-                .on_key_up(
-                    cx.listener(move |app, event: &gpui::KeyUpEvent, window, cx| {
-                        // GPUI activates a focused control on key release. Keep the
-                        // menu focused until then so returning focus cannot reopen
-                        // its trigger with the same Enter/Space press.
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                            && app
-                                .live
-                                .menu_focus
-                                .as_ref()
-                                .is_some_and(|f| f.is_focused(window))
-                        {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            if let Some(i) = cursor {
-                                app.close_live_menu(window, cx);
-                                app.choose_live_option(kind, i, floating, cx);
-                            }
-                        }
+                        window.prevent_default();
+                        cx.stop_propagation();
                     }),
                 )
                 .on_any_mouse_down(cx.listener(|app, _, window, cx| {
@@ -645,11 +695,7 @@ impl StudioApp {
                     self.live.engine = None;
                     self.live.session = None;
                     self.live.preview = None;
-                    self.live.plot = None;
-                    self.live.plotted_group = None;
-                    self.live.monitor_plot = None;
-                    self.live.plot_generation += 1;
-                    self.live.trend = None;
+                    self.live.reset_session_view();
                     self.live.message.clear();
                     self.stage = Stage::Series;
                     self.open_live(cx);
@@ -729,18 +775,24 @@ impl StudioApp {
                             .child(self.live_actions(false, cx))
                     }),
             );
+        let issues = if active {
+            self.live_issue_summary(self.live.show_issues)
+        } else {
+            LiveIssues::default()
+        };
         if active {
             view = view
                 .child(
                     div()
                         .text_color(t.text_muted)
-                        .child(self.live_status_text()),
+                        .child(self.live_status_text(issues.count)),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .gap_3()
+                        .flex_wrap()
                         .child(div().w(px(360.)).child(self.live_view_controls(false, cx)))
                         .child(self.live_follow_control(cx)),
                 );
@@ -775,7 +827,7 @@ impl StudioApp {
             }
             view = view
                 .child(self.live_fit_parameters(cx))
-                .child(self.live_issues(cx));
+                .child(self.live_issues(issues, cx));
             if let Some(i) = self.live.session {
                 let session = &self.measurements.archive.live_sessions[i];
                 let summary = match session.config.merge {
@@ -825,13 +877,17 @@ impl StudioApp {
             if self.live.show_recoveries {
                 for (i, (directory, config)) in self.live.recoveries.iter().take(8).enumerate() {
                     let directory = directory.clone();
-                    let date = chrono::DateTime::parse_from_rfc3339(&config.created)
-                        .map(|d| {
-                            d.with_timezone(&chrono::Local)
-                                .format("%b %-d · %H:%M")
-                                .to_string()
+                    let date = crate::timestamp::parse(&config.created)
+                        .and_then(|d| {
+                            d.checked_to_offset(time::UtcOffset::local_offset_at(d).ok()?)
                         })
-                        .unwrap_or_else(|_| config.created.clone());
+                        .and_then(|d| {
+                            d.format(time::macros::format_description!(
+                                "[month repr:short] [day padding:none] · [hour]:[minute]"
+                            ))
+                            .ok()
+                        })
+                        .unwrap_or_else(|| config.created.clone());
                     let label = format!(
                         "{} · {date}",
                         config
@@ -1159,15 +1215,14 @@ impl StudioApp {
         }
         view.into_any_element()
     }
-    pub(super) fn live_issues(&self, cx: &mut Context<Self>) -> AnyElement {
-        let issues = self.live_issue_messages();
+    pub(super) fn live_issues(&self, issues: LiveIssues, cx: &mut Context<Self>) -> AnyElement {
         let mut view = div().flex().flex_col().gap_1();
-        if !issues.is_empty() {
+        if issues.count > 0 {
             view = view.child(
                 disclosure(
                     &self.theme,
                     "live-issues",
-                    format!("{} need attention", issues.len()),
+                    format!("{} need attention", issues.count),
                     self.live.show_issues,
                     false,
                 )
@@ -1178,7 +1233,18 @@ impl StudioApp {
                 })),
             );
             if self.live.show_issues {
-                for issue in issues.into_iter().take(20) {
+                if issues.count > issues.messages.len() {
+                    view = view.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(self.theme.text_muted)
+                            .child(format!(
+                                "Showing the first {} issues",
+                                issues.messages.len()
+                            )),
+                    );
+                }
+                for issue in issues.messages {
                     view = view.child(div().text_color(self.theme.warn).child(issue));
                 }
                 for (i, (path, _)) in self
@@ -1187,7 +1253,7 @@ impl StudioApp {
                     .review
                     .iter()
                     .chain(&self.live.progress.failed)
-                    .take(20)
+                    .take(LiveIssues::LIMIT)
                     .enumerate()
                 {
                     let path = path.clone();
@@ -1209,5 +1275,21 @@ impl StudioApp {
             }
         }
         view.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod menu_tests {
+    use super::next_menu_item;
+
+    #[test]
+    fn live_menu_focus_skips_disabled_items_and_wraps_in_both_directions() {
+        let enabled = [1, 3, 14];
+        assert_eq!(next_menu_item(&enabled, Some(1), false), Some(3));
+        assert_eq!(next_menu_item(&enabled, Some(14), false), Some(1));
+        assert_eq!(next_menu_item(&enabled, Some(1), true), Some(14));
+        assert_eq!(next_menu_item(&enabled, Some(2), true), Some(1));
+        assert_eq!(next_menu_item(&enabled, None, false), Some(1));
+        assert_eq!(next_menu_item(&[], None, false), None);
     }
 }

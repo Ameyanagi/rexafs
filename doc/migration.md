@@ -44,7 +44,7 @@ TypeScript continue to return independent arrays. `set_xftf(parameters)` is now
 
 ## Configuration after 0.2.4
 
-The current checkout accepts `PrePostEdge` and `AUTOBK` directly in Rust setters:
+Since 0.2.5, these Rust setters accept `PrePostEdge` and `AUTOBK` directly.
 `spectrum.set_normalization_method(prepost)?` and
 `spectrum.set_background_method(background)?`. Stable 0.2.4 requires
 `Some(NormalizationMethod::PrePostEdge(prepost))` and
@@ -52,8 +52,8 @@ The current checkout accepts `PrePostEdge` and `AUTOBK` directly in Rust setters
 `None` for default settings remain supported in the current checkout. This is
 an ergonomic addition; it does not change the numerical algorithms.
 
-Python keyword settings constructors, TypeScript options constructors and their
-inverse-transform setters also belong to the unreleased API. Follow the
+Version 0.2.5 also introduced Python keyword settings constructors,
+TypeScript options constructors and inverse-transform setters. Follow the
 [versioned reference](https://rexafs.com/docs/reference/) for the package you
 installed, or the source-installation instructions for Next.
 

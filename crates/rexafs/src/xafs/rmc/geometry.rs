@@ -191,13 +191,35 @@ pub(crate) fn image_bounds(lattice: &Lattice, radius: f64) -> Result<[i32; 3], R
     Ok(bounds.map(|n| n as i32))
 }
 
+// After recentering, a nonzero translation along axis i leaves at least
+// half a fractional unit along that axis. Its projection on the corresponding
+// plane normal is therefore at least half the plane spacing in Å, even in a
+// skew cell. Keep the full range near that boundary. The extra clearance
+// allows for floating-point arithmetic on unwrapped coordinates up to 1e8 Å
+// and grows as the lattice vectors approach linear dependence.
+pub(super) fn centered_image_bounds(lattice: &Lattice, radius: f64, bounds: [i32; 3]) -> [i32; 3] {
+    let skew = lattice.a * lattice.b * lattice.c / lattice.volume();
+    // Reserve several rounding steps per image offset (at most 100 per
+    // axis). This conservative guard affects only how much work is skipped.
+    let clearance = 1024. * f64::EPSILON * 1e8 * skew;
+    std::array::from_fn(|i| {
+        if radius + clearance < 0.5 * lattice.interplanar_spacing(i) {
+            0
+        } else {
+            bounds[i]
+        }
+    })
+}
+
 pub(crate) fn distances_allowed(
     configuration: &Configuration,
     lattice: Option<&Lattice>,
     minimum: f64,
     moved: Option<usize>,
 ) -> Result<bool, RmcError> {
-    let bounds = lattice.map(|l| image_bounds(l, minimum)).transpose()?;
+    let bounds = lattice
+        .map(|l| image_bounds(l, minimum).map(|b| centered_image_bounds(l, minimum, b)))
+        .transpose()?;
     let centers: Vec<_> =
         moved.map_or_else(|| (0..configuration.atoms.len()).collect(), |i| vec![i]);
     for i in centers {
@@ -228,4 +250,66 @@ pub(crate) fn distances_allowed(
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{analysis::visit_neighbors, paths::neighbor_images, AtomImage};
+    use super::*;
+
+    #[test]
+    fn centered_searches_match_wide_image_enumeration() {
+        // Binary fractions keep the two coordinate conversions exact. The
+        // unwrapped half-cell sites exercise ties and noncentral skew images.
+        for shear in [0., 3.] {
+            let cell = [[4., 0., 0.], [shear, 4., 0.], [0., 0., 8.]];
+            let lattice = Lattice::from_matrix(cell).unwrap();
+            let c = Configuration {
+                cell: Some(cell),
+                atoms: [[0.; 3], [2.5, -1., 0.], [-1.5, 1.5, 0.], [3.125, 0., 0.]]
+                    .map(|frac| Atom {
+                        atomic_number: 29,
+                        position: lattice.to_cart(frac),
+                    })
+                    .to_vec(),
+            };
+            let half = lattice.interplanar_spacing(0) / 2.;
+            for cutoff in [0.5, 1., half - 5e-11, half, half + 5e-11, 2.1, 4.2] {
+                let mut neighbors = Vec::new();
+                let mut images = Vec::new();
+                for atom in 0..c.atoms.len() {
+                    for x in -5..=5 {
+                        for y in -5..=5 {
+                            for z in -5..=5 {
+                                let image = [x, y, z];
+                                if atom == 0 && image == [0; 3] {
+                                    continue;
+                                }
+                                let vertex = AtomImage { atom, image };
+                                let r = distance(vertex.position(&c).unwrap(), [0.; 3]);
+                                if r < cutoff {
+                                    neighbors.push((atom, r));
+                                }
+                                if r <= cutoff + 1e-10 {
+                                    images.push(vertex);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut found = Vec::new();
+                visit_neighbors(&c, 0, cutoff, |atom, r| {
+                    found.push((atom, r));
+                    true
+                })
+                .unwrap();
+                assert_eq!(found, neighbors, "shear {shear}, cutoff {cutoff}");
+                assert_eq!(neighbor_images(&c, 0, cutoff).unwrap(), images);
+                assert_eq!(
+                    distances_allowed(&c, Some(&lattice), cutoff, Some(0)).unwrap(),
+                    neighbors.is_empty()
+                );
+            }
+        }
+    }
 }

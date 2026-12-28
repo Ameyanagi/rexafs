@@ -15,8 +15,8 @@ const MAX_RAW_BYTES: u64 = 1024 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DataStorage {
-    /// Record portable references and available metadata without input payloads.
-    /// The linked bytes may change after saving. This is the historical archive
+    /// Link spectra and retain the original bytes of available FEFF files.
+    /// The linked spectra may change after saving. This is the historical archive
     /// default when the storage field is absent; the desktop save dialog chooses
     /// its default explicitly.
     #[default]
@@ -79,9 +79,17 @@ impl SourceKind {
     }
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     hex(&Sha256::digest(bytes))
 }
+/// Reserve the exact base64 length before allocating the encoded payload.
+pub(super) fn encode_payload(bytes: &[u8], remaining: &mut u64) -> Result<String, String> {
+    *remaining = remaining
+        .checked_sub((bytes.len() as u64).div_ceil(3) * 4)
+        .ok_or(SIZE_ERROR)?;
+    Ok(STANDARD.encode(bytes))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -373,6 +381,12 @@ fn inputs(
         for p in &project.raw_files {
             raw(p);
         }
+        if let Some(index) = &project.catalog {
+            for (meta, name) in index.metas.iter().zip(index.names.iter()) {
+                let dir = Path::new(index.dirs[meta.dir as usize].as_ref());
+                raw(&absolute(&dir.join(name))?);
+            }
+        }
     }
     if mode == DataStorage::Embedded {
         if let Some(dir) = &project.source_dir {
@@ -500,7 +514,8 @@ pub(super) fn prepare(
     map_paths(&mut out, &mut absolute)?;
     out.version = PROJECT_VERSION;
     out.embedded.clear();
-    let mut records: Vec<SourceFile> = Vec::new();
+    let mut records = BTreeMap::<PathBuf, SourceFile>::new();
+    let mut remaining = MAX_PROJECT_BYTES;
     let mut total = 0u64;
     let inputs = inputs(&out, mode, true)?;
     for (input, kind) in inputs.clone() {
@@ -540,7 +555,15 @@ pub(super) fn prepare(
                 let mut hash = Sha256::new();
                 let mut prefix = Vec::new();
                 let mut count = 0u64;
-                let mut compressed = embed.then(|| GzEncoder::new(Vec::new(), Compression::best()));
+                let mut compressed = embed.then(|| {
+                    GzEncoder::new(
+                        LimitedWriter {
+                            inner: Vec::new(),
+                            remaining: MAX_PROJECT_BYTES / 4 * 3,
+                        },
+                        Compression::best(),
+                    )
+                });
                 let mut buffer = [0u8; 65536];
                 loop {
                     let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
@@ -608,9 +631,12 @@ pub(super) fn prepare(
                 if let Some(writer) = compressed {
                     record.archive_path =
                         Some(archive_path(&input, kind, out.source_dir.as_deref())?);
-                    out.embedded
-                        .entry(sha)
-                        .or_insert(STANDARD.encode(writer.finish().map_err(|e| e.to_string())?));
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        out.embedded.entry(sha)
+                    {
+                        let bytes = writer.finish().map_err(|e| e.to_string())?.inner;
+                        entry.insert(encode_payload(&bytes, &mut remaining)?);
+                    }
                 }
             }
             Err(e) if mode == DataStorage::Paths && e.kind() == std::io::ErrorKind::NotFound => (),
@@ -620,7 +646,7 @@ pub(super) fn prepare(
         // and to the original cache file. They share a provenance locator.
         // Write that locator once when the bytes agree; never silently choose
         // between different revisions under the same source identity.
-        if let Some(previous) = records.iter().find(|f| f.path == record.path) {
+        if let Some(previous) = records.get(&record.path) {
             if previous.sha256 != record.sha256
                 || previous.bytes != record.bytes
                 || previous.kind != record.kind
@@ -631,10 +657,9 @@ pub(super) fn prepare(
                 ));
             }
         } else {
-            records.push(record);
+            records.insert(record.path.clone(), record);
         }
     }
-    records.sort_by(|a, b| a.path.cmp(&b.path));
     let origins = out.source_origins.clone();
     // FEFF files and their calculation folders (the FEFF workspace) are saved
     // at their original locations, since they are restored from the project.
@@ -654,7 +679,11 @@ pub(super) fn prepare(
         )
         .map(portable)
     })?;
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = time::UtcDateTime::now()
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second]Z"
+        ))
+        .map_err(|error| error.to_string())?;
     out.header = Some(ProjectHeader {
         format: "rxs".into(),
         format_version: PROJECT_VERSION,
@@ -668,7 +697,7 @@ pub(super) fn prepare(
         saved_utc: now,
         storage: mode,
         path_base: "project_directory".into(),
-        files: records,
+        files: records.into_values().collect(),
     });
     out.origin = None;
     Ok(out)

@@ -12,7 +12,7 @@ use crate::xafs::xrayfft::{xftf_fast_nalgebra, xftr_fast_nalgebra};
 use super::errors::FittingError;
 use super::types::{FeffFitDataset, FeffFitTransform, FitSpace};
 
-/// Maximum R of the reported chi(R) arrays (Larch `rmax_out`).
+/// Default plotting extent in Å. A larger fit interval extends the output.
 const RMAX_OUT: f64 = 10.0;
 /// High-R range used by Larch's `estimate_noise`.
 const NOISE_RMIN: f64 = 15.0;
@@ -23,7 +23,10 @@ const NOISE_RMAX: f64 = 30.0;
 /// The complex `chir` applies the R-window; scalar real/imaginary/magnitude
 /// arrays retain the transform before that window. All share the returned r grid.
 pub struct TransformOutput {
-    /// Nonnegative Fourier-distance grid in Å, truncated to the plotting limit of 10 Å.
+    /// Uniform spacing of the prepared k samples in Å⁻¹, used for noise scaling.
+    pub kstep: f64,
+    /// Nonnegative Fourier distances in Å through 10 Å or the entire fit range,
+    /// whichever is larger, subject to the available FFT bins.
     pub r: DVector<f64>,
     /// Dimensionless k-window on the input k grid.
     pub kwin: DVector<f64>,
@@ -57,6 +60,16 @@ pub struct KweightTransform {
 }
 
 impl KweightTransform {
+    /// Return the q coordinates in Å⁻¹ for plotting the leading samples of `chiq`.
+    /// The grid starts at zero with the measured k spacing. It ends at the last
+    /// available sample up to 2 Å⁻¹ above the supplied upper fit bound `kmax`.
+    pub fn q_grid(&self, kmax: f64) -> Vec<f64> {
+        (0..self.chiq.len())
+            .map(|i| i as f64 * self.r_space.kstep)
+            .take_while(|&q| q <= kmax + 2.0)
+            .collect()
+    }
+
     /// Number of residual points this block contributes in `fitspace`.
     pub fn residual_len(&self, fitspace: FitSpace) -> usize {
         match fitspace {
@@ -125,7 +138,7 @@ pub fn validate_transform(transform: &FeffFitTransform) -> Result<(), FittingErr
         }
     }
     if let Some(kstep) = transform.kstep {
-        if kstep <= 0.0 {
+        if !kstep.is_finite() || kstep <= 0.0 {
             return Err(FittingError::InvalidTransform {
                 reason: "kstep must be positive when provided".to_string(),
             });
@@ -134,11 +147,45 @@ pub fn validate_transform(transform: &FeffFitTransform) -> Result<(), FittingErr
     Ok(())
 }
 
-fn kstep_for(transform: &FeffFitTransform, k: &DVector<f64>) -> f64 {
-    transform
-        .kstep
-        .unwrap_or_else(|| if k.len() > 1 { k[1] - k[0] } else { 0.05 })
-        .max(1.0e-12)
+fn checked_kstep(
+    transform: &FeffFitTransform,
+    k: &DVector<f64>,
+    chi: &DVector<f64>,
+) -> Result<f64, FittingError> {
+    validate_transform(transform)?;
+    if k.len() != chi.len() || k.len() < 2 {
+        return Err(FittingError::InvalidDataset {
+            reason: format!(
+                "transform needs at least two paired k/chi values, got {} and {}",
+                k.len(),
+                chi.len()
+            ),
+        });
+    }
+    let step = (k[k.len() - 1] - k[0]) / (k.len() - 1) as f64;
+    // Allow rounding in a uniformly sampled grid, including decimal text imports.
+    let tolerance = 1.0e-6 * step;
+    if !step.is_finite()
+        || step <= 0.0
+        || k[0] < 0.0
+        || k.as_slice()
+            .windows(2)
+            .any(|pair| !pair[1].is_finite() || (pair[1] - pair[0] - step).abs() > tolerance)
+    {
+        return Err(FittingError::InvalidDataset {
+            reason:
+                "prepare a finite, nonnegative, uniformly increasing k grid in Å⁻¹ before fitting"
+                    .into(),
+        });
+    }
+    if let Some(configured) = transform.kstep {
+        if (configured - step).abs() > tolerance {
+            return Err(FittingError::InvalidTransform {
+                reason: format!("kstep {configured} disagrees with the prepared grid spacing {step} Å⁻¹. Use kstep=None to infer it."),
+            });
+        }
+    }
+    Ok(step)
 }
 
 fn window(
@@ -198,17 +245,39 @@ fn forward_transform(
         k.len(),
         (0..k.len()).map(|i| chi[i] * k[i].powf(kweight) * kwin[i]),
     );
-    let dft = xftf_fast_nalgebra(&weighted, transform.nfft, kstep);
-    let chir = dft
+    Ok((kwin, forward_fft(&weighted, transform.nfft, kstep, k[0])))
+}
+
+/// The FFT indexes samples from zero. Restore the physical origin k₀ in
+/// exp(−2ikR) so the inverse transform still samples q = 0, δk, 2δk, … .
+pub(super) fn forward_fft(
+    weighted: &DVector<f64>,
+    nfft: usize,
+    kstep: f64,
+    k0: f64,
+) -> Vec<Complex64> {
+    let dft = xftf_fast_nalgebra(weighted, nfft, kstep);
+    let mut chir = dft
         .iter()
         .map(|value| Complex64::new(value.re, value.im))
         .collect::<Vec<_>>();
-    Ok((kwin, chir))
+    if k0 != 0.0 {
+        let phase_step = -2.0 * k0 * PI / (kstep * nfft as f64);
+        for (j, value) in chir.iter_mut().enumerate() {
+            *value *= Complex64::from_polar(1.0, j as f64 * phase_step);
+        }
+    }
+    chir
 }
 
 /// Back-transform of the R-windowed chi(R) following Larch's `xftr_fast` convention:
 /// `Re[(4 sqrt(pi) / kstep) * ifft(chir * rwin)]` (only the lower half spectrum is used).
-fn larch_chiq(chir: &[Complex64], rwin: &DVector<f64>, nfft: usize, kstep: f64) -> DVector<f64> {
+pub(super) fn larch_chiq(
+    chir: &[Complex64],
+    rwin: &DVector<f64>,
+    nfft: usize,
+    kstep: f64,
+) -> DVector<f64> {
     let half = nfft / 2;
     let zeroth = chir[0].re * rwin[0];
     let bins = (1..=half)
@@ -226,34 +295,35 @@ fn larch_chiq(chir: &[Complex64], rwin: &DVector<f64>, nfft: usize, kstep: f64) 
     DVector::from_iterator(half, (0..half).map(|n| 2.0 * hermitian[n] + correction))
 }
 
-/// Transform one spectrum for a single k-weight (k, R and q arrays).
+/// Transform one prepared spectrum for a single k-weight (k, R and q arrays).
+///
+/// Supply dimensionless χ and matching nonnegative uniform k samples in Å⁻¹.
+/// From 0.2.18, rexafs infers spacing by default and corrects the
+/// Fourier phase for the first k coordinate. Inconsistent spacing or an R
+/// interval outside the available Fourier grid returns an error.
 pub fn apply_kweight_transform(
     k: &DVector<f64>,
     chi: &DVector<f64>,
     transform: &FeffFitTransform,
     kweight: f64,
 ) -> Result<KweightTransform, FittingError> {
-    if k.len() != chi.len() {
-        return Err(FittingError::InvalidDataset {
-            reason: format!(
-                "k/chi length mismatch for transform: {} vs {}",
-                k.len(),
-                chi.len()
-            ),
-        });
-    }
-    if k.len() < 2 {
-        return Err(FittingError::InvalidDataset {
-            reason: "transform requires at least 2 points".to_string(),
-        });
-    }
+    let kstep = checked_kstep(transform, k, chi)?;
+    apply_weight(k, chi, transform, kweight, kstep)
+}
 
+pub(super) fn r_window(
+    transform: &FeffFitTransform,
+    kstep: f64,
+) -> Result<(DVector<f64>, DVector<f64>), FittingError> {
     let nfft = transform.nfft;
-    let kstep = kstep_for(transform, k);
     let rstep = PI / (kstep * nfft as f64);
-    let (kwin, chir_full) = forward_transform(k, chi, transform, kweight, kstep)?;
-
     let r_full = DVector::from_iterator(nfft / 2 + 1, (0..=nfft / 2).map(|j| j as f64 * rstep));
+    let r_limit = r_full[nfft / 2];
+    if transform.rmin < 0.0 || transform.rmax > r_limit {
+        return Err(FittingError::InvalidTransform {
+            reason: format!("choose an R range within 0–{r_limit} Å for k spacing {kstep} Å⁻¹"),
+        });
+    }
     let rwin_full = window(
         &r_full,
         transform.rmin,
@@ -264,10 +334,35 @@ pub fn apply_kweight_transform(
         "R",
     )?;
 
+    Ok((r_full, rwin_full))
+}
+
+fn apply_weight(
+    k: &DVector<f64>,
+    chi: &DVector<f64>,
+    transform: &FeffFitTransform,
+    kweight: f64,
+    kstep: f64,
+) -> Result<KweightTransform, FittingError> {
+    let nfft = transform.nfft;
+    let (r_full, rwin_full) = r_window(transform, kstep)?;
+    let rstep = r_full[1];
+    let mask_indices = r_full
+        .iter()
+        .enumerate()
+        .filter_map(|(index, rv)| (*rv >= transform.rmin && *rv <= transform.rmax).then_some(index))
+        .collect::<Vec<_>>();
+    let Some(&last_fit_bin) = mask_indices.last() else {
+        return Err(FittingError::InvalidTransform {
+            reason: "configured R-range selects zero points".to_string(),
+        });
+    };
+    let (kwin, chir_full) = forward_transform(k, chi, transform, kweight, kstep)?;
+
     let irmax = (nfft / 2 + 1)
         .min((1.01 + RMAX_OUT / rstep) as usize)
-        .max(1);
-    let r = DVector::from_iterator(irmax, (0..irmax).map(|j| j as f64 * rstep));
+        .max(last_fit_bin + 1);
+    let r = r_full.rows(0, irmax).into_owned();
     let chir_re = DVector::from_iterator(irmax, chir_full[..irmax].iter().map(|v| v.re));
     let chir_im = DVector::from_iterator(irmax, chir_full[..irmax].iter().map(|v| v.im));
     let chir_mag = DVector::from_iterator(irmax, chir_full[..irmax].iter().map(|v| v.norm()));
@@ -275,17 +370,6 @@ pub fn apply_kweight_transform(
     let chir = (0..irmax)
         .map(|j| chir_full[j] * rwin_full[j])
         .collect::<Vec<_>>();
-
-    let mask_indices = r
-        .iter()
-        .enumerate()
-        .filter_map(|(index, rv)| (*rv >= transform.rmin && *rv <= transform.rmax).then_some(index))
-        .collect::<Vec<_>>();
-    if mask_indices.is_empty() {
-        return Err(FittingError::InvalidTransform {
-            reason: "configured R-range selects zero points".to_string(),
-        });
-    }
 
     let chiq = larch_chiq(&chir_full, &rwin_full, nfft, kstep);
     let (iqmin, iqmax) = k_index_bounds(transform, kstep);
@@ -303,6 +387,7 @@ pub fn apply_kweight_transform(
         kweight,
         chik,
         r_space: TransformOutput {
+            kstep,
             r,
             kwin,
             chir,
@@ -323,10 +408,11 @@ pub fn apply_dataset_transform(
     chi: &DVector<f64>,
     transform: &FeffFitTransform,
 ) -> Result<DatasetTransform, FittingError> {
+    let kstep = checked_kstep(transform, k, chi)?;
     let blocks = transform
         .effective_kweights()
         .into_iter()
-        .map(|kweight| apply_kweight_transform(k, chi, transform, kweight))
+        .map(|kweight| apply_weight(k, chi, transform, kweight, kstep))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(DatasetTransform { blocks })
 }
@@ -364,13 +450,28 @@ pub fn resolve_epsilon_ks(dataset: &FeffFitDataset) -> Vec<f64> {
 /// `eps_r = eps_k / (2 sqrt(pi a / (kstep (kmax^a - kmin^a))))`,
 /// where `a = 2 kweight + 1`, k and kstep are in Å⁻¹, and kweight is a
 /// nonnegative real exponent. Positive denominator/noise floors are 1e-12.
-/// A missing kstep uses 0.05 here, even if the transform inferred another step;
-/// set it explicitly for consistent conversion on a different grid.
+/// This standalone helper has no input grid. Set `kstep` explicitly here
+/// for spacings other than 0.05 Å⁻¹. Fits and residual helpers use the
+/// spacing stored in [`TransformOutput`] automatically.
 /// [`estimate_noise`] uses a different √2 factor when converting its high-R
 /// estimate to εk; these two public operations are not inverse conversions.
 pub fn epsilon_r_for_kweight(transform: &FeffFitTransform, kweight: f64, epsilon_k: f64) -> f64 {
+    epsilon_r_at_step(
+        transform,
+        kweight,
+        epsilon_k,
+        transform.kstep.unwrap_or(0.05),
+    )
+}
+
+fn epsilon_r_at_step(
+    transform: &FeffFitTransform,
+    kweight: f64,
+    epsilon_k: f64,
+    kstep: f64,
+) -> f64 {
     let eps_k = epsilon_k.max(1.0e-12);
-    let kstep = transform.kstep.unwrap_or(0.05).max(1.0e-12);
+    let kstep = kstep.max(1.0e-12);
     let w = 2.0 * kweight.max(0.0) + 1.0;
     let kspan = (transform.kmax.powf(w) - transform.kmin.powf(w)).max(1.0e-12);
     let scale = 2.0 * ((PI * w) / (kstep * kspan)).sqrt();
@@ -390,7 +491,7 @@ fn push_block_residual(
     transform: &FeffFitTransform,
     epsilon_k: f64,
 ) -> Result<(), FittingError> {
-    let epsilon_r = epsilon_r_for_kweight(transform, data.kweight, epsilon_k);
+    let epsilon_r = epsilon_r_at_step(transform, data.kweight, epsilon_k, data.r_space.kstep);
     match transform.fitspace {
         FitSpace::K => {
             for &index in &data.k_mask {
@@ -504,7 +605,12 @@ pub fn residual_in_r_space(
         });
     }
 
-    let sigma = epsilon_r_from_epsilon_k(transform, epsilon_k);
+    let sigma = epsilon_r_at_step(
+        transform,
+        transform.kweight,
+        epsilon_k.unwrap_or(1.0),
+        data.kstep,
+    );
     let mut residual = Vec::with_capacity(data.mask_indices.len() * 2);
 
     for &index in data.mask_indices.iter() {
@@ -534,7 +640,12 @@ pub fn data_residual_in_r_space(
     transform: &FeffFitTransform,
     epsilon_k: Option<f64>,
 ) -> Result<DVector<f64>, FittingError> {
-    let sigma = epsilon_r_from_epsilon_k(transform, epsilon_k);
+    let sigma = epsilon_r_at_step(
+        transform,
+        transform.kweight,
+        epsilon_k.unwrap_or(1.0),
+        data.kstep,
+    );
     let mut residual = Vec::with_capacity(data.mask_indices.len() * 2);
 
     for &index in data.mask_indices.iter() {
@@ -580,21 +691,20 @@ pub fn compute_n_idp(transform: &FeffFitTransform) -> f64 {
 /// The εk-to-εR residual conversion in [`epsilon_r_for_kweight`] uses a
 /// different factor; passing these εk values back gives εR/√2, before guards.
 /// Inputs must be matching prepared k/χ arrays; an unavailable high-R interval
-/// or invalid transform returns an error. Set kstep explicitly on nondefault grids.
+/// or invalid transform returns an error. Spacing defaults to the prepared grid.
 pub fn estimate_noise(
     k: &DVector<f64>,
     chi: &DVector<f64>,
     transform: &FeffFitTransform,
 ) -> Result<NoiseEstimate, FittingError> {
-    validate_transform(transform)?;
+    let kstep = checked_kstep(transform, k, chi)?;
     let nfft = transform.nfft;
-    let kstep = kstep_for(transform, k);
     let rstep = PI / (kstep * nfft as f64);
     let irmin = (0.01 + NOISE_RMIN / rstep) as usize;
     let irmax = ((1.01 + NOISE_RMAX / rstep) as usize).min(nfft / 2);
     if irmax <= irmin {
         return Err(FittingError::InvalidTransform {
-            reason: "noise estimate range selects zero points; increase nfft".to_string(),
+            reason: "noise estimate requires R bins at 15–30 Å. Use a finer k grid or supply noise separately.".to_string(),
         });
     }
 
@@ -630,6 +740,135 @@ mod tests {
         let k = DVector::from_iterator(400, (0..400).map(|i| 0.05 * i as f64));
         let chi = k.map(|kv| (2.0 * 2.5 * kv).sin() * (-0.01 * kv * kv).exp());
         (k, chi)
+    }
+
+    #[test]
+    fn prepared_grid_calibrates_axes_masks_and_noise() {
+        let k = DVector::from_iterator(481, (0..481).map(|i| i as f64 * 0.025));
+        let chi = k.map(|x| (8.0 * x).sin());
+        let t = FeffFitTransform {
+            kmin: 2.0,
+            kmax: 12.0,
+            ..Default::default()
+        };
+        let data = apply_dataset_transform(&k, &chi, &t).unwrap();
+        let out = data.primary();
+        let r = &out.r_space;
+        assert!((r.r[r.chir_mag.imax()] - 4.0).abs() < 0.5 * r.r[1]);
+        assert_eq!(out.k_mask, (80..480).collect::<Vec<_>>());
+        assert_eq!(out.q_mask, out.k_mask);
+        assert_eq!(out.q_grid(t.kmax)[1], 0.025);
+        let noise = estimate_noise(&k, &chi, &t).unwrap();
+        let explicit = FeffFitTransform {
+            kstep: Some(0.025),
+            ..t.clone()
+        };
+        assert_eq!(noise, estimate_noise(&k, &chi, &explicit).unwrap());
+        let residual = residual_for_dataset(&data, None, &t, &noise.epsilon_k).unwrap();
+        let expected = noise.epsilon_r[0] / 2.0_f64.sqrt();
+        assert!((residual[0] * expected - r.chir[r.mask_indices[0]].re).abs() < 1e-10);
+        assert_eq!(
+            residual,
+            data_residual_in_r_space(r, &t, Some(noise.epsilon_k[0])).unwrap()
+        );
+        let bad = FeffFitTransform {
+            kstep: Some(0.05),
+            ..t.clone()
+        };
+        assert!(apply_dataset_transform(&k, &chi, &bad).is_err());
+        assert!(estimate_noise(&k, &chi, &bad).is_err());
+        let mut irregular = k.clone();
+        irregular[50] += 0.001;
+        assert!(apply_dataset_transform(&irregular, &chi, &t).is_err());
+        assert!(estimate_noise(&irregular, &chi, &t).is_err());
+    }
+
+    #[test]
+    fn trimming_samples_below_the_window_preserves_r_phase_and_q() {
+        let t = FeffFitTransform {
+            kmin: 4.0,
+            kmax: 10.0,
+            dk: 2.0,
+            window: FTWindow::Hanning,
+            ..Default::default()
+        };
+        let transform = |first: usize| {
+            let k = DVector::from_iterator(321 - first, (first..321).map(|i| i as f64 * 0.05));
+            apply_kweight_transform(&k, &k.map(|x| (4.0 * x).sin()), &t, 2.0).unwrap()
+        };
+        let full = transform(0);
+        let trimmed = transform(40);
+        for i in [80, 200] {
+            assert!((trimmed.r_space.kwin[i - 40] - 0.5).abs() < 1e-12);
+        }
+        assert_eq!(trimmed.r_space.kwin, full.r_space.kwin.rows(40, 281));
+        assert_eq!(trimmed.q_mask, full.q_mask);
+        assert_eq!(trimmed.k_mask[0], full.k_mask[0] - 40);
+        assert!((&trimmed.r_space.chir_re - &full.r_space.chir_re).amax() < 1e-10);
+        assert!((&trimmed.r_space.chir_im - &full.r_space.chir_im).amax() < 1e-10);
+        assert!((&trimmed.chiq - &full.chiq).amax() < 1e-10);
+    }
+
+    #[test]
+    fn fit_mask_extends_past_default_plot_extent_and_rejects_unsupported_r() {
+        let (k, chi) = synthetic();
+        for (rmin, rmax) in [(8.0, 12.0), (11.0, 13.0)] {
+            let t = FeffFitTransform {
+                kmin: 2.0,
+                kmax: 12.0,
+                rmin,
+                rmax,
+                ..Default::default()
+            };
+            let data = apply_dataset_transform(&k, &chi, &t).unwrap();
+            let r = &data.primary().r_space;
+            let step = PI / (2048.0 * 0.05);
+            let bins = (rmin / step).ceil() as usize..=(rmax / step).floor() as usize;
+            assert_eq!(r.mask_indices, bins.collect::<Vec<_>>());
+            let residual = residual_for_dataset(&data, None, &t, &[1.0]).unwrap();
+            assert_eq!(residual.len(), 2 * r.mask_indices.len());
+            if rmin == 8.0 {
+                assert_eq!(residual.len(), 262);
+            }
+            assert_eq!(compute_n_idp(&t), 1.0 + 20.0 * (rmax - rmin) / PI);
+        }
+        let unsupported = FeffFitTransform {
+            rmax: 32.0,
+            ..Default::default()
+        };
+        assert!(apply_dataset_transform(&k, &chi, &unsupported).is_err());
+    }
+
+    #[test]
+    fn zero_width_r_window_keeps_r_and_q_sensitive_after_a_bad_k_window() {
+        let k = DVector::from_iterator(241, (0..241).map(|i| i as f64 * 0.05));
+        let signal = k.map(|x| (4.0 * x).sin());
+        let bad = FeffFitTransform {
+            kmin: 11.0,
+            kmax: 12.0,
+            dk: 4.0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            apply_dataset_transform(&k, &signal, &bad),
+            Err(FittingError::InvalidTransform { .. })
+        ));
+        for rwindow in [FTWindow::Hanning, FTWindow::KaiserBessel] {
+            let mut t = FeffFitTransform {
+                kmin: 2.0,
+                kmax: 12.0,
+                rwindow,
+                dr: 0.0,
+                ..Default::default()
+            };
+            let data = apply_dataset_transform(&k, &signal, &t).unwrap();
+            let model = apply_dataset_transform(&k, &DVector::zeros(k.len()), &t).unwrap();
+            for space in [FitSpace::R, FitSpace::Q] {
+                t.fitspace = space;
+                let residual = residual_for_dataset(&data, Some(&model), &t, &[1.0]).unwrap();
+                assert!(residual.norm() > 1e-6);
+            }
+        }
     }
 
     #[test]

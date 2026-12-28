@@ -99,7 +99,7 @@ see [Larch's normalization reference](https://xraypy.github.io/xraylarch/xafs_pr
 The equations here describe rexafs and should not be read as a claim that every
 Larch default or flattening detail is identical.
 
-**Short scans (unreleased; planned for 0.2.15).** A fit window may reach beyond
+**Short scans (since 0.2.15).** A fit window may reach beyond
 the measured energies, for example the desktop defaults of −200 to −30 eV and
 150 eV upward on a scan that starts 15 eV before $E_0$ or ends 120 eV after it.
 Normalization then limits the window to the data instead of failing. The stored
@@ -147,7 +147,7 @@ at $10^{-12}$ to avoid dividing by zero (`PrePostEdge` in
 `crates/rexafs/src/xafs/normalization.rs`), which scales the normalized
 spectrum and $\chi(k)$ by about $10^{12}$.
 
-*Unreleased (planned for 0.2.15):* `Spectrum::normalization_warnings()` (Rust,
+Since 0.2.15, `Spectrum::normalization_warnings()` (Rust,
 `crates/rexafs/src/xafs/normalization_checks.rs`) reports, without changing any
 setting or result, a normalization that should not be trusted:
 
@@ -174,11 +174,21 @@ desktop application lists the reasons as one "Normalization unreliable" warning
 per group in the Problems drawer and in amber under **Post-edge start**.
 Earlier development builds flagged only a step at most $10^{-6}$ of the span.
 
-The unreleased full [MBACK normalization](mback-normalization.md) provides a
+Introduced in 0.2.10, full [MBACK normalization](mback-normalization.md) provides a
 separate atomic-reference method with an explicit absorber and edge, positive
 fitted scale, strict fit regions and retained reference identity. Its matched
 scattering curve `fpp` is distinct from its dimensionless `norm` and `flat`.
 Conventional polynomial normalization remains the default.
+
+Starting with 0.2.18, the Rust
+[spectrum setters](../crates/rexafs/src/xafs/xasspectrum.rs) discard calculated
+curves and coefficients when you reuse a normalization or background method.
+The next processing call computes the receiving spectrum's results. An explicit
+polynomial edge step carries over. An automatically fitted step is estimated
+again. Older populated methods have no record of that distinction, so reusing
+one also requests a new estimate. Supply a fresh `PrePostEdge` with `edge_step`
+set to fix the jump. Resolved settings such as $E_0$ and fitting intervals
+carry over unless you request automatic selection again.
 
 ## 3. Convert energy to wave number and remove the smooth background
 
@@ -223,7 +233,7 @@ weighting (`kweight=2`, `window="KaiserBessel"`).
 The spline range runs from `kmin` to `kmax` in Å⁻¹. An explicit `kmax` above
 the largest measured wave number $k_{\max}=\sqrt{(E_{\max}-E_0)/3.81\ \mathrm{eV\,Å^2}}$
 is capped at $k_{\max}$, as in Larch AUTOBK. The stored setting keeps the
-requested value, and since 0.2.15 (unreleased) `range_adjustments()` reports
+requested value, and since 0.2.15 `range_adjustments()` reports
 the cap. A `kmin` at or beyond the usable end is an error naming `kmin`. The
 Cauchy wavelet transform similarly limits its selected k range to the measured
 k range; the map keeps the requested definition, and `WaveletMap::k_support()`
@@ -310,8 +320,21 @@ by sharp truncation. Window parameters are shape-dependent: `dk` describes taper
 geometry but also controls Kaiser–Bessel shape; Gaussian `dk` controls its width,
 and fractional Hanning uses fractional taper parameters. Equal `dk` does not
 make different window families equivalent. See the
-[window implementation](../crates/rexafs/src/xafs/xafsutils.rs) and
+[window implementation](../crates/rexafs/src/xafs/fourier_window.rs) and
 [Larch's window reference](https://xraypy.github.io/xraylarch/xafs_fourier.html#ftwindow-generating-fourier-transform-windows).
+
+Starting with 0.2.18, a zero Kaiser–Bessel width selects a hard
+edge. Samples within the specified interval, including its endpoints, receive
+weight one. Samples outside receive zero. This rexafs convention applies to
+`dk` in Å⁻¹ and the inverse width `dr` in Å. Omit the second width or set it
+to zero as well. A hard edge can increase ringing. The default forward width
+of 1 Å⁻¹ keeps the smooth Kaiser–Bessel profile.
+
+Window indices count from the first grid coordinate. The outer ends of the
+tapers can be clipped to the available grid. If a required inner endpoint
+falls beyond the grid, move the window limits inward or reduce the width.
+For example, on a k grid spanning 0 to 12 Å⁻¹, a 4 Å⁻¹ taper centered at
+11 Å⁻¹ would have to reach 13 Å⁻¹ before the lower taper finished.
 
 `XrayFFTF` defaults to `nfft=2048` and automatic `kstep`, which uses the first
 input spacing. The usual `kstep=0.05` Å⁻¹ comes from AUTOBK's default output

@@ -2,7 +2,76 @@
 
 ## Unreleased
 
-## 0.2.17 (release preparation)
+## 0.2.18
+
+- **Gradient fit** in the reverse Monte Carlo (RMC) workspace can move many
+  atoms in one trial. The desktop checks the proposed structure against all
+  configured paths and restraints before keeping it. Optional **Refinement
+  passes** update the higher-order scattering estimate at each improvement.
+  You can inspect the result or choose **Start RMC** to continue. The
+  [fit guide](doc/rmc-gradient.md) explains the approximation and its limits.
+- **Use gradients** can initialize a [genetic or hybrid search](doc/rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+  from 1, 8 or 32 checked fits and refine each new best member.
+  Resuming reuses the saved population and skips repeated failed updates.
+  When one atom moves beyond its displacement limit, a new search retains
+  the other valid mutations and checks the whole child before scoring.
+  Version 1 evolutionary checkpoints keep their original mutation rule.
+- Cancelling a resume before search starts preserves the previous fit and
+  its refinement, along with the requested number of additional steps.
+  Saving by keyboard remains available after a fit finishes.
+- The Rust examples compare independent starting geometries, alloy decorations
+  and finite particles of discrete sizes and shapes. They report shell
+  statistics, checked scores and optional ranges from paired spectra.
+  A [mixture example](doc/rmc-gradient.md#fit-phases-contributing-to-one-edge)
+  estimates nonnegative edge contributions for metal and oxide phases.
+- The [phase comparison](doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals)
+  uses an independent spectrum with standard errors or a covariance matrix.
+  It reports conditional phase probabilities and credible intervals for
+  edge contributions under explicit model priors. Separate simultaneous
+  95% confidence bounds assume a fixed spectral library and known Gaussian
+  noise. You can [compare alternative libraries](doc/rmc-gradient.md#allow-for-several-plausible-structures)
+  and retain all their confidence ranges. The report flags coarse grids
+  and large unexplained residuals.
+- Desktop scattering and RMC fitting now use
+  [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0).
+  The [prepared RMC calculator](doc/rmc-acceleration.md#transition-storage-in-0218)
+  uses smaller temporary matrices and handles unpolarized M₄ and M₅
+  multiple-scattering paths with a limited set of angular channels.
+  The browser scattering preview uses a separately verified
+  [ReFEFF 0.6.0 WebAssembly archive](doc/webassembly.md#refeff-060-integration).
+  In **Results**, you can inspect and export a fit saved with ReFEFF 0.4.0
+  or choose **Preview new fit** to recalculate its starting model. Use the
+  original desktop build to continue the old run or refine its best structure.
+  The [0.2.17 release](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.17)
+  shipped with ReFEFF 0.4.0. You can adjust the cache before a new preview.
+  Cancelling a preview keeps the previous run available for recovery.
+  See [opening an older checkpoint](doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
+- RMC shows saved calibration estimates and their search-limit warnings even
+  when the engine has changed. New fits start with energy search bounds that
+  respect the spectrum's Fourier window. Saved settings remain unchanged.
+- The browser previews show the active file or example beside the open
+  controls. [HDF5 selection](website/src/content/docs/docs/libraries/webassembly.md#how-do-i-choose-the-right-channels)
+  opens when no scan is detected. After changing the selected vectors,
+  apply them or restore the previous selection before processing.
+- New ReFEFF paths retain their engine version. The exported Methods draft
+  reports that version and flags older ReFEFF paths whose version is unknown.
+- Desktop numeric fields accept full-width input such as `２７` and the
+  minus sign copied from plot labels. Single-line fields keep the cursor
+  inside the new text when an input method replaces a selection.
+- RMC shares exact path calculations within and across absorbing sites and
+  avoids recomputing unchanged sums after local moves. A site missing from
+  a small cache can still reuse matching paths. **Run details** shows how
+  many paths were reused and how many needed a new calculation. See the
+  [Cu measurements](doc/validation/2026-12-28-rmc/README.md).
+- The [desktop RMC workflow](doc/rmc-desktop-workflow.md) now shows preparation
+  and search progress, opens checkpoints from any step and exports the retained
+  search history with a linked results report. You can adjust cache memory in
+  **Results** before resuming a saved run. Resume and Continue check the
+  displayed values and clear warnings as you correct them. Progress, fit
+  metrics and **Run details** are available to assistive technology. Failed
+  checkpoint writes no longer present unsaved progress as a saved run.
+
+## 0.2.17 (2026-11-02)
 
 - Projects saved with **Link source files** now embed their FEFF calculation
   (path files, `feff.inp`, crystal and engine records), so reopening no longer

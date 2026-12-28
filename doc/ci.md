@@ -75,7 +75,7 @@ files cause regeneration. Copy-only edits can reuse both references; the full
 website content, browser and accessibility checks still run.
 
 The source workflow builds one ABI3 wheel for each of the three supported Python
-platforms. [ABI3 is CPython's stable binary interface](https://pyo3.rs/v0.29.2/building-and-distribution.html#py_limited_apiabi3abi3t):
+platforms. [ABI3 is CPython's stable binary interface](https://pyo3.rs/v0.30.1/building-and-distribution.html#py_limited_apiabi3abi3t):
 the same platform wheel can serve Python 3.10–3.14. All 15 platform/interpreter
 combinations verify the installed wheel's bytes and run the API checks against
 both the minimum and latest compatible NumPy. From 0.2.12, macOS desktop and

@@ -5,8 +5,27 @@ use sha2::{Digest, Sha256};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CalibrationPreview {
     pub input: String,
+    /// Applying a preview changes the calibration and can extend the theory grid.
+    /// Keep both identities so an export can distinguish unrelated saved runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_input: Option<String>,
     pub settings: CalibrationSettings,
     pub result: CalibrationResult,
+}
+
+impl CalibrationPreview {
+    pub fn refeff_version(&self) -> Option<&str> {
+        prepared_refeff_version(&self.result.calculator)
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        #[cfg(feature = "refeff-runner")]
+        {
+            self.refeff_version() != Some(REFEFF_VERSION)
+        }
+        #[cfg(not(feature = "refeff-runner"))]
+        true
+    }
 }
 
 /// Scientific input identity used to reject stale calibration after form/source edits.
@@ -87,17 +106,16 @@ pub fn refinement_progress(
 ) -> Result<Progress, String> {
     saved.validate()?;
     result.validate().map_err(|e| e.to_string())?;
-    let checkpoint = saved.checkpoint.numerical_value()?;
-    let session_key = if saved.request.evolution.is_some() {
-        "session"
-    } else {
-        "settings"
+    let (calculator, settings) = match saved.checkpoint.as_ref() {
+        search::Checkpoint::Rmc(cp) => (cp.calculator_identity(), cp.settings()),
+        search::Checkpoint::Evolution { evolution } => (
+            evolution.calculator_identity(),
+            evolution.session_settings(),
+        ),
     };
-    if serde_json::to_value(&result.problem).map_err(|e| e.to_string())?
-        != serde_json::to_value(&saved.request.problem).map_err(|e| e.to_string())?
-        || checkpoint["calculator"].as_str() != Some(result.calculator.as_str())
-        || serde_json::to_value(&result.session_settings).map_err(|e| e.to_string())?
-            != checkpoint[session_key]
+    if !same_problem(&result.problem, &saved.request.problem)?
+        || calculator != result.calculator.as_str()
+        || settings != &result.session_settings
         || result.source_attempt != saved.progress.completed
         || result.initial.structures != saved.progress.best.structures
         || result.initial.delta_e0 != saved.progress.best.delta_e0
@@ -134,8 +152,7 @@ pub fn export_refinement(
     )
     .map_err(|e| e.to_string())?;
     let data = &result.problem.datasets[0].exafs;
-    let mut csv =
-        std::fs::File::create(directory.join("refined-fit-k.csv")).map_err(|e| e.to_string())?;
+    let mut csv = super::create_csv(directory, "refined-fit-k.csv")?;
     writeln!(csv, "k,experimental,rmc_best,refined").map_err(|e| e.to_string())?;
     for i in 0..data.k.len() {
         writeln!(
@@ -148,7 +165,7 @@ pub fn export_refinement(
         )
         .map_err(|e| e.to_string())?;
     }
-    Ok(())
+    csv.flush().map_err(|e| e.to_string())
 }
 impl DiagnosticControl {
     pub fn stop(&self) {
@@ -201,12 +218,19 @@ fn calculate_calibration(
     let mut options = request.calculator.clone();
     // Cover every energy candidate before electronic preparation. Never clip
     // a candidate or extrapolate scattering tables beyond their supported k.
-    for &shift in &settings.delta_e0 {
-        let mut data = request.problem.datasets[0].exafs.clone();
+    let mut data = request.problem.datasets[0].exafs.clone();
+    for (index, &shift) in settings.delta_e0.iter().enumerate() {
         data.delta_e0 = shift;
-        let grid = data
-            .theoretical_k()
-            .map_err(|e| format!("Calibration ΔE₀={shift:.1} eV: {e}"))?;
+        let grid = data.theoretical_k().map_err(|error| {
+            if shift > 0. && index > 0 {
+                let last = settings.delta_e0[index - 1];
+                format!(
+                    "The ΔE₀ scan exceeds the k window at {shift:+.2} eV. In Advanced settings, set the upper limit to {last:+.2} eV or less, or increase k min."
+                )
+            } else {
+                format!("Check the ΔE₀ scan in Advanced settings. At {shift:+} eV, {error}.")
+            }
+        })?;
         options.kmax = options.kmax.max(grid.last().unwrap().ceil());
     }
     options.validate().map_err(|e| e.to_string())?;
@@ -237,6 +261,7 @@ fn calculate_calibration(
     }
     Ok(CalibrationPreview {
         input,
+        applied_input: None,
         settings,
         result,
     })
@@ -292,7 +317,7 @@ fn calculate_refinement(
     if stopping.load(Ordering::Relaxed) {
         return Err("Refinement cancelled.".into());
     }
-    let session = search::Session::resume(&saved, &mut calculator).map_err(|e| e.to_string())?;
+    let session = search::Session::resume(*saved, &mut calculator).map_err(|e| e.to_string())?;
     session
         .refine_best_with_progress(&settings, &mut calculator, |_| {
             if stopping.load(Ordering::Relaxed) {

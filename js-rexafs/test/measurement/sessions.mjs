@@ -45,6 +45,13 @@ test('Larix snapshots preserve complex components, integer bytes and inert metad
   try {
     assert.deepEqual([data.arrays(0).energy.length, data.arrays(1).energy.length], [818, 1420]);
     const chir = data.document.datasets.find(d => d.path.endsWith('/chir'));
+    const preview = data.preview();
+    const sample = preview.document.datasets.find(d => d.path === chir.path);
+    assert.deepEqual(preview.rowCounts, [818, 1420]);
+    assert.deepEqual(sample.shape, chir.shape);
+    assert.deepEqual(sample.values, chir.values.slice(0, 3));
+    assert.deepEqual(sample.imaginary, chir.imaginary.slice(0, 3));
+    assert.ok(Buffer.byteLength(preview.document.metadata['larix.session_text']) <= 32768);
     assert.deepEqual(chir.shape, [326]);
     const bytes = Buffer.from(chir.attributes['larix.bytes_base64'], 'base64');
     for (let i = 0; i < 326; i++) {

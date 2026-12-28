@@ -66,13 +66,30 @@ class WaveletTests(unittest.TestCase):
         replay = Wavelet((2., 12.)).calculate(source.k(), source.chi())
         np.testing.assert_array_equal(result.real, replay.real)
 
+    def test_wavelet_limits_the_transform_to_measured_k_but_keeps_the_request(self):
+        k = np.linspace(2., 10., 81)
+        chi = np.sin(4.6 * k)
+        model = Wavelet((0., 20.), taper=1.)
+        result = model.calculate(k, chi)
+        measured = Wavelet((2., 10.), taper=1.).calculate(k, chi)
+
+        self.assertEqual(result.definition.to_json(), model.to_json())
+        self.assertIn('limited to the measured data', ' '.join(result.warnings))
+        self.assertNotIn('limited to the measured data', ' '.join(measured.warnings))
+        np.testing.assert_array_equal(result.k[result.support][[0, -1]], [2., 10.])
+        np.testing.assert_array_equal(result.real, measured.real)
+        np.testing.assert_array_equal(result.imaginary, measured.imaginary)
+        with self.assertRaisesRegex(ValueError, 'measured k support'):
+            result.integral((1., 4.), (1., 3.))
+        with self.assertRaisesRegex(ValueError, 'outside the measured k range'):
+            Wavelet((11., 20.)).calculate(k, chi)
+
     def test_masked_phase_and_invalid_shapes_coverage_and_budgets(self):
         k = np.arange(0., 10.1, .1)
         result = Wavelet((1., 9.)).calculate(k, np.zeros(len(k)))
         self.assertTrue(np.isnan(result.phase()).all())
         self.assertEqual(result.integral((2., 8.), (1., 3.)).value, 0)
-        for run in [lambda: Wavelet((0., 20.)).calculate(k, k),
-                    lambda: Wavelet((1., 9.)).calculate([k], k),
+        for run in [lambda: Wavelet((1., 9.)).calculate([k], k),
                     lambda: Wavelet((1., 9.), kstep=1e-100).estimate(k),
                     lambda: result.integral((0., 3.), (1., 3.)),
                     lambda: result.phase(2)]:

@@ -640,6 +640,8 @@ impl WasmXrayFFTF {
     /// it controls transition geometry in inverse angstroms. KaiserBessel also uses the same
     /// numeric value as a dimensionless shape parameter, so it cannot be compared as a
     /// universal taper width across all windows.
+    /// From rexafs 0.2.18, zero dk with KaiserBessel selects a
+    /// rectangular window including both limits. Omit dk2 or set it to zero.
     #[wasm_bindgen(getter)]
     pub fn dk(&self) -> Option<f64> {
         self.inner.dk
@@ -818,6 +820,8 @@ impl WasmXrayFFTR {
     /// it controls transition geometry in angstroms. KaiserBessel also uses this numeric value
     /// as a dimensionless shape parameter; different windows do not have equivalent shape for
     /// the same dr.
+    /// From rexafs 0.2.18, zero dr with KaiserBessel selects a
+    /// rectangular window including both limits. Omit dr2 or set it to zero.
     #[wasm_bindgen(getter)]
     pub fn dr(&self) -> Option<f64> {
         self.inner.dr
@@ -1427,15 +1431,97 @@ impl WasmMeasurement {
     pub fn document_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.inner).map_err(|e| js_sys::Error::new(&e.to_string()).into())
     }
-    /// Copy a scan's converted energy and signal as JSON, in acquisition order.
+    /// Return an independent import preview (since 0.2.18). The JSON object holds
+    /// the document and original row counts in scan order. Each numeric vector
+    /// contains at most three samples. Headers and metadata values are shortened
+    /// to at most 32 KiB each, without splitting a UTF-8 character. Dataset shapes,
+    /// mapping choices and diagnostic messages are preserved. Use document_json
+    /// when exporting or interpreting complete records.
+    pub fn preview_json(&self) -> Result<String, JsValue> {
+        use rexafs::io::{Measurement, MeasurementColumn, MeasurementDataset, MeasurementScan};
+        use std::collections::BTreeMap;
+
+        fn samples(values: &[f64]) -> Vec<f64> {
+            values[..values.len().min(3)].to_vec()
+        }
+        fn text(value: &str) -> String {
+            value[..value.floor_char_boundary(32_768)].to_owned()
+        }
+        fn metadata(fields: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+            fields.iter().map(|(k, v)| (k.clone(), text(v))).collect()
+        }
+
+        let mut counts = Vec::with_capacity(self.inner.scans.len());
+        let scans = self
+            .inner
+            .scans
+            .iter()
+            .map(|scan| {
+                counts.push(scan.columns.first().map_or(0, |c| c.values.len()));
+                MeasurementScan {
+                    id: scan.id.clone(),
+                    label: scan.label.clone(),
+                    header: text(&scan.header),
+                    metadata: metadata(&scan.metadata),
+                    warnings: scan.warnings.clone(),
+                    signals: scan.signals.clone(),
+                    columns: scan
+                        .columns
+                        .iter()
+                        .map(|column| MeasurementColumn {
+                            name: column.name.clone(),
+                            units: column.units.clone(),
+                            values: samples(&column.values),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let datasets = self
+            .inner
+            .datasets
+            .iter()
+            .map(|dataset| MeasurementDataset {
+                path: dataset.path.clone(),
+                shape: dataset.shape.clone(),
+                attributes: metadata(&dataset.attributes),
+                values: samples(&dataset.values),
+                imaginary: dataset.imaginary.as_deref().map(samples),
+            })
+            .collect();
+        let preview = Measurement {
+            format: self.inner.format.clone(),
+            scans,
+            datasets,
+            metadata: metadata(&self.inner.metadata),
+            warnings: self.inner.warnings.clone(),
+        };
+        serde_json::to_string(&(preview, counts))
+            .map_err(|e| js_sys::Error::new(&e.to_string()).into())
+    }
+
+    /// Copy only the format and container and scan warnings for a zero-based
+    /// scan index (since 0.2.18). An invalid index throws. No samples are copied.
+    pub fn diagnostics_json(&self, scan: usize) -> Result<String, JsValue> {
+        let selected = self
+            .inner
+            .scans
+            .get(scan)
+            .ok_or_else(|| js_sys::Error::new("Scan index out of range"))?;
+        serde_json::to_string(&(&self.inner.format, &self.inner.warnings, &selected.warnings))
+            .map_err(|e| js_sys::Error::new(&e.to_string()).into())
+    }
+
+    /// Return two independent Float64Arrays for energy in eV and the selected
+    /// signal in acquisition order. These copies outlive the measurement.
     /// Omit mapping_json only when the scan has exactly one signal candidate.
     /// Explicit mappings accept exact column names or zero-based indices and energy units.
     /// Errors identify invalid roles, units, ratios and nonfinite selected cells.
-    pub fn arrays_json(
+    pub fn arrays(
         &self,
         scan: usize,
         mapping_json: Option<String>,
-    ) -> Result<String, JsValue> {
+    ) -> Result<js_sys::Array, JsValue> {
         let mapping = mapping_json
             .map(|s| serde_json::from_str::<rexafs::io::SpectrumSelection>(&s))
             .transpose()
@@ -1450,9 +1536,12 @@ impl WasmMeasurement {
             .map(|m| m.resolve(selected))
             .transpose()
             .map_err(|e| js_sys::Error::new(&e.to_string()))?;
-        let arrays = selected
+        let (energy, mu) = selected
             .arrays(mapping.as_ref())
             .map_err(|e| js_sys::Error::new(&e.to_string()))?;
-        serde_json::to_string(&arrays).map_err(|e| js_sys::Error::new(&e.to_string()).into())
+        Ok(js_sys::Array::of2(
+            &js_sys::Float64Array::from(energy.as_slice()),
+            &js_sys::Float64Array::from(mu.as_slice()),
+        ))
     }
 }

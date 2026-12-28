@@ -49,6 +49,8 @@ Low-k window parameter. Default: 1.0; undefined restores this default. For taper
 controls transition geometry in inverse angstroms. KaiserBessel also uses the same numeric
 value as a dimensionless shape parameter, so it cannot be compared as a universal taper
 width across all windows.
+From rexafs 0.2.18, zero dk with KaiserBessel selects a
+rectangular window including both limits. Omit dk2 or set it to zero.
 
 ## dk2
 

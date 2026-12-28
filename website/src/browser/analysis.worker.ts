@@ -56,27 +56,13 @@ port.onmessage = async ({ data }) => {
     try {
       const paths = data.type === 'inspect' ? data.datasetPaths : data.selection.datasetPaths;
       const selected = paths?.length ? measurement.select_datasets(paths) : undefined;
-      const document = measurement.document;
       if (data.type === 'inspect') {
-        const rowCounts = document.scans.map(scan => scan.columns[0]?.values.length ?? 0);
-        for (const scan of document.scans) {
-          for (const column of scan.columns) column.values = column.values.slice(0, 3);
-          scan.header = scan.header.slice(0, 32_768);
-        }
-        // Previews retain shapes and complex markers, with bounded text/values.
-        for (const dataset of document.datasets) {
-          dataset.values = dataset.values.slice(0, 3);
-          if (dataset.imaginary) dataset.imaginary = dataset.imaginary.slice(0, 3);
-          for (const key of Object.keys(dataset.attributes)) dataset.attributes[key] = dataset.attributes[key].slice(0, 32768);
-        }
-        for (const key of Object.keys(document.metadata)) document.metadata[key] = document.metadata[key].slice(0, 32768);
-        port.postMessage({id:data.id,type:'inspection',preview:{document,rowCounts}});
+        port.postMessage({ id: data.id, type: 'inspection', preview: measurement.preview() });
         return;
       }
       const scan = selected ?? data.selection.scan;
       ({energy,mu} = measurement.arrays(scan, data.selection.mapping));
-      sourceFormat = document.format;
-      sourceWarnings = [...document.warnings,...(document.scans[scan]?.warnings ?? [])];
+      ({format: sourceFormat, warnings: sourceWarnings} = measurement.diagnostics(scan));
     } finally { measurement.free(); }
     if (data.type !== 'process') return;
     validateSettings(data.settings);

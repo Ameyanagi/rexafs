@@ -4,7 +4,10 @@
 //! with a background freshness re-walk; processed data is recomputed
 //! through the fingerprint cache.
 
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -13,6 +16,10 @@ use crate::params::DerivedSpectrum;
 use crate::params::PipelineParams;
 pub mod assistant;
 mod compact;
+pub(crate) mod fit_rows;
+mod frozen;
+pub(crate) use frozen::FrozenPath;
+mod revision;
 mod storage;
 pub use storage::{DataStorage, ProjectHeader};
 
@@ -163,6 +170,9 @@ pub struct ProjectFile {
     /// portable references and metadata are recorded once in the header.
     #[serde(skip)]
     pub raw_files: Vec<PathBuf>,
+    /// Capture the accepted catalog without expanding its paths on the UI thread.
+    #[serde(skip)]
+    pub(crate) catalog: Option<std::sync::Arc<crate::catalog::IndexParts>>,
     #[serde(skip)]
     pub origin: Option<PathBuf>,
     #[serde(skip)]
@@ -265,54 +275,6 @@ impl ProjectFile {
         }
         next
     }
-
-    /// Whether the session holds work worth offering to save: an open
-    /// project, imported data, derived groups, a fit model or history,
-    /// measurement records or assistant conversations. A fresh window whose
-    /// only state is default settings returns `false`, so it closes silently.
-    pub fn has_user_content(&self) -> bool {
-        self.origin.is_some()
-            || self.source_dir.is_some()
-            || self.spectrum_file.is_some()
-            || !self.raw_files.is_empty()
-            || !self.derived.is_empty()
-            || !self.fit_paths.is_empty()
-            || !self.fit_history.is_empty()
-            || !self.series_measurements.runs.is_empty()
-            || !self.series_measurements.live_sessions.is_empty()
-            || !self.assistant.conversations.is_empty()
-    }
-
-    /// A process-local hash of the saved content, used only to detect
-    /// unsaved changes. Objects are canonicalized through `serde_json::Value`
-    /// (sorted keys). Two saved fields are excluded because they change
-    /// without a user edit: the header, which saving rewrites, and
-    /// `parser_evidence`, the diagnostics cache that each file read refills
-    /// (opening a project reads its spectra again). Edits that change how
-    /// files are read still show up in the import settings and parameters.
-    /// Returns `None` when the model cannot be serialized.
-    pub fn content_fingerprint(&self) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let mut value = serde_json::to_value(self).ok()?;
-        if let Some(object) = value.as_object_mut() {
-            object.remove("header");
-            object.remove("parser_evidence");
-        }
-        let mut hasher = std::hash::DefaultHasher::new();
-        value.to_string().hash(&mut hasher);
-        Some(hasher.finish())
-    }
-
-    /// Whether closing would lose work. `saved` is the fingerprint recorded
-    /// when this project was last saved or opened (`None` if never). A
-    /// session with no user content never asks; otherwise any difference
-    /// from the saved fingerprint, or no saved fingerprint, counts as unsaved.
-    pub fn has_unsaved_changes(&self, saved: Option<u64>) -> bool {
-        match saved {
-            None => self.has_user_content(),
-            Some(saved) => self.content_fingerprint() != Some(saved),
-        }
-    }
 }
 
 /// Independent of the application version. Optional additions keep this version;
@@ -338,7 +300,7 @@ pub fn save(path: &Path, project: &ProjectFile) -> Result<(), String> {
 
 /// Serialize a project and return the metadata header written to disk.
 ///
-/// Paths mode records linked inputs and allows unavailable sources. Embedded
+/// Paths mode links spectra and embeds available FEFF inputs. Embedded
 /// mode reads every required input, preserves its original bytes, and fails if
 /// a required source cannot be read. References are made relative to the new
 /// project directory. Completed conversations are pruned to the selected limit
@@ -362,44 +324,55 @@ pub fn save_with_storage(
     let mut prepared = storage::prepare(project, path, mode)?;
     prepared.assistant.prune_for_save();
     retain_portable_fit_results(&mut prepared);
-    // Measurement history already has lossless dictionary encoding. Keep it
-    // out of the generic compactor's Value/validation copies: a 100k-frame run
-    // otherwise expands into several simultaneous JSON object trees.
-    let measurements = std::mem::take(&mut prepared.series_measurements);
-    let mut value = serde_json::to_value(&prepared).map_err(|e| e.to_string())?;
-    value["version"] = PROJECT_VERSION.into();
-    let mut json = compact::encode(value)?;
-    if !measurements.live_sessions.is_empty()
-        || !measurements.series.is_empty()
-        || !measurements.runs.is_empty()
-        || !measurements.presets.is_empty()
-        || !measurements.recipes.is_empty()
-    {
-        json.pop(); // The generic compactor always produces one JSON object.
-        json.extend_from_slice(b",\"series_measurements\":");
-        serde_json::to_writer(&mut json, &measurements).map_err(|e| e.to_string())?;
-        json.push(b'}');
-    }
-    if json.len() as u64 > storage::MAX_PROJECT_BYTES {
-        return Err(
-            "Project exceeds the 512 MiB file limit; use paths or a smaller selection.".into(),
-        );
-    }
-    // Complete serialization/validation before touching either the old project
-    // or its backup. A future-format file must never be downgraded in place.
-    match std::fs::read(path) {
-        Ok(previous) => {
-            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&previous) {
-                version(&value)?;
-            }
-            let mut backup = path.as_os_str().to_os_string();
-            backup.push(".bak");
-            atomic_write(Path::new(&backup), &previous)?;
+    // Keep large, already encoded records out of the compactor's redundant
+    // JSON trees. Stream them into the same temporary file as the metadata.
+    let embedded = std::mem::take(&mut prepared.embedded);
+    let mut measurements = std::mem::take(&mut prepared.series_measurements);
+    let embedded_size: u64 = embedded.values().map(|v| v.len() as u64).sum();
+    frozen::pack(
+        &mut measurements,
+        storage::MAX_PROJECT_BYTES - embedded_size,
+    )?;
+    let mut json = compact::encode(serde_json::to_value(&prepared).map_err(|e| e.to_string())?)?;
+    json.pop(); // The compact metadata is a nonempty object ending in '}'.
+    replace_with(path, |file| {
+        let mut writer = LimitedWriter {
+            inner: std::io::BufWriter::new(file),
+            remaining: storage::MAX_PROJECT_BYTES,
+        };
+        writer.write_all(&json)?;
+        if !embedded.is_empty() {
+            writer.write_all(br#","embedded":"#)?;
+            serde_json::to_writer(&mut writer, &embedded)?;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e.to_string()),
-    }
-    atomic_write(path, &json)?;
+        if !measurements.fit_runs.is_empty()
+            || !measurements.live_sessions.is_empty()
+            || !measurements.series.is_empty()
+            || !measurements.runs.is_empty()
+            || !measurements.presets.is_empty()
+            || !measurements.recipes.is_empty()
+        {
+            writer.write_all(br#","series_measurements":"#)?;
+            serde_json::to_writer(&mut writer, &measurements)?;
+        }
+        writer.write_all(b"}")?;
+        writer.flush()?;
+        // Complete serialization before touching either the old project or
+        // its backup. Never overwrite a newer project format.
+        match std::fs::read(path) {
+            Ok(previous) => {
+                if let Ok(fields) = serde_json::from_slice::<Fields>(&previous) {
+                    read_version(&fields).map_err(std::io::Error::other)?;
+                }
+                let mut backup = path.as_os_str().to_os_string();
+                backup.push(".bak");
+                atomic_write(Path::new(&backup), &previous).map_err(std::io::Error::other)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    })?;
     Ok(prepared.header.unwrap())
 }
 
@@ -483,23 +456,31 @@ fn check_version(version: u32) -> Result<(), String> {
     }
     Ok(())
 }
-fn version(value: &serde_json::Value) -> Result<u32, String> {
-    if !value.is_object() {
-        return Err("A project must be a JSON object.".into());
-    }
-    let v = match value.get("version") {
-        None => return Err("Project format version is missing.".into()),
-        Some(v) => v
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or("Project version must be a nonnegative integer.")?,
-    };
-    check_version(v)?;
-    Ok(v)
+// Borrow the top-level JSON slices so hundreds of thousands of rows can
+// deserialize directly into their final types, without an intermediate DOM.
+type Fields<'a> = std::collections::BTreeMap<String, &'a serde_json::value::RawValue>;
+
+fn read_version(fields: &Fields<'_>) -> Result<(), String> {
+    let version = fields
+        .get("version")
+        .ok_or("Project format version is missing.")?;
+    let version = serde_json::from_str(version.get())
+        .map_err(|_| "Project version must be a nonnegative integer.")?;
+    check_version(version)
 }
+
 fn parse(json: &str) -> Result<ProjectFile, String> {
-    let mut value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    version(&value)?;
+    let mut fields: Fields = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    read_version(&fields)?;
+    let measurements = fields.remove("series_measurements");
+    let embedded = fields.remove("embedded");
+    let mut value = serde_json::Value::Object(
+        fields
+            .into_iter()
+            .map(|(key, raw)| serde_json::from_str(raw.get()).map(|value| (key, value)))
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?,
+    );
     if let Some(groups) = value.get_mut("derived").and_then(|v| v.as_array_mut()) {
         for group in groups {
             if !group.is_object() {
@@ -522,6 +503,13 @@ fn parse(json: &str) -> Result<ProjectFile, String> {
         }
     }
     let mut project: ProjectFile = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    if let Some(raw) = measurements {
+        project.series_measurements = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+        frozen::unpack(&mut project.series_measurements)?;
+    }
+    if let Some(raw) = embedded {
+        project.embedded = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+    }
     let mut ids = std::collections::BTreeSet::new();
     for group in &project.derived {
         if group.id != 0
@@ -543,6 +531,29 @@ fn parse(json: &str) -> Result<ProjectFile, String> {
     }
     project.version = PROJECT_VERSION;
     Ok(project)
+}
+
+const SIZE_ERROR: &str =
+    "Project exceeds the 512 MiB file limit; use paths or a smaller selection.";
+
+struct LimitedWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(SIZE_ERROR));
+        }
+        let written = self.inner.write(buf)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {

@@ -21,10 +21,13 @@ from typing import Any, TypedDict
 
 import tomllib
 
-COMMIT = "91b23364309c3daca871b748ae45bf2426c60b8e"
-REPOSITORY = "https://github.com/Ameyanagi/refeff"
-TARGET = "wasm32-wasip1"
 WEBSITE = Path(__file__).resolve().parents[1]
+RELEASE = json.loads((WEBSITE / "src/data/refeff-release.json").read_text())
+COMMIT = RELEASE["sourceCommit"]
+VERSION = RELEASE["version"]
+CLI_VERSION = RELEASE["cliVersion"]
+TARGET = RELEASE["target"]
+REPOSITORY = "https://github.com/Ameyanagi/refeff"
 TREE_COMMAND = [
     "cargo",
     "tree",
@@ -157,10 +160,25 @@ def registry_files(package: dict, lock: dict) -> tuple[dict[str, bytes], str]:
     return files, expected
 
 
-def generate(repository: Path, output: Path, check: bool) -> None:
+def generate(
+    repository: Path, output: Path, check: bool, supplements_from: Path
+) -> None:
     texts: dict[str, bytes] = {}
     uses: dict[str, list[str]] = {}
     packages = []
+    # Reuse exact supplemental texts across releases when the crate VCS URL
+    # and pinned digest still match. The retained inventory is only a cache.
+    supplements: dict[str, bytes] = {}
+    inventory_path = supplements_from / "rust-dependencies.json"
+    if inventory_path.exists():
+        cached_bundle = (supplements_from / "RUST-NOTICES.txt").read_bytes()
+        for package in json.loads(inventory_path.read_bytes())["packages"]:
+            for record in package["files"]:
+                if record["sourceKind"] == "crate-vcs-root":
+                    start = record["bundleByteOffset"]
+                    supplements[record["sourceUrl"]] = cached_bundle[
+                        start : start + record["bytes"]
+                    ]
     with tempfile.TemporaryDirectory(prefix="rexafs-refeff-notices-") as temporary:
         source = Path(temporary).resolve()
         archive_bytes = command(["git", "archive", COMMIT], repository)
@@ -183,6 +201,10 @@ def generate(repository: Path, output: Path, check: bool) -> None:
             if match is None:
                 raise ValueError(f"Unexpected Cargo tree output: {line}")
             selected.add(match.groups())
+        if not {("refeff", VERSION), ("refeff-cli", CLI_VERSION)} <= selected:
+            raise ValueError(
+                "Pinned ReFEFF versions do not match the Cargo dependency graph"
+            )
         lock_bytes = (source / "Cargo.lock").read_bytes()
         lock_packages = tomllib.loads(lock_bytes.decode())["package"]
         matches = [
@@ -292,8 +314,12 @@ def generate(repository: Path, output: Path, check: bool) -> None:
                     raise ValueError(
                         f"Supplement does not match the crate VCS commit: {name}"
                     )
-                with urllib.request.urlopen(supplement["url"], timeout=60) as response:
-                    data = response.read()
+                if supplement["url"] not in supplements:
+                    with urllib.request.urlopen(
+                        supplement["url"], timeout=60
+                    ) as response:
+                        supplements[supplement["url"]] = response.read()
+                data = supplements[supplement["url"]]
                 if sha256(data) != supplement["sha256"]:
                     raise ValueError(f"Supplemental license checksum mismatch: {name}")
                 retain(
@@ -308,9 +334,9 @@ def generate(repository: Path, output: Path, check: bool) -> None:
 
     bundle = bytearray(
         (
-            "ReFEFF 0.4.0 WASI: Rust dependency license texts\n"
+            f"ReFEFF {VERSION} WASI: Rust dependency license texts\n"
             f"Source: {REPOSITORY}/tree/{COMMIT}\n"
-            f"Target: {TARGET}; root package: refeff-cli 0.3.0.\n\n"
+            f"Target: {TARGET}; root package: refeff-cli {CLI_VERSION}.\n\n"
             "This bundle retains exact license, COPYING and NOTICE file bytes for the\n"
             "selected Cargo normal/build graph, including procedural macros and build\n"
             "dependencies. It is a conservative attribution inventory, not a claim\n"
@@ -339,12 +365,12 @@ def generate(repository: Path, output: Path, check: bool) -> None:
     inventory = {
         "schemaVersion": 1,
         "generator": "website/scripts/generate-refeff-notices.py",
-        "refeffVersion": "0.4.0",
+        "refeffVersion": VERSION,
         "sourceRepository": REPOSITORY,
         "sourceCommit": COMMIT,
         "sourceFilesSha256": source_hashes,
         "target": TARGET,
-        "rootPackage": "refeff-cli@0.3.0",
+        "rootPackage": f"refeff-cli@{CLI_VERSION}",
         "selectionCommand": TREE_COMMAND,
         "metadataCommand": METADATA_COMMAND,
         "scope": "Selected Cargo normal/build graph; conservative with respect to final linked bytes. Dev-only dependencies and Rust toolchain/WASI libc components are excluded.",
@@ -390,7 +416,14 @@ if __name__ == "__main__":
         type=Path,
         help="Local ReFEFF Git repository containing the pinned commit; read only.",
     )
-    parser.add_argument("--output", type=Path, default=WEBSITE / "vendor/refeff-0.4.0")
+    parser.add_argument(
+        "--output", type=Path, default=WEBSITE / f"vendor/refeff-{VERSION}"
+    )
+    parser.add_argument(
+        "--supplements-from",
+        type=Path,
+        help="Reuse pinned supplemental licenses from a retained notice directory (default: output).",
+    )
     parser.add_argument(
         "--check",
         action="store_true",
@@ -401,4 +434,5 @@ if __name__ == "__main__":
         arguments.refeff_repository.resolve(),
         arguments.output.resolve(),
         arguments.check,
+        (arguments.supplements_from or arguments.output).resolve(),
     )

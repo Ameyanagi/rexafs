@@ -1,5 +1,79 @@
 # Rust dependency update record
 
+The workspace and release CI use [Rust 1.98.1](../rust-toolchain.toml).
+The December 27, 2026 refresh used Cargo's Rust-compatible resolution and
+retained the shared Zed revision. See the [manifest](../Cargo.toml) and
+[lockfile](../Cargo.lock) for package requirements and resolved versions.
+
+## ReFEFF update on 28 December 2026
+
+The native `refeff-runner` feature uses the published
+[ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
+library with the `exafs` feature and 0.5.0 component crates. On Apple Silicon,
+[ReFEFF's linear algebra library](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-linalg/Cargo.toml#L29-L34)
+links Apple Accelerate. The optional ReFEFF GPU solver stays disabled.
+The [browser integration](webassembly.md#refeff-060-integration) verifies the
+separate 0.6.0 WebAssembly archive. [Gradient fitting](rmc-gradient.md) uses
+the 0.6.0 native API and is available in Rust and the desktop application.
+
+When updating the native pin, keep [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)
+and the [benchmark component version](../crates/rexafs/examples/rmc_benchmark.rs)
+in sync with Cargo. Run `python scripts/check-release-version.py` to check
+that the core crate inherits the exact workspace pin, the labels match and
+the lockfile contains one version of each of the five ReFEFF packages.
+Rust CI and the release-version pre-commit hook run the same check.
+Supplying a release tag also checks that Cargo resolved all five packages
+from crates.io. Local overrides remain available for untagged experiments.
+Check [saved fit compatibility](rmc-desktop-workflow.md#opening-an-older-checkpoint)
+before changing calculator identities.
+
+The exact `=0.6.0` requirement selects the public Rust package. Its
+[manifest](https://docs.rs/crate/refeff/0.6.0/source/Cargo.toml) allows
+compatible updates of the component crates. An application that embeds
+rexafs resolves those dependencies in its own lockfile. Keep that file
+and build with `cargo build --locked` to repeat the resolution. A direct
+dependency that requires a different 0.6.x release can conflict with the
+exact pin. Review and update the requirements together in that case.
+
+## Compatibility constraints
+
+| Dependency | Selected line | Reason |
+|---|---|---|
+| nalgebra | 0.34.2 | Levenberg–Marquardt 0.15 exposes nalgebra 0.34 types. |
+| nalgebra-apex | 0.35.0 | Apex Solver 1.7 exposes nalgebra 0.35 types. The [solver adapter](../crates/rexafs/src/xafs/fitting/solver.rs) keeps these types separate. |
+| approx | 0.5.1 | The matrix and array implementations in nalgebra 0.34 and ndarray 0.17 use the 0.5 traits. |
+| rusqlite | 0.44 | The active Apex IO 0.7 features no longer require a second SQLite binding. The core and desktop use the same bundled SQLite library. |
+| faer | 0.24 | Matches the Apex Solver factor and Jacobian interface. |
+| GPUI and gpui_platform | Shared Zed revision 3060e417 | The desktop uses the matching platform entry point and macOS font-kit feature. |
+| ruviz and ruviz-gpui | 0.15.2 | The 0.16 GPUI adapter requires GPUI 0.3 and Rust 1.100. |
+| hdf5-pure | 0.47.0 | Version 0.48 exposes large detector arrays in mixed BLISS groups and changes partial-read warnings. The BM16 file exceeds the 256 MiB decoded-data budget with that version. |
+| walkdir | 3.0 | Version 3.1 requires libc 0.2.190 or later. The 0.15 GPUI adapter requires an earlier libc. |
+| windows | 0.62 | AccessKit's Windows adapter exposes window handles from this version. |
+| time | 0.3.55 | The [desktop timestamp adapter](../crates/rexafs-gui/src/timestamp.rs) preserves UTC text, fractional precision and offset-aware input when replacing direct chrono use. |
+| zbus | 5.19.0 with a local patch | The Linux desktop stack still requires 5.x. The [backport record](../vendor/zbus/SECURITY-PROVENANCE.md) documents the upstream D-Bus header fix, tests and removal criteria. The [Python source archive](../scripts/build-python-sdist.py) omits this desktop-only patch. |
+
+On Apple Silicon, the [Cargo configuration](../.cargo/config.toml) selects
+Apple Clang for aws-lc-sys. This native dependency of ureq requires the Apple
+SDK and the ARM features provided by the platform compiler. The setting is
+scoped to this package and target so the Fortran compiler remains independent.
+
+The [Python bindings](../py-rexafs/Cargo.toml) use PyO3 and rust-numpy 0.30.
+The [Python runtime lock](../uv.lock) selects NumPy by interpreter version.
+The [fixture generator](../crates/rexafs/tests/pythonscript/uv.lock) has a
+separate environment. Updating its packages leaves the recorded measurements,
+reference arrays and historical benchmark versions unchanged.
+
+The [release workflow](../.github/workflows/release-build.yml) uses maturin
+1.17.1 for wheels and source archives. The [macOS installer](../scripts/macos_installer.py)
+uses [dmgbuild 2.0](../scripts/macos-installer-requirements.txt) with the default
+compression level for UDZO images. The tool no longer accepts a custom level.
+
+The [website](../website/package.json) uses Astro 7.5 and requires Node 22.23.4
+or newer. Its checker accepts TypeScript 5 or 6. The [JavaScript package](../js-rexafs/package.json)
+tests TypeScript 7 declarations alongside the TypeScript 6 editor API.
+The website and npm workflows use wasm-pack 0.15.2 and resolve the matching
+wasm-bindgen CLI from the workspace lockfile.
+
 ## Post-0.2.12 source update — 21 September 2026
 
 The dependency PR review combines `rand 0.10.2` and `rand_chacha 0.10.0`.
@@ -41,19 +115,6 @@ updated across the Rust workspace, including the Python and Wasm binding crates.
 The workspace lockfile records the resulting transitive versions. Unused
 `serde_arrow` was removed instead of retaining an unused Arrow dependency tree.
 
-## Compatibility constraints
-
-| Dependency | Selected line | Reason |
-|---|---|---|
-| nalgebra | 0.34.2 | Latest Levenberg–Marquardt 0.15 exposes nalgebra 0.34 types; nalgebra 0.35 is not interchangeable at that trait boundary |
-| nalgebra-apex | 0.33.3 | Latest apex-solver 1.4 exposes nalgebra 0.33 types; the solver adapter keeps this separate |
-| rusqlite | 0.31 | apex-io 0.3 links SQLite through this version; Cargo rejects a second libsqlite3-sys `links = sqlite3` version |
-| faer | 0.24 | Matches the latest apex-solver factor/Jacobian interface |
-| GPUI / gpui_platform | Existing shared git revision | Latest registry GPUI remains 0.2.2; the desktop needs the matching platform entry point and macOS font-kit feature |
-
-Other direct dependencies use the newest compatible resolution of the updated
-requirements. This does not force every transitive crate to its newest major:
-upstream public types, feature contracts and native-link constraints still apply.
 
 ## Published XrayDB dependency
 

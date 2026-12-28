@@ -21,8 +21,12 @@ test('browser workspace processes the real Cu fixture, exports Node-equivalent d
   page.on('pageerror', error => errors.push(error.message));
   page.on('request', request => { if (request.method() !== 'GET') uploads.push(request.url()); });
   await page.goto(base + '/app/');
+  await expect(page.locator('#data-mapping')).toBeHidden();
   await page.locator('#load-example').click();
   await expect(page.locator('#process')).toBeEnabled();
+  await expect(page.locator('#source-name')).toHaveText('cu_150k.xmu');
+  await expect(page.locator('#source-details')).toHaveText('text · 1 scan · 618 points');
+  await expect(page.locator('#source-file')).toBeHidden();
   await page.locator('#process').click();
   await expect(page.locator('#analysis-status')).toHaveText('Processed cu_150k.xmu.');
   await expect(page.locator('#result-e0')).toHaveText(`E₀ ${reference.e0.toFixed(2)} eV`);
@@ -68,15 +72,26 @@ test('browser workspace processes the real Cu fixture, exports Node-equivalent d
 test('browser import respects transmission columns and keV, then reports invalid input and recovers', async ({ page }) => {
   await page.goto(base + '/app/');
   const transmission = '# energy_keV,I0,It\n' + rows.map(row => `${row[0] / 1000},10,${10 * Math.exp(-row[1])}`).join('\n');
-  await page.locator('#source-file').setInputFiles({ name: 'transmission.csv', mimeType: 'text/csv', buffer: Buffer.from(transmission) });
-  await expect(page.locator('#source-details')).toContainText('text · 1 scans');
+  const chooser = page.waitForEvent('filechooser');
+  await page.getByRole('button', { name: 'Open data file…' }).press('Enter');
+  await (await chooser).setFiles({ name: 'transmission.csv', mimeType: 'text/csv', buffer: Buffer.from(transmission) });
+  await expect(page.locator('#source-name')).toHaveText('transmission.csv');
+  await expect(page.locator('#source-file')).toHaveValue('');
+  await expect(page.locator('#source-details')).toContainText('text · 1 scan ·');
   await expect(page.locator('#process')).toBeEnabled();
   await expect(page.locator('#custom-mapping')).not.toHaveAttribute('open', '');
   await page.locator('#custom-mapping summary').click();
+  await page.locator('#signal-quantity').selectOption('ratio');
+  await expect(page.locator('#signal-column')).toBeHidden();
+  await expect(page.locator('#process')).toBeDisabled();
+  await expect(page.locator('#mapping-summary')).toContainText('Select one or more detector columns');
+  await page.locator('#detector-columns').selectOption('2');
+  await expect(page.locator('#process')).toBeEnabled();
   await page.locator('#signal-quantity').selectOption('transmission');
   await page.locator('#energy-unit').selectOption('keV');
   await expect(page.locator('#reference-column')).toHaveValue('1');
   await expect(page.locator('#signal-column')).toHaveValue('2');
+  await expect(page.locator('#mapping-summary')).toContainText('ln(I₀ / Iₜ) from columns 2 and 3');
   await page.locator('#process').click();
   await expect(page.locator('#analysis-status')).toHaveText('Processed transmission.csv.');
   await expect(page.locator('#result-e0')).toHaveText(`E₀ ${reference.e0.toFixed(2)} eV`);
@@ -145,18 +160,24 @@ test('shared reader exposes XTUNES project records and HDF5 detector shapes',asy
   await expect(page.locator('#analysis-status')).toHaveText('Processed mixed.xtsp.');
   const h5=new URL('../../../crates/rexafs/tests/fixtures/xas/samples/max-iv/balder-unconfirmed/parseq-xas/scan-24212_eiger_streaming.h5',import.meta.url);
   await page.locator('#source-file').setInputFiles({name:'detector.h5',mimeType:'application/octet-stream',buffer:readFileSync(h5)});
-  await expect(page.locator('#source-details')).toContainText('hdf5 · 0 scans');
+  await expect(page.locator('#source-details')).toHaveText(/hdf5 · \d+ datasets?/);
   await expect(page.locator('#process')).toBeDisabled();
-  await expect(page.locator('#dataset-review')).toBeVisible();
+  await expect(page.locator('#source-scan')).toBeHidden();
+  await expect(page.locator('#custom-mapping')).toBeHidden();
+  await expect(page.locator('#dataset-review')).toHaveAttribute('open', '');
+  await expect(page.locator('#dataset-paths')).toBeVisible();
+  await expect(page.locator('#use-datasets')).toBeDisabled();
   expect(await page.locator('#dataset-paths option').count()).toBeGreaterThan(0);
 });
 
-test('generic HDF5 review validates shapes and builds a manually selected scan',async({page})=>{
+test('generic HDF5 review validates shapes and builds a manually selected scan',async({page},testInfo)=>{
   await page.goto(base+'/app/');
   const file=new URL('../../../crates/rexafs/tests/fixtures/xas/samples/max-iv/balder-unconfirmed/parseq-xas/20230318.h5',import.meta.url);
   await page.locator('#source-file').setInputFiles({name:'channels.h5',mimeType:'application/octet-stream',buffer:readFileSync(file)});
-  await expect(page.locator('#source-details')).toContainText('hdf5');
+  await expect(page.locator('#source-details')).toContainText('hdf5 · 4 scans');
   await page.locator('#dataset-review summary').click();
+  await expect(page.locator('#dataset-paths')).toBeVisible();
+  await expect(page.locator('#use-datasets')).toBeDisabled();
   await page.locator('#dataset-paths').selectOption(['/entry24212/measurement/mono1_energy_acs','/entry24213/measurement/albaem-01_ch1']);
   await page.locator('#use-datasets').click();
   await expect(page.locator('#analysis-error')).toContainText('matching');
@@ -168,6 +189,32 @@ test('generic HDF5 review validates shapes and builds a manually selected scan',
   await page.locator('#signal-column').selectOption('0');
   await expect(page.locator('#analysis-error')).toBeHidden();
   await expect(page.locator('#process')).toBeEnabled();
+  await expect(page.locator('#source-details')).toContainText('hdf5 · 5 scans');
+  await page.locator('#dataset-review summary').click();
+  await page.locator('#dataset-paths').selectOption(['/entry24212/measurement/mono1_energy_acs','/entry24213/measurement/albaem-01_ch1']);
+  await expect(page.locator('#process')).toBeDisabled();
+  await page.locator('#use-datasets').click();
+  await expect(page.locator('#analysis-error')).toContainText('matching');
+  await expect(page.locator('#process')).toBeDisabled();
+  await page.getByRole('button', { name: 'Restore selection' }).click();
+  await expect(page.locator('#process')).toBeEnabled();
+  await expect(page.locator('#analysis-error')).toBeHidden();
+  await expect(page.locator('#dataset-paths option:checked')).toHaveCount(2);
+  await page.setViewportSize({width: 390, height: 844});
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.locator('#process').click();
+  await expect(page.locator('#analysis-status')).toHaveText('Processed channels.h5.');
+  await expect(page.locator('#result-count')).toHaveText('601 samples');
+  expect(await page.locator('.skip').evaluate(link => link.getBoundingClientRect().bottom)).toBeLessThanOrEqual(0);
+  await page.evaluate(() => new Promise<void>(resolve => { window.scrollTo(0, 0); requestAnimationFrame(() => resolve()); }));
+  await page.screenshot({path: testInfo.outputPath('dataset-selection.png'), fullPage: true});
+  const download = page.waitForEvent('download');
+  await page.locator('#export-provenance').click();
+  const record = JSON.parse(readFileSync((await (await download).path())!, 'utf8'));
+  expect(record.input.selection.datasetPaths).toEqual([
+    '/entry24212/measurement/albaem-01_ch1', '/entry24212/measurement/mono1_energy_acs',
+  ]);
+  expect(record.input.selection.mapping).toMatchObject({energy_column: 1, signal: {kind: 'direct', column: 0}});
 });
 
 test('reference and multisample imports preserve selected energy and detector conversions', async ({ page }) => {

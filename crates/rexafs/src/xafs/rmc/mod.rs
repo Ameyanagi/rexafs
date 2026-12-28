@@ -19,7 +19,11 @@
 //! `refeff-runner` for `RefeffCalculator`. Finite clusters and explicit periodic
 //! cells are supported. `PreparedRefeffCalculator` adds an immutable path catalogue,
 //! bounded batches and exact affected-path caching by default. Use
-//! `AccelerationSettings::default()` for this recommended mode. Frozen/adaptive
+//! `AccelerationSettings::default()` for this recommended mode. For a fast,
+//! optional coordinate fit before any Monte Carlo attempts, call
+//! `RmcSession::initialize_gradient` with [`GradientSettings::default()`].
+//! It uses a radial single-scattering approximation for proposals and requires
+//! a lower full prepared score before changing the state. Frozen/adaptive
 //! representative bases are experimental, disabled by default, and require
 //! explicit opt-in. The experimental `AdaptiveBasisController` schedules exact
 //! audits and transactional stage changes; independent accuracy and end-to-end
@@ -66,6 +70,7 @@ mod moments;
 mod objective;
 mod options;
 mod paths;
+mod phase_probability;
 #[cfg(feature = "refeff-runner")]
 mod prepared;
 mod proposals;
@@ -94,6 +99,7 @@ pub use moments::*;
 pub use objective::{transform_path_fourier, transform_spectrum_fourier, Objective};
 pub use options::RefeffOptions;
 pub use paths::*;
+pub use phase_probability::*;
 #[cfg(feature = "refeff-runner")]
 pub use prepared::*;
 pub use proposals::*;
@@ -106,6 +112,14 @@ pub use workflows::*;
 
 use crate::structure::Edge;
 use serde::{Deserialize, Serialize};
+
+/// Version of the ReFEFF library pinned for native scattering calculations.
+///
+/// Available with `refeff-runner`. RMC records this version in calculator
+/// identities because a change in the potentials can change move acceptance.
+/// Continue an existing checkpoint with the same build that created it.
+#[cfg(feature = "refeff-runner")]
+pub const REFEFF_VERSION: &str = "0.6.0";
 
 /// Validation or calculation failure. Calculator failures abort the run instead
 /// of being counted as rejected moves, which would bias the proposal process.

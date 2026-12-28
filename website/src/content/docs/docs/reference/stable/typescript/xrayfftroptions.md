@@ -36,6 +36,8 @@ Low-R window parameter. Default: 1.0; undefined restores this default. For taper
 controls transition geometry in angstroms. KaiserBessel also uses this numeric value as a
 dimensionless shape parameter; different windows do not have equivalent shape for the same
 dr.
+From rexafs 0.2.18, zero dr with KaiserBessel selects a
+rectangular window including both limits. Omit dr2 or set it to zero.
 
 ## dr2
 

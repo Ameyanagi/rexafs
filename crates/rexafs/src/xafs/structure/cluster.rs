@@ -304,11 +304,33 @@ pub fn build_cluster(
     }
 
     let lattice = &structure.lattice;
+    let center_frac = structure.sites[absorber_site].frac;
     let center = structure.cart(absorber_site);
     let r2 = opts.radius * opts.radius;
-    let ranges: Vec<i32> = (0..3)
-        .map(|i| (opts.radius / lattice.interplanar_spacing(i)).ceil() as i32 + 1)
-        .collect();
+    let fractional_radii: [f64; 3] =
+        std::array::from_fn(|i| opts.radius / lattice.interplanar_spacing(i));
+    let ranges = fractional_radii.map(|r| r.ceil() as i32 + 1);
+
+    // Each fractional displacement times its plane spacing is a projection
+    // of the Cartesian displacement, even in a skew cell. Below half a
+    // spacing on all axes, only the componentwise rounded image can fit.
+    // For wrapped sites the original shifts are then at most two cells.
+    // Allow for rounding in those Cartesian sums and in the plane spacings.
+    // The determinant error scales with the cube of the largest entry, so
+    // the fractional margin grows for nearly dependent lattice vectors.
+    let scale = lattice
+        .matrix
+        .iter()
+        .flatten()
+        .fold(opts.radius, |s, x| s.max(x.abs()));
+    let volume = lattice.volume();
+    let margin = 1024.0 * f64::EPSILON * scale.powi(3) / volume;
+    let single_image = volume.is_finite()
+        && fractional_radii.iter().all(|&r| r + margin < 0.5)
+        && structure
+            .sites
+            .iter()
+            .all(|site| site.frac.iter().all(|x| (0.0..=1.0).contains(x)));
 
     let mut atoms: Vec<ClusterAtom> = Vec::new();
     for (si, site) in structure.sites.iter().enumerate() {
@@ -317,9 +339,15 @@ pub fn build_cluster(
             OccupancyPolicy::Random { .. } => None,
         };
         let base = lattice.to_cart(site.frac);
-        for na in -ranges[0]..=ranges[0] {
-            for nb in -ranges[1]..=ranges[1] {
-                for nc in -ranges[2]..=ranges[2] {
+        let (lower, upper) = if single_image {
+            let image = std::array::from_fn(|i| (center_frac[i] - site.frac[i]).round() as i32);
+            (image, image)
+        } else {
+            (ranges.map(|r| -r), ranges)
+        };
+        for na in lower[0]..=upper[0] {
+            for nb in lower[1]..=upper[1] {
+                for nc in lower[2]..=upper[2] {
                     let shift = lattice.to_cart([na as f64, nb as f64, nc as f64]);
                     let cart = [
                         base[0] + shift[0] - center[0],
@@ -445,4 +473,105 @@ pub fn build_cluster(
             .clone()
             .or_else(|| structure.space_group.number.map(|n| format!("#{n}"))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xafs::structure::{Lattice, Site};
+
+    // Repeat the original full image search for every absorber. These cells
+    // have distinct sites, so the absorber is the only atom at zero distance.
+    fn check_images(lattice: Lattice, positions: &[[f64; 3]], radius: f64) {
+        let sites = positions
+            .iter()
+            .map(|&p| Site::new("Cu", "Cu", p))
+            .collect();
+        let structure = Structure::new("Cu", lattice, sites);
+        let lattice = &structure.lattice;
+        let [a, b, c] =
+            [0, 1, 2].map(|i| (radius / lattice.interplanar_spacing(i)).ceil() as i32 + 1);
+        for absorber in 0..positions.len() {
+            let center = structure.cart(absorber);
+            let mut expected = Vec::new();
+            for (si, &frac) in positions.iter().enumerate() {
+                let base = lattice.to_cart(frac);
+                for x in -a..=a {
+                    for y in -b..=b {
+                        for z in -c..=c {
+                            let shift = lattice.to_cart([x, y, z].map(f64::from));
+                            let cart: [f64; 3] =
+                                std::array::from_fn(|i| base[i] + shift[i] - center[i]);
+                            let d2 = cart[0] * cart[0] + cart[1] * cart[1] + cart[2] * cart[2];
+                            if d2 <= radius * radius {
+                                expected.push((
+                                    d2.sqrt().to_bits(),
+                                    si,
+                                    [x, y, z],
+                                    cart.map(f64::to_bits),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            expected.sort_unstable();
+            let cluster = build_cluster(
+                &structure,
+                &AbsorberSelection::SiteIndex(absorber),
+                &ClusterOptions {
+                    radius,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let actual: Vec<_> = cluster
+                .atoms
+                .iter()
+                .map(|a| {
+                    (
+                        a.distance.to_bits(),
+                        a.site_index,
+                        a.image,
+                        a.cart.map(f64::to_bits),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "absorber {absorber}, radius {radius}");
+        }
+    }
+
+    #[test]
+    fn wrapped_supercells_match_full_image_search() {
+        let positions = [
+            [0.98, 0.031, 0.89],
+            [0.05, 0.95, 0.04],
+            [0.48, 0.031, 0.89],
+            [1.0, 0.125, 0.125],
+            [0.0, 0.25, 0.25],
+        ];
+        check_images(Lattice::cubic(14.46152).unwrap(), &positions, 6.0);
+        let skew = Lattice::from_matrix([[16., 0., 0.], [5., 15., 0.], [-2., 2., 16.]]).unwrap();
+        check_images(skew, &positions, 6.0);
+    }
+
+    #[test]
+    fn short_plane_spacing_preserves_noncentral_skew_image() {
+        // Rounding the half-cell offset on the first axis would discard
+        // the unshifted displacement [4, -4, 0] Å inside the sphere.
+        let cell = Lattice::from_matrix([[16., 0., 0.], [16., 16., 0.], [0., 0., 16.]]).unwrap();
+        check_images(cell, &[[0., 0.25, 0.], [0.5, 0., 0.]], 6.);
+    }
+
+    #[test]
+    fn inclusive_cutoffs_and_unwrapped_sites_match_full_image_search() {
+        let cell = Lattice::from_matrix([[16., 0., 0.], [0., 16., 0.], [0., 0., 16.]]).unwrap();
+        let positions = [[0.; 3], [0.375, 0., 0.], [0.5, 0., 0.]];
+        for radius in [6., 8_f64.next_down(), 8., 8_f64.next_up()] {
+            check_images(cell.clone(), &positions, radius);
+        }
+        // Preserve the original finite image range even for sites several
+        // cells outside it. Recentering would silently add the last site.
+        check_images(cell, &[[0.; 3], [-1.875, 0., 0.], [3.25, 0., 0.]], 6.);
+    }
 }

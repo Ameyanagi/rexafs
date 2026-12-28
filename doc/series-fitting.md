@@ -6,6 +6,12 @@ select a reviewed single-spectrum fit, and choose **Fit all frames**. The
 with a parameter trend. Frame navigation also changes the numerical readout.
 The fit runs in the background when another stage or window is selected.
 
+Since 0.2.18, a progress bar tracks completed frames, including unsuccessful
+attempts. Once the run ends, **Next issue** jumps to the next missing, failed
+or unconverged fit and wraps to the first issue. The button shows the target
+frame number and disappears when no other issue remains. Inspect the selected
+frame for details. Frames skipped by **Stop** are excluded from this review.
+
 The saved model supplies enabled FEFF scattering paths, expressions, bounds,
 starting values, fit ranges, and weighting. Every frame starts from the same
 recorded initial values; results from the preceding frame do not become the
@@ -15,18 +21,35 @@ review a new single-spectrum fit in Fit, then select it for a new series run.
 **Each spectrum** is the recommended processing choice. It uses each group's
 effective processing settings. **Copy selected settings** copies the selected
 spectrum's processing to every frame while preserving each frame's import
-mapping. Normalization and background removal run as needed. A model configured
-to follow the processing k-weight still follows the effective settings of each
-frame; choose explicit fit weights in the model if all frames must use the
-same weights.
+mapping. Normalization and background removal run as needed.
+
+When the model follows processing, the fit uses the effective k-weight of each
+frame. The dimensionless weight is the exponent applied to the photoelectron
+wave number k (Å⁻¹) when weighting the oscillatory signal χ(k). A missing
+weight defaults to 2. For example, frames with weights 1 and 3 keep those
+weights under **Each spectrum**. Copying settings from the second frame gives
+both a weight of 3. Live preview and Live fits follow the same rule using
+the session settings. Explicit fit weights, including simultaneous weights,
+stay fixed across frames. Each retained result records the weights actually
+used. See [fitting statistics](fitting-statistics.md) for how weighting affects
+residuals.
 
 All frames in the selected series are included, independently of the sampled
 overview. Membership, ordering, coordinates, source revisions, processing,
 and FEFF file bytes are frozen for the run. A source that changes after the
 revision check fails explicitly. Missing or failed frames keep their place.
-Stop takes effect between fits, retaining completed results. A new run retains
-the previous run. Reopening a project never starts unfinished fits automatically.
-New incoming Live scans require a new Series run; Live's separately configured
+Series parses the frozen FEFF files once per run and fits up to two frames at
+a time. Results appear in series order. **Stop** lets the current fits finish
+and retains completed results. A new run retains the previous run. Reopening
+a project never starts unfinished fits automatically.
+
+If setup fails, the run retains the error. For a missing FEFF file, restore
+the file at the displayed path or choose **Review model…** to update the
+model in Fit. Run and review the revised fit before selecting it in Series.
+For a storage error, check that the displayed directory is writable, then
+choose **Set up fits…** to start another run.
+
+Incoming Live scans require a new Series run. Live's separately configured
 automatic EXAFS fitting continues to operate on its chosen outputs.
 
 ## Parameters and expressions
@@ -45,8 +68,9 @@ scattering requires the half-path-length interpretation described in
 The unit field labels the plot; it does not perform conversion or dimensional
 analysis. For example, `1000 * dr_1` can be labeled `mÅ`. Arbitrarily named
 variables have no inferred physical unit. Selecting or adding a trend evaluates
-retained results without rerunning the optimizer. An optional series coordinate
-can replace frame number on the horizontal axis when coordinates are recorded.
+retained results without rerunning the optimizer. The inspector and plot reuse
+the same estimate for each fitted frame, expression and path. An optional series
+coordinate can replace frame number on the horizontal axis when recorded.
 Connecting lines guide the eye; they are not regressions or kinetic fits.
 
 ## Error bars
@@ -76,11 +100,13 @@ Fixed expressions are labeled fixed. Full curves, solver reports, covariance,
 and preparation records are checksum-verified artifacts included in portable
 projects. Save the project to retain the run and custom expressions.
 
-Implementation: [series_fits.rs](../crates/rexafs-gui/src/series_fits.rs) retains
-fits and evaluates trends; [fit_details.rs](../crates/rexafs-gui/src/fit_details.rs)
-propagates covariance; [Series fit UI](../crates/rexafs-gui/src/app/shell/series/fits.rs)
-coordinates background work and plotting; [project storage](../crates/rexafs-gui/src/project/storage.rs)
-embeds and relocates artifacts.
+The [Series implementation](../crates/rexafs-gui/src/series_fits.rs) retains
+fits and evaluates trends. [Series](../crates/rexafs-gui/src/app/shell/series/fits.rs)
+and [Live](../crates/rexafs-gui/src/live/exafs.rs) use
+[`FitRanges::resolved`](../crates/rexafs-gui/src/fitting.rs) for weighting.
+[Path details](../crates/rexafs-gui/src/fit_details.rs) propagate covariance
+and [project storage](../crates/rexafs-gui/src/project/storage.rs) embeds and
+relocates artifacts.
 
 Right-click a spectrum or parameter plot and choose **Axis range…** to set
 independent automatic or numeric bounds. For example, Y minimum can be `0`

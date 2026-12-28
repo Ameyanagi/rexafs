@@ -249,7 +249,9 @@ impl FeffFit {
         self
     }
 
-    /// Define a parameter expression and disable independent variation; units are not checked.
+    /// Define a parameter expression and disable independent variation. Units are unchecked.
+    /// In rexafs 0.2.18, the result retains the expression and
+    /// its value at the fitted parameters. It does not propagate a standard error.
     pub fn var_expr(mut self, name: impl Into<String>, expr: impl Into<String>) -> Self {
         let name = name.into();
         let expr = expr.into();

@@ -50,6 +50,12 @@ Version 0.2.14 adds **Fit** beside the spectral views. Choose
 Processing can follow each spectrum or copy the current spectrum's settings.
 The comparison and frame controls remain available while fits run in the background.
 
+**Unreleased.** A progress bar tracks completed frames, including unsuccessful
+attempts. Once the run ends, **Next issue** jumps to the next missing, failed
+or unconverged fit and wraps to the first issue. The button shows the target
+frame number and disappears when no other issue remains. Inspect the selected
+frame for details. Frames skipped by **Stop** are excluded from this review.
+
 Select any model variable or path distance in the trend selector. **Expression…**
 adds a derived quantity such as `reff + dr_1`, using the selected path's FEFF
 reference half-path length. Supply its display unit; units are not inferred for
@@ -164,7 +170,10 @@ parameters.
 
 For LCF, mark at least two standards and review their processing settings, the
 LCF range and its constraints in the data tools; Series uses those settings.
-The core prepares missing selected arrays on copies. Canceling keeps completed
+In the unreleased source checkout, **Run LCF trend** loads any missing marked
+standards before fitting. Comparison sampling does not change this set. If a
+standard fails to load, no frames are fitted. The core prepares missing selected
+arrays on copies. Canceling keeps completed
 rows, so check completion status and per-frame errors before treating an exported
 trend as the whole scan. Project saves retain the batch coefficients and settings;
 publication exports include `data/lcf-series.csv` and JSON.

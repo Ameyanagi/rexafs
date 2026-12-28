@@ -35,6 +35,28 @@ readonly document: MeasurementDocument;
 
 Copy metadata and raw arrays. Nonfinite source cells are represented by null.
 
+## preview
+
+```typescript
+preview(): { document: MeasurementDocument; rowCounts: number[] };
+```
+
+Copy an inspection preview and original row counts in scan order (since 0.2.18).
+Each column, real or imaginary dataset vector has up to three samples.
+Headers and metadata or attribute values have at most 32 KiB of UTF-8 text
+each. Shapes, mappings and warnings are unchanged. Use document for export.
+The preview remains usable after free(). Calling this after free() throws.
+
+## diagnostics
+
+```typescript
+diagnostics(scan?: number): { format: string; warnings: string[] };
+```
+
+Copy the format and combined container and scan warnings without copying
+samples (since 0.2.18). The zero-based scan defaults to 0. An invalid index
+or a call after free() throws.
+
 ## arrays
 
 ```typescript

@@ -8,9 +8,7 @@ use crate::{
 };
 use gpui::{Context, Entity, ParentElement, Styled, div, px};
 use nalgebra::DVector;
-use rexafs::xafs::fitting::transform::{
-    KweightTransform, apply_kweight_transform, validate_transform,
-};
+use rexafs::xafs::fitting::transform::{KweightTransform, apply_kweight_transform};
 use ruviz::{prelude::Plot, render::LineStyle};
 use ruviz_gpui::RuvizPlot;
 use std::{
@@ -35,16 +33,11 @@ pub(super) fn transform(input: Input, ranges: FitRanges) -> Result<PreviewData, 
         return Err("Set increasing k/R ranges and finite, nonnegative window parameters.".into());
     }
     let config = ranges.transform();
-    validate_transform(&config).map_err(|e| e.to_string())?;
     // Use the same primary weight and FFT/back-transform as the fitter.
     let kw = ranges.effective_kweights()[0];
     let arrays =
         apply_kweight_transform(&input.0, &input.1, &config, kw).map_err(|e| e.to_string())?;
-    let step = config.kstep.unwrap_or_else(|| input.0[1] - input.0[0]);
-    let q = (0..arrays.chiq.len())
-        .map(|i| i as f64 * step)
-        .take_while(|q| *q <= ranges.kmax + 2.)
-        .collect();
+    let q = arrays.q_grid(ranges.kmax);
     Ok(PreviewData {
         input,
         ranges,
@@ -92,7 +85,7 @@ pub(super) fn preview_plots(
     rp = rp
         .xlabel("R (Å)")
         .ylabel(chir_label(kw))
-        .xlim(0., (data.ranges.rmax + 2.).clamp(6., 10.));
+        .xlim(0., (data.ranges.rmax + 2.).max(6.));
     let qp: Plot = Plot::new()
         .theme(t.plot_theme())
         .line(&data.q, &a.chiq.as_slice()[..data.q.len()])
@@ -426,6 +419,22 @@ impl StudioApp {
 mod tests {
     use super::*;
     #[test]
+    fn preview_uses_prepared_grid_for_r_and_q() {
+        let k = DVector::from_iterator(481, (0..481).map(|i| i as f64 * 0.025));
+        let chi = k.map(|k| (8. * k).sin());
+        let ranges = FitRanges {
+            rmin: 8.,
+            rmax: 12.,
+            ..Default::default()
+        };
+        let preview = transform(Arc::new((k, chi)), ranges).unwrap();
+        let r = &preview.arrays.r_space;
+        assert_eq!(preview.q[1], 0.025);
+        assert!((r.r[r.chir_mag.imax()] - 4.).abs() < 0.5 * r.r[1]);
+        assert!(r.r[*r.mask_indices.last().unwrap()] > 11.9);
+    }
+
+    #[test]
     fn live_preview_uses_fit_windows_and_individual_weights() {
         let k = DVector::from_iterator(301, (0..301).map(|i| i as f64 * 0.05));
         let chi = k.map(|k| (-0.02 * k * k).exp() * (5. * k).sin());
@@ -461,7 +470,7 @@ mod tests {
         )
         .unwrap();
         assert!((&a.arrays.chiq - &back.arrays.chiq).norm() > 0.1);
-        assert_eq!(a.q[1], ranges.transform().kstep.unwrap());
+        assert_eq!(a.q[1], 0.05);
         let followed = FitRanges::default().resolved_with_params(&crate::params::PipelineParams {
             fft_window: Some(rexafs::prelude::FTWindow::Hanning),
             fft_dk: Some(2.0),

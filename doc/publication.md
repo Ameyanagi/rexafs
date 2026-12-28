@@ -649,7 +649,7 @@ journal's supporting information. It contains the complete analysis folder of
 
 The bundled `project.rxs` is self-contained for its saved workspace contents:
 it embeds their original spectra and referenced FEFF inputs with SHA-256
-checksums, as **Raw: embedded** does, even when the open project links to its
+checksums, as **Include source files** does, even when the open project links to its
 sources by path (the open project and **Publish report…** keep their own
 setting). The archive therefore opens in rexafs on another computer without
 the source folders. The recipe export described above retains this

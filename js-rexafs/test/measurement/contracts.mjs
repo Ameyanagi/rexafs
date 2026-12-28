@@ -46,3 +46,23 @@ test('names and indices resolve consistently in options and existing mappings', 
     assert.deepEqual([...duplicate.arrays({energy:'energy',mu:2}).mu],[2]);
   } finally {duplicate.free();}
 });
+
+test('preview and diagnostics preserve mappings and counts without truncating conversion', () => {
+  const data = read_measurement("energy (eV),mu\n7100,1\n7101,2\n7102,3\n7103,4\n");
+  const { document, rowCounts } = data.preview();
+  assert.deepEqual(rowCounts, [4]);
+  assert.deepEqual(document.scans[0].columns[1].values, [1, 2, 3]);
+  assert.deepEqual(document.scans[0].signals, data.document.scans[0].signals);
+  assert.deepEqual(data.diagnostics(), {
+    format: document.format,
+    warnings: [...document.warnings, ...document.scans[0].warnings],
+  });
+  assert.throws(() => data.diagnostics(-1), /Scan/);
+  assert.throws(() => data.diagnostics(1), /Scan/);
+  const { energy, mu } = data.arrays();
+  assert.ok(energy instanceof Float64Array && mu instanceof Float64Array);
+  data.free();
+  assert.deepEqual([...mu], [1, 2, 3, 4]);
+  assert.throws(() => data.preview(), /freed/);
+  assert.throws(() => data.diagnostics(), /freed/);
+});

@@ -16,6 +16,11 @@ scattering calculations, joint fits and large measurement series; Python and
 TypeScript expose spectrum processing. Browser analysis is in development, with
 a [processing preview](https://rexafs.com/app/).
 
+For atomic refinement in 0.2.18, [start with a checked gradient fit](doc/rmc-gradient.md)
+and optionally [refine its best start](doc/rmc-gradient.md#refine-the-best-start)
+or use several fits to initialize a genetic search. The [desktop guide](doc/rmc-desktop-workflow.md)
+explains how to inspect the starting model, continue a fit and export results.
+
 The [public website](https://rexafs.com/) has installation guides, illustrated
 workflows and API references.
 
@@ -30,7 +35,7 @@ series.
 |---|---|---|
 | Desktop analysis, fitting and plots | [Download the latest release](https://github.com/Ameyanagi/rexafs/releases/latest) | [Desktop installation](#install-the-desktop) |
 | Spectrum processing in the browser | [Analyze a spectrum](https://rexafs.com/app/) | [WASM scope and limitations](website/src/content/docs/docs/libraries/webassembly.md) |
-| ReFEFF in the browser | [Calculate scattering](https://rexafs.com/app/scattering/) | [ReFEFF 0.4.0 integration](doc/webassembly.md#refeff-040-integration) |
+| ReFEFF in the browser | [Calculate scattering](https://rexafs.com/app/scattering/) | [ReFEFF 0.6.0 integration](doc/webassembly.md#refeff-060-integration) |
 | Python / Jupyter with NumPy | `uv add rexafs` | [Python guide](py-rexafs/README.md) |
 | TypeScript / JavaScript, Node or browser | `bun add rexafs` | [TypeScript guide](js-rexafs/README.md) |
 | Rust applications | `cargo add rexafs` | [Rust API](https://docs.rs/rexafs) |
@@ -38,7 +43,7 @@ series.
 Python supports CPython 3.10–3.14. Node requires version 22 or newer.
 Prebuilt Python wheels and the npm Wasm package do not require a Rust compiler.
 Browser processing uses the source-checkout engine; scattering loads ReFEFF
-0.4.0 separately. Both operate on local files without uploading them. Website
+0.6.0 separately. Both operate on local files without uploading them. Website
 deployment is separate from the versioned packages.
 Use a Python virtual environment to keep project dependencies separate:
 
@@ -168,7 +173,7 @@ JavaScript build (Bun, Node 22+, and the pinned Rust toolchain):
 
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 bun install --cwd js-rexafs
 bun --cwd js-rexafs run build
 bun --cwd js-rexafs run test

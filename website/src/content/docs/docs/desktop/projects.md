@@ -115,6 +115,13 @@ complete original bytes. Limits are 512 MiB per project file and 1 GiB for
 expanded inputs. Missing/corrupt embedded payloads and unsafe archive paths
 produce errors.
 
+**Unreleased.** Each series measurement or fit run stores identical processing
+settings once. Live and series fits also share identical copies of the frozen
+FEFF scattering files in both storage modes. Each model keeps its own file
+names, labels and expressions. Opening a project verifies the frozen bytes
+against their saved checksums. Earlier prototype projects with a separate copy
+of the settings and files in every record still open.
+
 ## Compatibility from the first release onward
 
 - Application and project-format versions are independent. Optional additions can
@@ -130,6 +137,31 @@ produce errors.
 Backward compatibility means **new releases read projects from earlier released
 versions**. An older executable cannot be guaranteed to retain later features
 when saving a newer file. Keep the original/backup when switching versions.
+
+## Unsaved work (unreleased)
+
+A dot after the project name marks work that the project file does not contain.
+Settings, imported files, fits and other retained results count, including results
+that a background calculation adds. The current selection and marks do not count,
+although a save records them. The comparison runs shortly after a change, so the
+dot can take a moment to appear or, after **Undo**, to clear.
+
+Before you close the window, quit the app, open another project or open a
+measurement recovery copy, rexafs checks the current project for unsaved
+changes. If there are any, you can choose how to proceed.
+
+- **Save…** asks for a location, writes the project and then continues. Cancelling
+  the location or a failed save keeps the analysis open.
+- **Discard** continues without saving.
+- **Cancel** keeps working.
+
+The question also names running calculations, because continuing stops them.
+If only calculations are pending, choose **Stop and continue** or **Cancel**.
+A save contains what was complete when you chose the location. If more results
+arrive during the write, the status says that newer changes are not saved yet.
+
+An operating-system shutdown, a forced quit or **Quit** from the macOS Dock can
+end rexafs without this question. Save before using them.
 
 ## Safe saving and recovery
 

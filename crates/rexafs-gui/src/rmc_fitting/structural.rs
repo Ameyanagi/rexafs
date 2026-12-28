@@ -168,10 +168,8 @@ impl History {
             serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        let mut curves = std::fs::File::create(directory.join("structural-curves.csv"))
-            .map_err(|e| e.to_string())?;
-        let mut metrics = std::fs::File::create(directory.join("structural-history.csv"))
-            .map_err(|e| e.to_string())?;
+        let mut curves = super::create_csv(directory, "structural-curves.csv")?;
+        let mut metrics = super::create_csv(directory, "structural-history.csv")?;
         writeln!(curves, "state,step,center_z,neighbor_z,r_lower_angstrom,r_upper_angstrom,neighbors_per_center,g_r_dimensionless").map_err(|e| e.to_string())?;
         writeln!(metrics, "state,step,center_z,neighbor_z,r_lower_angstrom,r_upper_angstrom,coordination,mean_angstrom,variance_angstrom2").map_err(|e| e.to_string())?;
         let optional = |value: Option<f64>| value.map(|v| format!("{v:.17}")).unwrap_or_default();
@@ -214,7 +212,8 @@ impl History {
                 }
             }
         }
-        Ok(())
+        curves.flush().map_err(|e| e.to_string())?;
+        metrics.flush().map_err(|e| e.to_string())
     }
 }
 

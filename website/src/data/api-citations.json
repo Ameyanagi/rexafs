@@ -171,6 +171,25 @@
     ]
   },
   {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/evolution.rs",
+      "crates/rexafs/src/xafs/rmc/session/gradient.rs"
+    ]
+  },
+  {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability.rs"
+    ]
+  },
+  {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#start-a-genetic-search-with-gradient-fits",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/evolution.rs"
+    ]
+  },
+  {
     "url": "https://github.com/Ameyanagi/rexafs/blob/main/crates/rexafs/src/xafs/background/fixed.rs",
     "sources": [
       "crates/rexafs-wasm/src/lib.rs",
@@ -237,8 +256,7 @@
   {
     "url": "https://github.com/xraypy/xraylarch/blob/860d8a690c81eefb0e61dee4ca3703ef4b67e93d/larch/xafs/xafsft.py#L41",
     "sources": [
-      "crates/rexafs/src/xafs/xafsutils.rs",
-      "crates/rexafs/src/xafs/xafsutils_ndarray.rs"
+      "crates/rexafs/src/xafs/fourier_window.rs"
     ]
   },
   {
@@ -347,6 +365,12 @@
     ]
   },
   {
+    "url": "https://sites.stat.washington.edu/www/research/online/hoeting1999.pdf",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability.rs"
+    ]
+  },
+  {
     "url": "https://spglib.readthedocs.io/en/stable/definition.html",
     "sources": [
       "crates/rexafs/src/xafs/structure/lattice.rs",
@@ -424,8 +448,7 @@
   {
     "url": "https://xraypy.github.io/xraylarch/xafs_fourier.html#ftwindow-generating-fourier-transform-windows",
     "sources": [
-      "crates/rexafs/src/xafs/xafsutils.rs",
-      "crates/rexafs/src/xafs/xafsutils_ndarray.rs"
+      "crates/rexafs/src/xafs/fourier_window.rs"
     ]
   },
   {

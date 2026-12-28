@@ -1,0 +1,563 @@
+//! Opt-in, checked starting coordinates for a prepared RMC session.
+use super::*;
+pub(in crate::xafs::rmc) const CORRECTION_TRIALS: usize = 64;
+mod fractions;
+pub use fractions::*;
+#[cfg(feature = "refeff-runner")]
+mod starts;
+#[cfg(feature = "refeff-runner")]
+pub use starts::*;
+mod statistics;
+pub use statistics::*;
+
+#[cfg(all(test, feature = "refeff-runner"))]
+mod tests;
+
+/// Settings for a single gradient search before the first Monte Carlo move.
+/// The search is off until explicitly requested. Starting with these defaults
+/// is recommended for typical EXAFS grids. Check sensitivity to the radial
+/// spacing, displacement limits and initial seed on your data.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct GradientSettings {
+    /// Maximum number of cheap proposals, including symmetry breaking and
+    /// rejected line-search steps. Defaults to 16. No RMC steps are included.
+    pub max_steps: usize,
+    /// Largest initial atomic step in Å. Defaults to 0.048. Curvature-informed
+    /// steps can move up to twice this far. A rejection halves the trial step.
+    /// Every position remains within its allowed displacement sphere.
+    pub step_size: f64,
+    /// Standard deviation in Å of a uniform displacement per Cartesian
+    /// coordinate. Defaults to 0.003. The half-width is limited to one quarter
+    /// of the displacement bound. Zero disables the seeded symmetry trial.
+    pub jitter: f64,
+    /// Maximum grid spacing in Å for each cubic radial table. Defaults to 0.002.
+    pub radial_step: f64,
+    /// Limit on temporary projected table data in bytes. Defaults to 256 MiB.
+    /// Independent of the calculator's cache, electronic inputs and work arrays.
+    pub max_table_bytes: usize,
+}
+
+impl Default for GradientSettings {
+    fn default() -> Self {
+        Self {
+            max_steps: 16,
+            step_size: 0.048,
+            jitter: 0.003,
+            radial_step: 0.002,
+            max_table_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+impl GradientSettings {
+    /// Validate the search budget, distances and table limit before a fit.
+    pub fn validate(&self) -> Result<(), RmcError> {
+        require(
+            self.max_steps > 0
+                && self.step_size.is_finite()
+                && self.step_size > 0.
+                && self.jitter.is_finite()
+                && self.jitter >= 0.
+                && self.radial_step.is_finite()
+                && self.radial_step > 0.
+                && self.max_table_bytes > 0,
+            "gradient fitting needs a positive step count, step size, radial spacing and table budget, and nonnegative jitter",
+        )
+    }
+}
+
+/// Result of checking the gradient proposal. Only `Accepted` changes coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GradientOutcome {
+    /// The initial score already met the session target or was a perfect spectral fit.
+    AlreadyFit,
+    /// The approximate loss did not beat the unperturbed reference. Some
+    /// steps may have improved upon the symmetry-breaking displacement.
+    NoDescent,
+    /// The candidate violated a hard structural rule and was discarded.
+    ConstraintRejected,
+    /// The complete calculation failed to improve upon the starting score.
+    NoImprovement,
+    /// The exact prepared score, including structural penalties, decreased.
+    Accepted,
+}
+
+/// One independent fit against the same measured spectrum and reference.
+/// Only an accepted, fully evaluated structure has a stored state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GradientStart {
+    /// Seed of the symmetry-breaking displacement, separate from the RMC stream.
+    pub seed: u64,
+    /// Settings, counts, approximate loss and full check.
+    pub report: GradientReport,
+    /// Checked candidate if it improved the original total score.
+    pub state: Option<EnsembleState>,
+}
+
+/// Reproducible record of gradient initialization. The session stores the
+/// original structure, seed, objective, calculator identity and accepted state.
+/// Gradient trials do not enter Metropolis histories or acceptance statistics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GradientReport {
+    /// Settings used to propose the coordinates.
+    pub settings: GradientSettings,
+    /// Outcome of the starting fit before optional refinement passes.
+    pub outcome: GradientOutcome,
+    /// Number of proposed geometries, including rejections and any jitter trial.
+    pub steps: usize,
+    /// Number of strict decreases on the approximate objective.
+    pub accepted_steps: usize,
+    /// Distinct projected radial tables.
+    pub tables: usize,
+    /// Two-leg GENFMT samples across all tables.
+    pub radial_samples: usize,
+    /// Directed pairs whose signals can change during this search.
+    pub pairs: usize,
+    /// Starting total score from the exact prepared calculation.
+    pub score_before: f64,
+    /// Final approximate spectral loss, excluding structural penalties.
+    /// None if no search was needed.
+    pub proxy_loss: Option<f64>,
+    /// Full starting candidate score including all configured path orders and penalties.
+    /// None if no candidate needed a full calculation.
+    /// Use [Self::best_score] for the result after any refinement passes.
+    pub trial_score: Option<f64>,
+    /// Independent starts, if requested. The outer report describes the
+    /// best accepted start, or the first trial if all were rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ensemble: Option<Box<GradientEnsemble>>,
+    /// Optional further checks from the selected start. These do not count
+    /// as independent starts or Metropolis attempts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refinement: Option<GradientRefinement>,
+}
+
+/// Further gradient passes after a successful single-structure initialization.
+/// Each pass estimates the higher-order scattering anew at the current best
+/// coordinates. The full score, including structural energies, decides acceptance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GradientRefinement {
+    /// Maximum requested number of extra passes. Four is a short first check.
+    pub pass_limit: usize,
+    /// Attempts in order, including the final unsuccessful pass, if any.
+    /// Empty when no start improved the input or the target was already met.
+    pub passes: Vec<GradientPass>,
+}
+
+/// One deterministic correction, using the original displacement limits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GradientPass {
+    /// Number of approximate trial geometries, at most 64.
+    pub steps: usize,
+    /// Full score retained before the pass.
+    pub score_before: f64,
+    /// Full score of the candidate. Absent if the approximation failed to
+    /// improve or its proposal violated a hard constraint.
+    pub trial_score: Option<f64>,
+}
+
+/// Initialization record for several coordinate fits of one spectrum.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GradientEnsemble {
+    /// The RMC seed. Subsequent starts increment it by one.
+    pub first_seed: u64,
+    /// Seed of the lowest checked improvement, with ties going to the first.
+    pub selected_seed: Option<u64>,
+    /// Attempted gradient updates over all starts, including rejected updates.
+    pub total_steps: usize,
+    /// Descriptive spreads across accepted starts. A gradient-only fit retains
+    /// just the selected geometry. A seeded population can retain several.
+    pub statistics: GradientStatistics,
+}
+
+impl GradientReport {
+    /// Best full score at the end of gradient initialization in 0.2.18.
+    /// Includes the input and optional refinement passes. Later RMC or
+    /// evolutionary work is recorded separately in the session.
+    pub fn best_score(&self) -> f64 {
+        let (before, trial) = match self.refinement.as_ref().and_then(|r| r.passes.last()) {
+            Some(pass) => (pass.score_before, pass.trial_score),
+            None => (self.score_before, self.trial_score),
+        };
+        before.min(trial.unwrap_or(before))
+    }
+
+    fn validate_fields(&self) -> Result<(), RmcError> {
+        self.settings.validate()?;
+        let checked = matches!(
+            self.outcome,
+            GradientOutcome::Accepted | GradientOutcome::NoImprovement
+        );
+        let accepted = self.outcome == GradientOutcome::Accepted;
+        let skipped = self.outcome == GradientOutcome::AlreadyFit;
+        // The total includes signed structural energies. Only the squared
+        // spectral loss is necessarily nonnegative.
+        require(
+            self.steps <= self.settings.max_steps
+                && self.accepted_steps <= self.steps
+                && self.score_before.is_finite()
+                && self.trial_score.is_some() == checked
+                && self.trial_score.is_none_or(f64::is_finite)
+                && self.trial_score.is_some_and(|s| s < self.score_before) == accepted
+                && self.proxy_loss.is_some() != skipped
+                && self
+                    .proxy_loss
+                    .is_none_or(|loss| loss.is_finite() && loss >= 0.)
+                && (if skipped {
+                    self.steps == 0
+                        && self.tables == 0
+                        && self.pairs == 0
+                        && self.radial_samples == 0
+                } else {
+                    self.tables > 0 && self.pairs > 0 && self.radial_samples / self.tables >= 4
+                }),
+            "invalid gradient initialization record",
+        )
+    }
+
+    pub(in crate::xafs::rmc) fn validate_inputs(
+        &self,
+        problem: &EnsembleProblem,
+        settings: &SessionSettings,
+    ) -> Result<(), RmcError> {
+        self.validate_fields()?;
+        require(
+            settings.energy_refinement.is_none(),
+            "gradient initialization requires a fixed energy shift",
+        )?;
+        if let Some(refinement) = &self.refinement {
+            require(
+                problem.structures.len() == 1
+                    && problem.datasets.len() == 1
+                    && refinement.pass_limit > 0
+                    && refinement.passes.len() <= refinement.pass_limit,
+                "invalid gradient refinement budget or problem",
+            )?;
+            let mut score = self.trial_score.unwrap_or(self.score_before);
+            let target = settings.stopping.target_score;
+            let mut improving = self.outcome == GradientOutcome::Accepted;
+            for pass in &refinement.passes {
+                require(
+                    improving
+                        && target.is_none_or(|t| score > t)
+                        && pass.steps <= CORRECTION_TRIALS
+                        && pass.score_before == score
+                        && pass
+                            .trial_score
+                            .is_none_or(|s| pass.steps > 0 && s.is_finite()),
+                    "invalid gradient refinement history",
+                )?;
+                if let Some(trial) = pass.trial_score.filter(|&s| s < score) {
+                    score = trial;
+                } else {
+                    improving = false;
+                }
+            }
+            require(
+                !improving
+                    || target.is_some_and(|t| score <= t)
+                    || refinement.passes.len() == refinement.pass_limit,
+                "incomplete gradient refinement history",
+            )?;
+        }
+        if let Some(batch) = &self.ensemble {
+            let s = &batch.statistics;
+            let [dataset] = problem.datasets.as_slice() else {
+                return Err(RmcError::Invalid(
+                    "gradient ensemble requires one dataset".into(),
+                ));
+            };
+            let best = s.fits.iter().min_by(|a, b| a.score.total_cmp(&b.score));
+            let accepted = self.outcome == GradientOutcome::Accepted;
+            let points = if accepted { dataset.exafs.k.len() } else { 0 };
+            require(
+                problem.structures.len() == 1
+                    && batch.first_seed == settings.moves.seed
+                    && s.attempted > 0
+                    && (s.attempted == 1 || self.settings.jitter > 0.)
+                    && batch
+                        .first_seed
+                        .checked_add((s.attempted - 1) as u64)
+                        .is_some()
+                    && s.accepted == s.fits.len()
+                    && s.skipped
+                        == if self.outcome == GradientOutcome::AlreadyFit {
+                            s.attempted
+                        } else {
+                            0
+                        }
+                    && s.accepted <= s.attempted - s.skipped
+                    && s.fits.iter().all(|fit| {
+                        fit.seed >= batch.first_seed
+                            && fit.seed - batch.first_seed < s.attempted as u64
+                            && fit.score.is_finite()
+                            && fit.score < self.score_before
+                    })
+                    && s.fits.windows(2).all(|w| w[0].seed < w[1].seed)
+                    && best.is_some() == accepted
+                    && best.map(|f| f.seed) == batch.selected_seed
+                    && best.is_none_or(|f| Some(f.score) == self.trial_score)
+                    && (s.skipped == 0 || batch.total_steps == 0)
+                    && batch.total_steps >= self.steps
+                    && batch.total_steps <= self.settings.max_steps.saturating_mul(s.attempted),
+                "gradient ensemble differs from the selected fit",
+            )?;
+            s.validate_measurements(points)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, cp: &RmcCheckpoint) -> Result<(), RmcError> {
+        self.validate_inputs(&cp.problem, &cp.settings)?;
+        if cp.revisions.is_empty() {
+            let start = self.best_score();
+            require(
+                self.score_before == cp.initial.evaluation.score
+                    && cp.best.evaluation.score <= start
+                    && (cp.completed > 0
+                        || (cp.current == cp.best && cp.best.evaluation.score == start)),
+                "gradient scores differ from the checkpoint",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "refeff-runner")]
+impl RmcSession {
+    /// Try a fast gradient fit before the first RMC attempt. Call once on a
+    /// fresh fixed-ΔE₀ session with an unpolarized, exact prepared calculator.
+    /// Return the report immediately. Call `step` separately to continue RMC.
+    ///
+    /// The gradient uses only changes in single scattering, with higher orders
+    /// held at their starting value. A small seeded trial can break crystal
+    /// symmetry. The most restrictive active-site displacement applies to
+    /// the entire proposal. The session target can stop the search early, but
+    /// only the full score determines acceptance and the session's stop reason.
+    /// This is an optimizer, not sampling or an uncertainty estimate.
+    ///
+    /// Hard constraints are checked before a fresh evaluation of the entire
+    /// candidate with every configured path order and structural penalty.
+    /// Only a strict improvement replaces the current and best structures.
+    /// The displacement reference, initial spectrum, RMC random stream,
+    /// attempts, history and adaptation remain unchanged. The shortest dataset
+    /// timeout covers the entire initialization. Cancellation or a calculation
+    /// failure leaves the numerical session untouched.
+    pub fn initialize_gradient(
+        &mut self,
+        settings: &GradientSettings,
+        calculator: &mut PreparedRefeffCalculator,
+    ) -> Result<GradientReport, RmcError> {
+        let deadline = calculator.gradient_deadline(&self.checkpoint.problem);
+        let seed = self.checkpoint.settings.moves.seed;
+        let start = self
+            .prepare_gradient_until(settings, calculator, deadline)?
+            .fit_until(seed, deadline, |_| {})?;
+        Ok(self.commit_gradient(start.report, start.state))
+    }
+
+    /// Fit one structure against one spectrum from independently seeded
+    /// positions. Share the checked reference, tables and electronic inputs.
+    /// Each start gets the same displacement limits and a separate timeout.
+    /// Retain only the lowest full-score improvement, summaries and per-start
+    /// measurements. An error or cancellation leaves the session untouched.
+    /// See [`gradient_statistics`] for the optional shell bounds in Å.
+    pub fn initialize_gradient_ensemble(
+        &mut self,
+        settings: &GradientSettings,
+        calculator: &mut PreparedRefeffCalculator,
+        count: usize,
+        shell: Option<[f64; 2]>,
+    ) -> Result<GradientReport, RmcError> {
+        let mut seeds = self.gradient_starts(settings, calculator, count, shell, 1)?;
+        Ok(self.commit_gradient(seeds.report, seeds.states.pop()))
+    }
+
+    /// In 0.2.18, fit one structure and spectrum, then improve the best
+    /// accepted start before the first Monte Carlo move. Use a fresh
+    /// session with fixed ΔE₀ and an unpolarized, exact prepared calculator.
+    ///
+    /// Begin with `count = 1`, `shell = None` and `pass_limit = 4`.
+    /// For multiple starts use positive jitter in Å. The optional shell
+    /// limits in Å apply only to the independent starting fits. Providing
+    /// a shell retains the starting measurements even for one start.
+    /// Each extra pass uses up to 64 radial trials without a new random
+    /// displacement. It updates the missing higher-order scattering at the
+    /// last checked structure, retaining the original displacement bounds.
+    /// Stop at the session target, the first pass without a strict full-score
+    /// improvement, or the requested pass limit. Each pass has its own
+    /// calculation timeout. Errors or cancellation leave the session unchanged.
+    ///
+    /// See [the fitting guide](https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md).
+    /// Use [Self::initialize_gradient] for a quick fit without extra passes.
+    pub fn initialize_refined_gradient(
+        &mut self,
+        settings: &GradientSettings,
+        calculator: &mut PreparedRefeffCalculator,
+        count: usize,
+        shell: Option<[f64; 2]>,
+        pass_limit: usize,
+    ) -> Result<GradientReport, RmcError> {
+        require(
+            pass_limit > 0,
+            "choose at least one gradient refinement pass",
+        )?;
+        let mut seeds = self.gradient_starts(settings, calculator, count, shell, 1)?;
+        if count == 1 && shell.is_none() {
+            seeds.report.ensemble = None;
+        }
+        let cp = &self.checkpoint;
+        let mut best = seeds.states.pop();
+        let mut passes = Vec::new();
+        if let (Some(search), Some(current)) = (seeds.search, &mut best) {
+            for _ in 0..pass_limit {
+                let score_before = current.evaluation.score;
+                if cp
+                    .settings
+                    .stopping
+                    .target_score
+                    .is_some_and(|t| score_before <= t)
+                {
+                    break;
+                }
+                let control = calculator.gradient_control(&cp.problem);
+                let (steps, structures) = search.correction(
+                    &cp.problem,
+                    &cp.settings,
+                    &self.prepared,
+                    current,
+                    settings.step_size,
+                    &control,
+                )?;
+                let candidate = structures
+                    .map(|structures| {
+                        evaluate_prepared_with(
+                            &cp.problem,
+                            &cp.settings,
+                            &self.prepared,
+                            structures,
+                            &[],
+                            None,
+                            &mut |requests| {
+                                calculator.calculate_batch_until(requests, control.deadline)
+                            },
+                        )
+                    })
+                    .transpose()?;
+                control
+                    .check()
+                    .map_err(|e| RmcError::Calculator(e.to_string()))?;
+                passes.push(GradientPass {
+                    steps,
+                    score_before,
+                    trial_score: candidate.as_ref().map(|state| state.evaluation.score),
+                });
+                calculator.finished_gradient_pass();
+                let Some(improved) =
+                    candidate.filter(|state| state.evaluation.score < score_before)
+                else {
+                    break;
+                };
+                *current = improved;
+            }
+        }
+        seeds.report.refinement = Some(GradientRefinement { pass_limit, passes });
+        Ok(self.commit_gradient(seeds.report, best))
+    }
+
+    // The RMC and evolutionary initializers share the same scores and
+    // per-start statistics. Keep at most the requested number of full states.
+    pub(in crate::xafs::rmc) fn gradient_starts(
+        &self,
+        settings: &GradientSettings,
+        calculator: &mut PreparedRefeffCalculator,
+        count: usize,
+        shell: Option<[f64; 2]>,
+        retain: usize,
+    ) -> Result<GradientSeeds, RmcError> {
+        let first_seed = self.checkpoint.settings.moves.seed;
+        require(
+            count > 0 && (count == 1 || settings.jitter > 0.),
+            "choose at least one start and use positive jitter for multiple starts",
+        )?;
+        let last_seed = first_seed
+            .checked_add((count - 1) as u64)
+            .ok_or_else(|| RmcError::Invalid("gradient seed range exceeds u64".into()))?;
+        let mut measurements =
+            statistics::Measurements::new(self.problem(), &self.prepared, shell)?;
+        let mut search = self.prepare_gradient(settings, calculator)?;
+        let mut states = Vec::<EnsembleState>::with_capacity(count.min(retain));
+        let mut selected_seed = None;
+        let mut report = None;
+        let mut total_steps = 0;
+        for seed in first_seed..=last_seed {
+            let start = search.fit(seed)?;
+            total_steps += start.report.steps;
+            measurements.record(&start)?;
+            if let Some(state) = start.state {
+                // Stable ties keep the first seed, just like the report.
+                let index = states.partition_point(|s| {
+                    !s.evaluation
+                        .score
+                        .total_cmp(&state.evaluation.score)
+                        .is_gt()
+                });
+                if index == 0 {
+                    selected_seed = Some(seed);
+                    report = Some(start.report);
+                }
+                if index < retain {
+                    if states.len() == retain {
+                        states.pop();
+                    }
+                    states.insert(index, state);
+                }
+            } else if report.is_none() {
+                report = Some(start.report);
+            }
+        }
+        let mut report = report.expect("at least one start was requested");
+        report.ensemble = Some(Box::new(GradientEnsemble {
+            first_seed,
+            selected_seed,
+            total_steps,
+            statistics: measurements.finish(),
+        }));
+        Ok(GradientSeeds {
+            report,
+            states,
+            search: search.search.map(Box::new),
+        })
+    }
+
+    fn commit_gradient(
+        &mut self,
+        report: GradientReport,
+        state: Option<EnsembleState>,
+    ) -> GradientReport {
+        let cp = &mut self.checkpoint;
+        if let Some(state) = state {
+            if let Some(frame) = cp.trajectory.first_mut() {
+                frame.structures.clone_from(&state.structures);
+                frame.score = state.evaluation.score;
+            }
+            cp.diagnostics.improvement_anchor = state.evaluation.score;
+            cp.current = state.clone();
+            cp.best = state;
+        }
+        cp.gradient = Some(report.clone());
+        report
+    }
+}
+
+#[cfg(feature = "refeff-runner")]
+pub(in crate::xafs::rmc) struct GradientSeeds {
+    pub report: GradientReport,
+    pub states: Vec<EnsembleState>,
+    pub search: Option<Box<RadialSearch>>,
+}

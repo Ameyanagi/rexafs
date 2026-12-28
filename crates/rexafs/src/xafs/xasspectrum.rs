@@ -555,7 +555,12 @@ impl XASSpectrum {
     /// `None` selects default pre/post-edge normalization. A configured edge energy
     /// takes precedence over the existing E0; a polynomial edge step remains an override.
     /// MBACK instead determines its step from the atomic match.
-    /// No normalization is performed by this setter.
+    /// This setter performs no calculation. In rexafs 0.2.18,
+    /// it discards incoming fitted curves, coefficients and automatically fitted
+    /// edge steps. Reusing a populated method from an older release requests a
+    /// new step because its result has no record of how that step was chosen.
+    /// Resolved E0 and fit ranges remain settings. Use fresh settings for new
+    /// automatic ranges.
     /// For prepared input this explicitly enables fitting new pre/post-edge
     /// curves, replacing the default unit-step identity mapping. The original
     /// input arrays and their declared representation remain intact; subsequent
@@ -566,40 +571,29 @@ impl XASSpectrum {
         method: impl Into<Option<normalization::NormalizationMethod>>,
     ) -> Result<&mut Self, XAFSError> {
         self.refit_prepared = self.prepared_space.is_some();
-        let method = method.into();
-        self.invalidate_derived();
-        if let Some(method) = method {
-            self.normalization = Some(method);
-        } else {
-            let normalization_method = normalization::PrePostEdge::new();
-            self.normalization = Some(normalization::NormalizationMethod::PrePostEdge(
-                normalization_method,
-            ));
-        }
-
-        self.normalization_edge_step_override =
-            self.normalization.as_ref().and_then(|m| m.get_edge_step());
-        let e0 = self
-            .normalization
-            .as_ref()
-            .and_then(|m| m.get_e0())
-            .or(self.e0);
+        let mut method = method
+            .into()
+            .unwrap_or_else(normalization::NormalizationMethod::new);
+        self.normalization_edge_step_last_result = None;
+        self.normalization_edge_step_override = match &method {
+            normalization::NormalizationMethod::PrePostEdge(p) => match p.edge_step_source {
+                // Older populated methods did not distinguish an override from a result.
+                None if p.norm.is_some() => None,
+                Some(super::EdgeStepSource::Automatic(step)) if p.edge_step == Some(step) => None,
+                _ => p.edge_step,
+            },
+            normalization::NormalizationMethod::MBack(_) => None,
+        };
+        let e0 = method.get_e0().or(self.e0);
         if e0 != self.e0 {
             if let Some(background::BackgroundMethod::AUTOBK(method)) = self.background.as_mut() {
                 method.ek0 = e0;
             }
         }
         self.e0 = e0;
-        if let Some(normalization_method) = self.normalization.as_mut() {
-            if e0.is_some() {
-                normalization_method.set_e0(e0);
-            }
-        } else {
-            return Err(DataError::MissingData {
-                field: "normalization method".to_string(),
-            }
-            .into());
-        }
+        method.set_e0(e0);
+        self.normalization = Some(method);
+        self.invalidate_derived();
 
         Ok(self)
     }
@@ -669,20 +663,19 @@ impl XASSpectrum {
     /// Take ownership of background settings and clear background and Fourier results.
     /// Pass [`crate::AUTOBK`] directly, a method enum, or an optional enum.
     /// `None` selects default AUTOBK; existing normalization is retained. No background
-    /// calculation is performed by this setter.
+    /// calculation is performed by this setter. In rexafs 0.2.18,
+    /// a supplied method retains its settings and optional standard, while its
+    /// background, χ(E), k and χ(k) arrays are discarded.
     pub fn set_background_method(
         &mut self,
         method: impl Into<Option<background::BackgroundMethod>>,
     ) -> Result<&mut Self, XAFSError> {
-        let method = method.into();
+        self.background = Some(
+            method
+                .into()
+                .unwrap_or_else(background::BackgroundMethod::new),
+        );
         self.invalidate_background();
-        if let Some(method) = method {
-            self.background = Some(method);
-        } else {
-            let backgound_method = background::AUTOBK::new();
-            self.background = Some(background::BackgroundMethod::AUTOBK(backgound_method));
-        }
-
         Ok(self)
     }
 
@@ -899,6 +892,7 @@ impl XASSpectrum {
                 if p.norm.is_some() {
                     p.edge_step = self.normalization_edge_step_override;
                 }
+                p.edge_step_source = None;
                 p.pre_edge = None;
                 p.post_edge = None;
                 p.norm = None;
@@ -1378,9 +1372,9 @@ impl XASSpectrum {
     /// before calculation, for MBACK (which checks its own regions) and for the
     /// legacy `ndarray-compat` backend. Calculates nothing.
     pub fn range_adjustments(&self) -> Vec<super::ranges::RangeAdjustment> {
-        let mut adjustments = Vec::new();
         #[cfg(not(feature = "ndarray-compat"))]
         if let Some(energy) = &self.energy {
+            let mut adjustments = Vec::new();
             if let Some(normalization::NormalizationMethod::PrePostEdge(method)) =
                 &self.normalization
             {
@@ -1393,8 +1387,9 @@ impl XASSpectrum {
                     adjustments.extend(method.range_adjustments(energy));
                 }
             }
+            return adjustments;
         }
-        adjustments
+        Vec::new()
     }
 
     /// Reasons not to trust the calculated normalization (since 0.2.15).
@@ -1745,7 +1740,8 @@ pub mod tests {
         let test_file = String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS.dat";
         let mut xafs_group = io::load_spectrum_QAS_trans(&test_file).unwrap();
 
-        let _ = xafs_group.normalize();
+        xafs_group.normalize().unwrap();
+        assert!(xafs_group.range_adjustments().is_empty());
 
         let reference_path =
             String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS_pre_post_edge_expected.dat";
@@ -1758,6 +1754,24 @@ pub mod tests {
         norm.iter()
             .zip(expected_norm.iter())
             .for_each(|(x, y)| assert_abs_diff_eq!(x, y, epsilon = TEST_TOL_LESS_ACC));
+    }
+
+    #[test]
+    #[cfg(not(feature = "ndarray-compat"))]
+    fn range_adjustments_report_only_calculated_limits() {
+        let test_file = String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS.dat";
+        let mut spectrum = io::load_spectrum_QAS_trans(&test_file).unwrap();
+        spectrum
+            .set_normalization_method(normalization::NormalizationMethod::default())
+            .unwrap();
+        assert!(spectrum.range_adjustments().is_empty());
+
+        spectrum.normalize().unwrap();
+        let end = spectrum.energy.as_ref().unwrap().as_slice().last().unwrap();
+        let used = end - spectrum.e0().unwrap();
+        assert!(spectrum.range_adjustments().iter().any(|a| {
+            a.field == "norm_end" && a.requested == 2000.0 && (a.used - used).abs() < 1e-9
+        }));
     }
 
     #[test]

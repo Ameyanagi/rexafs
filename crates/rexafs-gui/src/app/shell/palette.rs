@@ -418,6 +418,21 @@ impl StudioApp {
         self.run_palette_cmd(cmd, cx);
     }
 
+    pub(super) fn open_recent_project(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        match validate_recent_project(
+            &mut self.structure.settings.recent_projects,
+            &path,
+            std::path::Path::is_file,
+        ) {
+            Ok(()) => self.load_project_path(path, cx),
+            Err(message) => {
+                self.set_status(crate::app::StatusKind::Error, message);
+                self.persist_recent_locations();
+            }
+        }
+        cx.notify();
+    }
+
     fn run_palette_cmd(&mut self, cmd: PaletteCmd, cx: &mut Context<Self>) {
         match cmd {
             PaletteCmd::Stage(stage) => self.set_stage(stage, cx),
@@ -441,19 +456,7 @@ impl StudioApp {
             PaletteCmd::SaveProject => self.save_project(cx),
             PaletteCmd::OpenProject => self.open_project(cx),
             PaletteCmd::OpenFolder => self.open_folder(cx),
-            PaletteCmd::RecentProject(path) => {
-                match validate_recent_project(
-                    &mut self.structure.settings.recent_projects,
-                    &path,
-                    std::path::Path::is_file,
-                ) {
-                    Ok(()) => self.load_project_path(path, cx),
-                    Err(message) => {
-                        self.status = message.into();
-                        self.persist_recent_locations();
-                    }
-                }
-            }
+            PaletteCmd::RecentProject(path) => self.open_recent_project(path, cx),
             PaletteCmd::RecentFolder(path) => {
                 match validate_recent_folder(
                     &mut self.structure.settings.recent_import_folders,
@@ -646,7 +649,7 @@ impl StudioApp {
             self.clear_selection(cx);
             return;
         }
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         self.sync_param_fields(cx);
         cx.notify();
     }

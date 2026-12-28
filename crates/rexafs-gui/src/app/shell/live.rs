@@ -50,7 +50,8 @@ pub(crate) struct LiveState {
     accepted_sources: std::collections::BTreeSet<PathBuf>,
     recoveries: Vec<(PathBuf, LiveConfig)>,
     menu: Option<LiveMenu>,
-    menu_cursor: Option<usize>,
+    menu_items: Vec<gpui::FocusHandle>,
+    menu_scroll: gpui::ScrollHandle,
     menu_floating: bool,
     return_focus: Option<gpui::FocusHandle>,
     advanced: bool,
@@ -61,11 +62,13 @@ pub(crate) struct LiveState {
     monitor_docked: bool,
     monitor_window: Option<gpui::AnyWindowHandle>,
     monitor_plot: Option<Entity<RuvizPlot>>,
+    cursor: Option<monitor::LivePosition>,
     held_frame: Option<crate::group_identity::GroupId>,
     held_average: Option<crate::params::DerivedSpectrum>,
     channel: Option<String>,
     display: LiveDisplay,
     plot_key: String,
+    trend_key: String,
     plot_generation: u64,
     show_issues: bool,
     channel_choices: Vec<String>,
@@ -87,7 +90,9 @@ pub(crate) struct LiveState {
     fit_trend_path: usize,
     fit_trend_error: String,
     fit_trend_errors: bool,
-    fit_trend_cache: BTreeMap<String, Result<crate::series_fits::FitSummary, String>>,
+    fit_trend_estimate: Option<String>,
+    fit_trend_cache: fit_trends::FitTrendCache,
+    exafs_index: BTreeMap<String, usize>,
     monitor_trend: Option<Entity<RuvizPlot>>,
     monitor_fit_curve: bool,
 }
@@ -119,7 +124,8 @@ impl Default for LiveState {
             recoveries: Vec::new(),
             plotted_group: None,
             menu: None,
-            menu_cursor: None,
+            menu_items: Vec::new(),
+            menu_scroll: gpui::ScrollHandle::new(),
             menu_floating: false,
             return_focus: None,
             advanced: false,
@@ -129,11 +135,13 @@ impl Default for LiveState {
             monitor_docked: false,
             monitor_window: None,
             monitor_plot: None,
+            cursor: None,
             held_frame: None,
             held_average: None,
             channel: None,
             display: LiveDisplay::Latest,
             plot_key: String::new(),
+            trend_key: String::new(),
             plot_generation: 0,
             show_issues: false,
             channel_choices: Vec::new(),
@@ -155,16 +163,57 @@ impl Default for LiveState {
             fit_trend_path: 0,
             fit_trend_error: String::new(),
             fit_trend_errors: true,
-            fit_trend_cache: BTreeMap::new(),
+            fit_trend_estimate: None,
+            fit_trend_cache: fit_trends::FitTrendCache::default(),
+            exafs_index: BTreeMap::new(),
             monitor_trend: None,
             monitor_fit_curve: false,
         }
     }
 }
 impl LiveState {
+    /// True while a worker can still change or hold this state. A paused
+    /// session stays active until its current poll has been published.
+    pub(crate) fn is_active(&self) -> bool {
+        self.running || self.busy
+    }
     pub fn stop(&mut self) {
         self.running = false;
         self.cancel.store(true, Ordering::Relaxed);
+    }
+    fn clear_display(&mut self) {
+        self.plot = None;
+        self.trend = None;
+        self.monitor_plot = None;
+        self.monitor_trend = None;
+        self.plotted_group = None;
+        self.plot_key.clear();
+        self.trend_key.clear();
+        self.cursor = None;
+        self.follow = true;
+        self.held_frame = None;
+        self.held_average = None;
+        self.plot_error = None;
+        self.plotted_label.clear();
+        self.plot_value = None;
+        self.plotted_fit_status = None;
+        self.plot_updating = false;
+        self.plot_generation += 1;
+        self.fit_parameters.clear();
+        self.fit_trend_estimate = None;
+    }
+    pub(super) fn reset_session_view(&mut self) {
+        self.clear_display();
+        self.channel = None;
+        self.average_errors.clear();
+        self.exafs_error = None;
+        self.fit_trend = 0;
+        self.fit_trend_path = 0;
+        self.fit_trend_edit = false;
+        self.fit_trend_fields.clear();
+        self.fit_trend_error.clear();
+        self.fit_trend_cache.clear();
+        self.exafs_index.clear();
     }
 }
 impl Drop for LiveState {
@@ -180,10 +229,27 @@ struct PreparedLive {
     count: usize,
 }
 
+fn initial_live_filter(
+    folder: Option<&std::path::Path>,
+    selected: Option<&std::path::Path>,
+) -> String {
+    selected
+        .filter(|path| folder.is_some() && path.parent() == folder)
+        .and_then(|path| path.extension()?.to_str())
+        .filter(|ext| !ext.is_empty() && ext.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .map(|ext| format!("*.{ext}"))
+        .unwrap_or_else(|| "*.qd".into())
+}
+
 impl StudioApp {
     pub(crate) fn open_live(&mut self, cx: &mut Context<Self>) {
         self.live.open = true;
         if self.live.fields.is_empty() {
+            let selected = self
+                .selected
+                .filter(|&ix| ix < self.catalog.len())
+                .map(|ix| self.catalog.path(ix));
+            let filter = initial_live_filter(self.source_dir.as_deref(), selected.as_deref());
             let folder = self
                 .source_dir
                 .as_ref()
@@ -191,7 +257,7 @@ impl StudioApp {
                 .unwrap_or_default();
             for (name, text) in [
                 ("Live folder", folder),
-                ("Filename filter", "*.qd".into()),
+                ("Filename filter", filter),
                 ("Stable observations", "3".into()),
                 ("Check interval (seconds)", "1".into()),
                 ("Scans per average", "10".into()),
@@ -318,7 +384,7 @@ impl StudioApp {
                 },
                 other => other,
             },
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
         })
     }
     fn choose_live_folder(&mut self, cx: &mut Context<Self>) {
@@ -418,7 +484,7 @@ impl StudioApp {
                         if let Some(recipe) = &config.exafs {
                             let spectrum=prepare_preview(scan,&signal.mapping,&config.settings,crate::params::RequiredStage::Background)?;
                             let directory=tempfile::tempdir().map_err(|e|e.to_string())?;
-                            let result=recipe.evaluate(&spectrum,directory.path())?;
+                            let result=recipe.evaluate(&spectrum,&config.settings,directory.path())?;
                             if result.solver_report.as_ref().is_some_and(|r|!r.converged) {return Err(format!("{}: EXAFS preview did not converge",signal.name));}
                             if exafs_preview.is_none(){exafs_preview=Some(result);}
                         }
@@ -611,21 +677,16 @@ impl StudioApp {
                 self.peaks.archive.runs.push(Arc::new(run));
             }
         }
-        self.live.plot = None;
-        self.live.trend = None;
-        self.live.plotted_group = None;
-        self.live.plot_key.clear();
-        self.live.channel = None;
-        self.live.held_frame = None;
-        self.live.held_average = None;
-        self.live.monitor_plot = None;
-        self.live.plot_error = None;
-        self.live.plotted_label.clear();
-        self.live.plot_value = None;
-        self.live.plot_updating = false;
-        self.live.plot_generation += 1;
-        self.live.average_dirty = engine.store.config.merge != LiveMerge::Individual;
-        self.live.display = if self.live.average_dirty {
+        self.live.reset_session_view();
+        let active_session = &self.measurements.archive.live_sessions[index];
+        self.live
+            .fit_trend_cache
+            .sync_scope(fit_trends::FitTrendScope::from_session(active_session));
+        for (row_idx, row) in active_session.exafs.iter().enumerate() {
+            self.live.exafs_index.insert(row.key.clone(), row_idx);
+        }
+        self.live.average_dirty = false;
+        self.live.display = if engine.store.config.merge != LiveMerge::Individual {
             LiveDisplay::Average
         } else {
             LiveDisplay::Latest
@@ -672,14 +733,6 @@ impl StudioApp {
         }
         self.live.cancel = Arc::new(AtomicBool::new(false));
         self.live.running = true;
-        if self.live.session.is_some_and(|i| {
-            self.measurements.archive.live_sessions[i]
-                .config
-                .exafs
-                .is_some()
-        }) {
-            self.live.average_dirty = true;
-        }
         if let Some(i) = self.live.session {
             self.measurements.archive.live_sessions[i].stopped = false;
             let peak_id = self.measurements.archive.live_sessions[i].peak_run_id();
@@ -723,21 +776,34 @@ impl StudioApp {
                     } else {
                         Vec::new()
                     };
-                    let averages = (average_dirty
-                        || result.as_ref().is_ok_and(|r| !r.is_empty())
-                        || !committed_before_error.is_empty())
-                    .then(|| build_averages(&engine.store, &cancel));
-                    let exafs = if averages.is_some() || engine.store.config.exafs.is_some() {
-                        Some(build_exafs(
-                            &engine.store,
-                            averages
-                                .as_ref()
-                                .and_then(|a| a.as_ref().ok())
-                                .map(Vec::as_slice)
-                                .unwrap_or(&[]),
-                            true,
-                            &cancel,
-                        ))
+                    let has_arrivals = result.as_ref().is_ok_and(|r| !r.is_empty())
+                        || !committed_before_error.is_empty();
+                    let averages = if engine.store.config.merge != LiveMerge::Individual
+                        && (average_dirty || has_arrivals || engine.has_pending_averages())
+                    {
+                        match engine.update_averages(average_dirty, &cancel) {
+                            Ok(Some(update)) => Some(Ok(update)),
+                            Ok(None) => None,
+                            Err(error) => Some(Err(error)),
+                        }
+                    } else {
+                        None
+                    };
+                    let changed_averages = averages
+                        .as_ref()
+                        .and_then(|a| a.as_ref().ok())
+                        .map(|u| u.changed.as_slice())
+                        .unwrap_or(&[]);
+                    let should_update_exafs = engine.store.config.exafs.is_some()
+                        && (has_arrivals
+                            || !changed_averages.is_empty()
+                            || engine.has_pending_exafs());
+                    let exafs = if should_update_exafs {
+                        match engine.update_exafs(changed_averages, true, &cancel) {
+                            Ok(rows) if rows.is_empty() => None,
+                            Ok(rows) => Some(Ok(rows)),
+                            Err(error) => Some(Err(error)),
+                        }
                     } else {
                         None
                     };
@@ -758,30 +824,44 @@ impl StudioApp {
                     }
                     app.live.busy = false;
                     app.live.engine = Some(engine);
+                    let progress_changed = app.live.progress != progress;
                     app.live.progress = progress;
+                    let mut ui_changed = progress_changed || !app.live.running;
                     match result {
-                        Ok(records) => app.publish_live(records, cx),
+                        Ok(records) => {
+                            if !records.is_empty() {
+                                app.publish_live(records, cx);
+                                ui_changed = true;
+                            }
+                        }
                         Err(e) => {
-                            app.publish_live(committed_before_error, cx);
+                            if !committed_before_error.is_empty() {
+                                app.publish_live(committed_before_error, cx);
+                            }
                             app.live.stop();
                             app.live.message = format!("Paused: {e}");
+                            ui_changed = true;
                         }
                     }
                     if let Some(averages) = averages {
-                        app.publish_live_averages(averages, cx);
+                        app.publish_live_averages(averages.map(|u| u.outputs), cx);
+                        ui_changed = true;
                     }
                     if let Some(exafs) = exafs {
                         app.publish_live_exafs(exafs, cx);
+                        ui_changed = true;
                     }
-                    app.refresh_live_spectrum(cx);
                     if app
                         .live
                         .session
                         .is_some_and(|i| app.measurements.archive.live_sessions[i].stopped)
                     {
                         app.complete_live_run();
+                        ui_changed = true;
                     }
-                    cx.notify();
+                    if ui_changed {
+                        cx.notify();
+                    }
                     app.live.running
                 })
                 .unwrap_or(false);
@@ -803,7 +883,9 @@ impl StudioApp {
         let Some(index) = self.live.session else {
             return;
         };
-        let session = self.measurements.archive.live_sessions[index].clone();
+        let session = &self.measurements.archive.live_sessions[index];
+        let peak_run = session.peak_run_id();
+        let directory = session.directory.clone();
         let Some(series_index) = self
             .measurements
             .archive
@@ -833,7 +915,7 @@ impl StudioApp {
             }
             self.measurements.archive.live_sessions[index]
                 .snapshots
-                .insert(session.directory.join(format!("{}.raw", record.revision)));
+                .insert(directory.join(format!("{}.raw", record.revision)));
             for mut frame in record.frames {
                 frame.group.id = self.next_group_id();
                 frame.row.frame.sequence =
@@ -844,7 +926,7 @@ impl StudioApp {
                         .archive
                         .runs
                         .iter_mut()
-                        .find(|r| r.id == session.peak_run_id())
+                        .find(|r| r.id == peak_run)
                 {
                     peak.sequence = frame.row.frame.sequence;
                     let run = Arc::make_mut(run);
@@ -865,11 +947,9 @@ impl StudioApp {
             }
         }
         if changed {
-            self.refresh_live_peak_trend(&session.peak_run_id(), cx);
+            self.refresh_live_peak_trend(&peak_run, cx);
             self.record("Live acquisition: committed frames added", None);
             self.rekey_after_catalog_change();
-        }
-        if changed {
             self.refresh_live_spectrum(cx);
         }
     }
@@ -902,6 +982,11 @@ impl StudioApp {
                     continue;
                 }
             };
+            // Removing an average keeps it out of the project while scans arrive.
+            // Undo restores the newest revision instead of a second copy.
+            if self.journal.hold_removed(&self.group_registry, &group) {
+                continue;
+            }
             if let Some(index) = self
                 .derived
                 .iter()
@@ -932,39 +1017,64 @@ impl StudioApp {
         let Some(index) = self.live.session else {
             return;
         };
+        let mut notify = false;
         match rows {
             Ok(rows) => {
-                self.live.exafs_error = None;
+                if self.live.exafs_error.take().is_some() {
+                    notify = true;
+                }
                 let session = &mut self.measurements.archive.live_sessions[index];
+                if self.live.exafs_index.len() != session.exafs.len() {
+                    self.live.exafs_index.clear();
+                    for (row_idx, saved) in session.exafs.iter().enumerate() {
+                        self.live.exafs_index.insert(saved.key.clone(), row_idx);
+                    }
+                }
                 let mut changed = false;
                 for mut row in rows {
                     // Embedded projects relocate retained arrays. Match the
                     // displayed output's locator while preserving fit identity.
-                    if let Some(source) = self.derived.iter().find_map(|g| {
-                        (g.group_id.as_ref() == Some(&row.group))
-                            .then_some(g.source.as_ref())
-                            .flatten()
-                    }) {
+                    if let Some(source) = self
+                        .group_registry
+                        .index(&row.group)
+                        .and_then(|i| i.checked_sub(crate::app::DERIVED_BASE))
+                        .and_then(|i| self.derived.get(i))
+                        .and_then(|g| g.source.as_ref())
+                    {
                         row.source = source.clone();
                     }
-                    if let Some(saved) = session.exafs.iter_mut().find(|r| r.key == row.key) {
+                    if let Some(&saved_idx) = self.live.exafs_index.get(&row.key)
+                        && let Some(saved) = session.exafs.get_mut(saved_idx)
+                        && saved.key == row.key
+                    {
                         if saved.source != row.source || saved.artifact != row.artifact {
                             *saved = row;
                             changed = true;
                         }
                     } else {
+                        let pos = session.exafs.len();
+                        self.live.exafs_index.insert(row.key.clone(), pos);
                         session.exafs.push(row);
                         changed = true;
                     }
                 }
                 if changed {
-                    self.live.plot_key.clear();
+                    notify = true;
+                    // The displayed fit key already includes the artifact digest.
+                    // Arrivals outside a held interval must leave its plot intact.
                     self.refresh_live_spectrum(cx);
                 }
             }
-            Err(error) => self.live.exafs_error = Some(error),
+            Err(error) => {
+                if self.live.exafs_error.as_deref() != Some(error.as_str()) {
+                    self.live.exafs_error = Some(error);
+                    notify = true;
+                }
+            }
         }
-        cx.notify();
+        if notify {
+            cx.notify();
+        }
     }
     fn recover_live(&mut self, directory: PathBuf, cx: &mut Context<Self>) {
         if self.live.busy {
@@ -977,13 +1087,11 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let engine = LiveEngine::open(LiveStore::open(&directory)?)?;
+                    let mut engine = LiveEngine::open(LiveStore::open(&directory)?)?;
                     let records = engine.store.records()?;
-                    let averages = build_averages(&engine.store, &AtomicBool::new(false));
-                    let exafs = build_exafs(
-                        &engine.store,
+                    let averages = engine.recover_averages(&AtomicBool::new(false));
+                    let exafs = engine.recover_exafs(
                         averages.as_ref().map(Vec::as_slice).unwrap_or(&[]),
-                        false,
                         &AtomicBool::new(false),
                     );
                     Ok::<_, String>((engine, records, averages, exafs))
@@ -1022,5 +1130,24 @@ fn live_axes(measurement: &Measurement) -> (&'static str, String) {
             ("k (Å⁻¹)", crate::plotting::chik_label(kweight as f64))
         }
         MeasurementSpace::Fourier => ("R (Å)", "|χ(R)|".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::initial_live_filter;
+    use std::path::Path;
+
+    #[test]
+    fn live_suggests_only_a_literal_extension_from_the_watched_folder() {
+        let folder = Some(Path::new("scans"));
+        assert_eq!(
+            initial_live_filter(folder, Some(Path::new("scans/Cu.01.XDI"))),
+            "*.XDI"
+        );
+        for file in ["other/Cu.xdi", "scans/Cu", "scans/Cu.", "scans/Cu.x?i"] {
+            assert_eq!(initial_live_filter(folder, Some(Path::new(file))), "*.qd");
+        }
+        assert_eq!(initial_live_filter(None, None), "*.qd");
     }
 }

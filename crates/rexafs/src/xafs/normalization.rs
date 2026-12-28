@@ -310,6 +310,10 @@ pub struct PrePostEdge {
     /// pre-edge at the energy sample nearest E0. A finite result is floored at
     /// 1e-12; inspect nonpositive or tiny jumps rather than trusting that floor.
     pub edge_step: Option<f64>,
+    /// How the last calculation obtained the step (since 0.2.18). Leave this
+    /// result at `None` when constructing settings. Set `edge_step` to supply a jump.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_step_source: Option<super::EdgeStepSource>,
     /// Fitted pre-edge background on the energy grid, in input mu units.
     /// `None` until normalization runs.
     pub pre_edge: Option<DVector<f64>>,
@@ -342,6 +346,7 @@ impl Default for PrePostEdge {
             n_victoreen: Some(0),
             e0: None,
             edge_step: None,
+            edge_step_source: None,
             pre_edge: None,
             post_edge: None,
             norm: None,
@@ -369,6 +374,7 @@ impl PrePostEdge {
             n_victoreen: None,
             e0: None,
             edge_step: None,
+            edge_step_source: None,
             pre_edge: None,
             post_edge: None,
             norm: None,
@@ -916,6 +922,15 @@ impl Normalization for PrePostEdge {
             flat[i] = norm[i];
         }
 
+        self.edge_step_source = Some(
+            if self.edge_step.is_none()
+                || self.edge_step_source == Some(super::EdgeStepSource::Automatic(edge_step))
+            {
+                super::EdgeStepSource::Automatic(edge_step)
+            } else {
+                super::EdgeStepSource::Explicit
+            },
+        );
         self.edge_step = Some(edge_step);
         self.pre_edge = Some(pre_edge);
         self.post_edge = Some(post_edge);
@@ -950,6 +965,9 @@ impl Normalization for PrePostEdge {
 
     fn set_edge_step(&mut self, edge_step: Option<f64>) -> &mut Self {
         self.edge_step = edge_step;
+        if self.norm.is_some() {
+            self.edge_step_source = edge_step.map(|_| super::EdgeStepSource::Explicit);
+        }
         self
     }
 }
@@ -989,6 +1007,7 @@ mod tests {
             n_victoreen: None,
             e0: Some(22118.8),
             edge_step: None,
+            edge_step_source: None,
             pre_edge: None,
             post_edge: None,
             norm: None,
@@ -1110,6 +1129,7 @@ mod tests {
             n_victoreen: None,
             e0: Some(22118.8),
             edge_step: Some(0.8614006777730155),
+            edge_step_source: None,
             pre_edge: None,
             post_edge: None,
             norm: None,

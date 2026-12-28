@@ -24,8 +24,12 @@ use std::{
 mod averages;
 pub(crate) mod exafs;
 mod store;
-pub use averages::{LiveAverage, build_averages};
-pub use exafs::{ExafsRecipe, ExafsRow, build_exafs, read_exafs};
+#[cfg(test)]
+use averages::{AverageStats, build_averages};
+pub use averages::{AverageUpdate, LiveAverage};
+pub use exafs::{ExafsRecipe, ExafsRow, read_exafs};
+#[cfg(test)]
+use exafs::{ExafsStats, build_exafs};
 pub use store::{LiveStore, discover, root};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -351,7 +355,7 @@ pub enum SourceState {
     Missing(String),
     Excluded,
 }
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct LiveProgress {
     pub discovered: usize,
     pub waiting: usize,
@@ -370,6 +374,8 @@ pub struct LiveEngine {
     observed: BTreeMap<PathBuf, crate::live_intake::Fingerprint>,
     cursor: Option<PathBuf>,
     baseline: BTreeMap<PathBuf, String>,
+    averages: averages::AverageTracker,
+    exafs: exafs::ExafsTracker,
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -459,11 +465,63 @@ impl LiveEngine {
             observed: BTreeMap::new(),
             cursor: None,
             baseline,
+            averages: Default::default(),
+            exafs: Default::default(),
         })
     }
     pub fn retry(&mut self) {
         self.states
             .retain(|_, state| !matches!(state, SourceState::Review(_) | SourceState::Missing(_)));
+    }
+    /// Replay committed ledger records into the incremental average accumulators
+    /// and return all recovered averages.
+    pub fn recover_averages(&mut self, cancel: &AtomicBool) -> Result<Vec<LiveAverage>, String> {
+        self.averages.recover(&self.store, cancel)
+    }
+    /// Incrementally fold newly committed records into per-channel/batch
+    /// accumulators, rebuilding only groups affected by source replacements.
+    /// Returns `Ok(None)` when nothing changed and `force` is false.
+    pub fn update_averages(
+        &mut self,
+        force: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Option<AverageUpdate>, String> {
+        self.averages.update(&self.store, force, cancel)
+    }
+    /// Load retained EXAFS fit indexes once after reopening and queue any
+    /// unfitted outputs without starting calculations.
+    pub fn recover_exafs(
+        &mut self,
+        averages: &[LiveAverage],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<ExafsRow>, String> {
+        self.exafs.recover(&self.store, averages, cancel)
+    }
+    /// Reconcile only newly committed records, newly updated averages, and
+    /// unresolved EXAFS identities. Idle passes perform no historical ledger
+    /// decodes or index reads.
+    pub fn update_exafs(
+        &mut self,
+        changed_averages: &[LiveAverage],
+        compute: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<ExafsRow>, String> {
+        self.exafs
+            .update(&self.store, changed_averages, compute, cancel)
+    }
+    pub fn has_pending_averages(&self) -> bool {
+        self.averages.has_pending()
+    }
+    pub fn has_pending_exafs(&self) -> bool {
+        self.exafs.has_pending()
+    }
+    #[cfg(test)]
+    pub fn average_stats(&self) -> AverageStats {
+        self.averages.stats
+    }
+    #[cfg(test)]
+    pub fn exafs_stats(&self) -> ExafsStats {
+        self.exafs.stats
     }
     pub fn progress(&self) -> LiveProgress {
         let mut out = LiveProgress {
@@ -742,7 +800,7 @@ impl LiveEngine {
             source: snapshot.source.clone(),
             revision: snapshot.revision.clone(),
             completion: snapshot.completion.clone(),
-            completed_at: chrono::Utc::now().to_rfc3339(),
+            completed_at: crate::timestamp::now(),
             frames,
         }))
     }

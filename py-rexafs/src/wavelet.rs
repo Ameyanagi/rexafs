@@ -18,7 +18,7 @@ fn dictionary<'py>(py: Python<'py>, json: String) -> PyResult<Bound<'py, PyAny>>
 /// requested settings, its warnings report the range used, and a range wholly outside
 /// the data raises.
 /// Advanced radii replace the generated R grid; nfft never silently truncates input.
-#[pyclass(name = "Wavelet", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "Wavelet", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyWavelet {
     pub inner: rexafs::Wavelet,
@@ -104,7 +104,7 @@ impl PyWavelet {
 /// k/r are physical coordinates. W has units of k**weight * chi under cauchy_v1,
 /// distinct from ordinary Fourier-transform scaling. Colors do not define a metric.
 /// to_json retains full numerical data and preparation provenance, not a texture.
-#[pyclass(name = "WaveletMap", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "WaveletMap", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyWaveletMap {
     pub inner: rexafs::WaveletMap,
@@ -303,12 +303,7 @@ impl PyWaveletMap {
 /// Immutable native wavelet region statistic, with exact bounds and convention.
 /// Units equal k**weight * chi because dk (inverse angstroms) times dR (angstroms)
 /// cancel. This is a descriptive transform metric, not a chemical concentration.
-#[pyclass(
-    name = "WaveletRegionValue",
-    module = "rexafs",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "WaveletRegionValue", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyWaveletRegionValue {
     inner: rexafs::WaveletRegionValue,

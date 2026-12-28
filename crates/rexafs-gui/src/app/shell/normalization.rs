@@ -41,6 +41,10 @@ pub(crate) struct NormalizationState {
     identity_hint: String,
 }
 impl NormalizationState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.busy
+    }
     fn sync_editor(
         &mut self,
         group: Option<crate::group_identity::GroupId>,
