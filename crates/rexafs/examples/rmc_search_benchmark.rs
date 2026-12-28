@@ -9,13 +9,18 @@
 //! The corrected control starts once and admits only a new gradient proposal
 //! beside the unchanged elite, with no crossover or local moves. It stops
 //! at the first failed update. Its best score remains available thereafter.
-//! The local controls use the guided mutation rules without radial updates.
+//! The local controls use the guided mutation rules without gradient updates.
 //! The last unit may finish after the deadline. Its result is excluded and its
 //! work still appears in the process time and cache statistics.
 //!
 //! The input must describe one structure and one fixed-energy, unpolarized
 //! dataset with exact prepared scattering. See `doc/rmc-gradient.md` for the
 //! protocol. Use the full saved state for independent score and geometry checks.
+//! Put `--all-paths` before the request to use higher-order derivatives
+//! during gradient starts and guided population updates.
+//! New fits differentiate pairs and triangles. Pass `--single` first for
+//! the radial model used in 0.2.18, or `--important-paths` for screening.
+//! The saved radius and leg limits still govern the full score.
 mod rmc_input;
 
 use rexafs::rmc::{
@@ -24,12 +29,14 @@ use rexafs::rmc::{
 };
 use rmc_input::Request;
 use serde_json::{json, Value};
-use std::{env, fs, time::Instant};
+use std::{fs, time::Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let (paths, args) = rmc_input::gradient_args();
     let [path, method, seed, budget] = args.as_slice() else {
-        return Err("usage: rmc_search_benchmark REQUEST.json METHOD SEED SECONDS".into());
+        return Err(
+            "usage: rmc_search_benchmark [--single|--single-double|--important-paths|--all-paths] REQUEST.json METHOD SEED SECONDS".into(),
+        );
     };
     let seed: u64 = seed.parse()?;
     let budget: f64 = budget.parse()?;
@@ -46,6 +53,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "corrected" => (true, 1, true, 0),
         _ => return Err("use gradient, rmc, genetic, hybrid, seeded, seeded-hybrid, local, local-hybrid, guided, guided-hybrid or corrected".into()),
     };
+    if paths.is_some() && starts == 0 && method != "gradient" {
+        return Err("the path selection requires a method that uses gradients".into());
+    }
     let mut input: Value = serde_json::from_slice(&fs::read(path)?)?;
     let Request {
         problem,
@@ -71,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     acceleration.cache_bytes = 256 * 1024 * 1024;
     acceleration.max_contexts = acceleration.max_contexts.max(sites.len());
     let gradient = GradientSettings {
+        paths: paths.unwrap_or_default(),
         jitter: 0.015,
         ..Default::default()
     };

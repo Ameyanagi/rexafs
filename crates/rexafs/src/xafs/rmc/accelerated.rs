@@ -2,6 +2,7 @@
 mod adaptive_basis;
 #[path = "adaptive_control.rs"]
 mod adaptive_control;
+mod multiple;
 #[path = "prepared_monitor.rs"]
 mod prepared_monitor;
 mod radial;
@@ -12,6 +13,7 @@ use ::refeff::CancellationToken;
 use adaptive_basis::AdaptiveContext;
 pub use adaptive_basis::{AdaptiveBasisReport, AdaptiveBasisSettings};
 pub use adaptive_control::*;
+pub(super) use multiple::{MultiplePlan, PathJacobian};
 pub use prepared_monitor::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -378,6 +380,8 @@ pub struct PreparedRefeffCalculator {
     cancellation: CancellationToken,
     #[cfg(test)]
     pub(super) cancel_after_gradient_pass: bool,
+    #[cfg(test)]
+    pub(super) cancel_after_gradient_probe: bool,
     monitor: PreparedRefeffMonitor,
 }
 impl PreparedRefeffCalculator {
@@ -489,6 +493,8 @@ impl PreparedRefeffCalculator {
             cancellation: CancellationToken::default(),
             #[cfg(test)]
             cancel_after_gradient_pass: false,
+            #[cfg(test)]
+            cancel_after_gradient_probe: false,
         };
         calculator.validate_options(&calculator.options)?;
         Ok(calculator)
@@ -1058,6 +1064,9 @@ impl PreparedAbsorber {
                 identical_geometry,
             });
         }
+        // Every path visits the absorber. If it moved, avoid cloning and
+        // invalidating a complete snapshot before replacing every entry.
+        let previous = previous.filter(|_| !update.moved.contains(&request.absorber));
         let mut changed = vec![previous.is_none(); count];
         if let Some(p) = previous {
             for &atom in update.moved.iter() {
@@ -1260,7 +1269,7 @@ impl PreparedRefeffCalculator {
         // Different electronic contexts always have different keys. Even a
         // single absorber can have multiple identical GENFMT inputs.
         let prior = self.partial_curves.take();
-        let curves = (self.settings.basis == ScatteringBasis::Exact
+        let mut curves = (self.settings.basis == ScatteringBasis::Exact
             && !requests.is_empty()
             && requests.iter().all(|r| std::ptr::eq(r.k, requests[0].k)))
         .then(|| CurveIndex::for_grid(requests[0].k, prior));
@@ -1275,6 +1284,9 @@ impl PreparedRefeffCalculator {
             while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
             let setup_before = self.stats.setup_seconds;
+            if let Some(index) = &mut curves {
+                index.begin_group();
+            }
             let mut busy = 0;
             // Even a sweep of pure hits must return to the cancellation and
             // budget checks within one maximum-sized worker group.

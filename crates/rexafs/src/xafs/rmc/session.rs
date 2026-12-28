@@ -259,6 +259,12 @@ impl RmcCheckpoint {
         &self.initial
     }
 
+    /// Borrow the configuration and spectrum from which sampling would resume.
+    /// An uphill move can leave this state with a higher score than [`Self::best`].
+    pub fn current(&self) -> &EnsembleState {
+        &self.current
+    }
+
     /// Borrow the lowest-scoring state retained by the session.
     pub fn best(&self) -> &EnsembleState {
         &self.best

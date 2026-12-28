@@ -1,4 +1,4 @@
-//! Tabulate only the varying two-leg terms of the prepared model.
+//! Tabulate varying pairs and retain the requested multiple-scattering sites.
 use super::*;
 use ::refeff::exafs_gradient::{RadialTable, ScatteringPair, SingleScatteringModel};
 use std::ops::Range;
@@ -20,7 +20,7 @@ impl PreparedRefeffCalculator {
         limits: &[f64],
         report: &mut GradientReport,
         deadline: Instant,
-    ) -> Result<(SingleScatteringModel, Vec<f64>), RmcError> {
+    ) -> Result<(SingleScatteringModel, Vec<f64>, MultiplePlan), RmcError> {
         let problem = checkpoint.problem();
         let initial = checkpoint.initial();
         let settings = checkpoint.settings();
@@ -47,6 +47,7 @@ impl PreparedRefeffCalculator {
             .map(|p| p.minimum)
             .fold(settings.moves.min_distance, f64::min);
         let mut pairs = Vec::new();
+        let mut sites = Vec::new();
         for (d, data) in problem.datasets.iter().enumerate() {
             let mut environments = HashMap::new();
             require(
@@ -84,6 +85,20 @@ impl PreparedRefeffCalculator {
                     let key = self.key(request)?;
                     self.ensure(&key, request)?;
                     let site = &self.contexts[&key];
+                    if report.settings.paths != GradientPaths::Single
+                        && self.settings.catalogue.max_legs > 2
+                        && weight != 0.
+                    {
+                        sites.push(multiple::DerivativeSite {
+                            key,
+                            dataset: d,
+                            structure: s,
+                            first_atom,
+                            weight,
+                            context: Arc::clone(&site.context),
+                            catalogue: Arc::clone(&site.catalogue),
+                        });
+                    }
                     let indices = environments
                         .entry(site.context.identity().to_owned())
                         .or_insert_with(HashMap::new);
@@ -199,6 +214,15 @@ impl PreparedRefeffCalculator {
             );
         }
         let model = SingleScatteringModel::new(movable.len(), tables, pairs).map_err(numerical)?;
-        Ok((model, residual))
+        Ok((
+            model,
+            residual,
+            MultiplePlan {
+                mode: report.settings.paths,
+                sites,
+                columns,
+                remaining_bytes,
+            },
+        ))
     }
 }

@@ -1,9 +1,26 @@
 //! Read the scientific inputs of a saved RMC request without resuming the job.
 use rexafs::rmc::{
-    AccelerationSettings, EnsembleProblem, RefeffOptions, ScatteringBasis, SessionSettings,
+    AccelerationSettings, EnsembleProblem, GradientPaths, RefeffOptions, ScatteringBasis,
+    SessionSettings,
 };
 use serde_json::{from_value, Value};
 use std::error::Error;
+
+/// Keep the saved radius and maximum leg count for scoring. Select
+/// derivatives with `--single` (pairs), `--single-double` (default),
+/// `--important-paths` (rank longer paths) or `--all-paths`.
+pub fn gradient_args() -> (Option<GradientPaths>, Vec<String>) {
+    let mut args = std::env::args().skip(1).peekable();
+    let paths = [
+        ("--single", GradientPaths::Single),
+        ("--single-double", GradientPaths::SingleAndDouble),
+        ("--important-paths", GradientPaths::Important),
+        ("--all-paths", GradientPaths::All),
+    ]
+    .into_iter()
+    .find_map(|(flag, mode)| args.next_if(|s| s == flag).map(|_| mode));
+    (paths, args.collect())
+}
 
 pub struct Request {
     pub problem: EnsembleProblem,

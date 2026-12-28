@@ -19,18 +19,27 @@
 //! `refeff-runner` for `RefeffCalculator`. Finite clusters and explicit periodic
 //! cells are supported. `PreparedRefeffCalculator` adds an immutable path catalogue,
 //! bounded batches and exact affected-path caching by default. Use
-//! `AccelerationSettings::default()` for this recommended mode. For a fast,
-//! optional coordinate fit before any Monte Carlo attempts, call
-//! `RmcSession::initialize_gradient` with [`GradientSettings::default()`].
-//! It uses a radial single-scattering approximation for proposals and requires
-//! a lower full prepared score before changing the state. Frozen/adaptive
-//! representative bases are experimental, disabled by default, and require
-//! explicit opt-in. The experimental `AdaptiveBasisController` schedules exact
-//! audits and transactional stage changes; independent accuracy and end-to-end
-//! speed still need qualification.
-//! Atom order is
-//! stable and there is no symmetry expansion
-//! during refinement. Results are owned and serializable. Inputs remain unchanged.
+//! `AccelerationSettings::default()` for this recommended mode. Frozen and
+//! adaptive representative bases are experimental and disabled by default.
+//! The experimental `AdaptiveBasisController` schedules exact audits and
+//! transactional stage changes. Accuracy and speed still need qualification.
+//!
+//! For an optional coordinate fit before the first Monte Carlo move, call
+//! `RmcSession::initialize_gradient` with [`GradientSettings::default()`] on a
+//! fresh session with fixed ΔE₀, unpolarized data and exact prepared paths.
+//! In the unreleased build, [`GradientPaths::SingleAndDouble`] is the default.
+//! Two-leg paths provide distance information and three-leg paths add angular
+//! sensitivity. Acceptance requires a lower full score, including structural
+//! penalties and all paths within the configured limits. By default these
+//! allow up to four legs and a half-path length of at most 4 Å.
+//! Use [`GradientPaths::All`] to differentiate every varying path or
+//! [`GradientPaths::Important`] to prioritize paths by estimated distance
+//! sensitivity. This estimate can miss angular effects. Saved settings
+//! without a path choice retain the [`GradientPaths::Single`] behavior of
+//! 0.2.18. See the [gradient guide](https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md).
+//!
+//! Refinement preserves atom order and does not expand the structure by
+//! symmetry. Results are owned and serializable. Inputs remain unchanged.
 //!
 //! For dataset d with the default k-space objective, the spectral term is
 //! `F_d = weight_d / N_d * Σ_i [(k_i / k_ref)^w (model_i − chi_i) / sigma_i]²`,

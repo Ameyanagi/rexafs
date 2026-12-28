@@ -275,18 +275,28 @@ pub(super) struct CurveIndex {
     entries: Mutex<HashMap<ExactPathKey, CurveSlot>>,
 }
 
+// Distinct Cartesian probes can have exactly the same GENFMT lengths and
+// angles. Keep a bounded set of those spectra alive on just one dataset grid.
+pub(super) struct DerivativeGrid {
+    curves: CurveIndex,
+    retained: Mutex<Vec<Arc<Vec<f64>>>>,
+    limit: usize,
+}
+
+impl DerivativeGrid {
+    pub fn new(k: &[f64]) -> Self {
+        Self {
+            curves: CurveIndex::for_grid(k, None),
+            retained: Mutex::default(),
+            limit: (8 * 1024 * 1024 / size_of_val(k)).min(MAX_SHARED_CURVES),
+        }
+    }
+}
+
 impl CurveIndex {
     pub fn for_grid(k: &[f64], previous: Option<Self>) -> Self {
-        if let Some(mut index) = previous {
-            // Start fresh once the index fills so long runs can keep sharing
-            // new paths without any unbounded growth or per-move scans.
-            let count = index
-                .entries
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner())
-                .len();
-            if count < MAX_SHARED_CURVES
-                && k.len() == index.k.len()
+        if let Some(index) = previous {
+            if k.len() == index.k.len()
                 && k.iter()
                     .zip(index.k.iter())
                     .all(|(a, b)| a.to_bits() == b.to_bits())
@@ -299,6 +309,16 @@ impl CurveIndex {
             entries: Mutex::default(),
         }
     }
+
+    // A single large batch of displaced absorbers can fill the index many
+    // times. Reset between worker groups, while no calculation holds a slot.
+    // Retain the allocation and all spectra owned by the snapshots.
+    pub fn begin_group(&mut self) {
+        let entries = self.entries.get_mut().unwrap_or_else(|e| e.into_inner());
+        if entries.len() >= MAX_SHARED_CURVES {
+            entries.clear();
+        }
+    }
 }
 
 #[derive(Eq, PartialEq, Hash)]
@@ -306,6 +326,105 @@ struct ExactPathKey {
     electronics: usize,
     potentials: Vec<usize>,
     geometry: Vec<u64>,
+}
+
+// A rigid rotation can preserve an unpolarized curve while rotating its
+// Cartesian derivatives. Keep the original absorber-relative coordinates for
+// every probe. The calculator keeps the electronic contexts alive.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub(super) struct DerivativeGeometry {
+    electronics: usize,
+    potentials: Array1<usize>,
+    positions_bohr: Array2<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum ProbeAxes {
+    // Rows of the canonical path that share the same atomic displacement.
+    Cartesian(u8),
+    // Visits to each of the two points in the local frame (a, x, y).
+    Triangle([u8; 2]),
+}
+
+impl DerivativeGeometry {
+    // Translating a periodic walk and subtracting the new absorber can
+    // introduce a few ulps per coordinate. For long walks, use 2⁻⁴³ bohr
+    // (about 6×10⁻¹⁴ Å) bins *only* for grouping probes. This is more than
+    // nine orders of magnitude below the central difference. Evaluate the
+    // first geometry unchanged, with its actual potentials, on this grid.
+    // Neither the exact score nor the radius comparison uses this key.
+    pub(super) fn probe_key(self: &Arc<Self>) -> Arc<Self> {
+        if self.positions_bohr.nrows() < 4 {
+            return Arc::clone(self);
+        }
+        let mut key = self.as_ref().clone();
+        key.positions_bohr.mapv_inplace(|bits| {
+            let n = (f64::from_bits(bits) * (1_u64 << 43) as f64).round();
+            if n == 0. {
+                0
+            } else {
+                n.to_bits()
+            }
+        });
+        Arc::new(key)
+    }
+
+    // An unpolarized walk visiting just two points besides the absorber
+    // depends on three coordinates, even if it revisits any of the vertices.
+    // Put the absorber at zero and the other points at (a,0,0) and (x,y,0).
+    // The matrices map derivatives with respect to (a,x,y) back to Cartesian
+    // coordinates. Each visit mask must move as a unit.
+    pub(super) fn triangle_frame(&mut self) -> Option<([nalgebra::Matrix3<f64>; 2], [u8; 2])> {
+        use nalgebra::{Matrix3, Vector3};
+        let mut points = [Vector3::zeros(); 2];
+        let mut masks = [0u8; 2];
+        for row in 0..self.positions_bohr.nrows() - 1 {
+            // Only the absorber in the central image has potential zero.
+            if self.potentials[row] == 0 {
+                continue;
+            }
+            let point = Vector3::from_fn(|j, _| f64::from_bits(self.positions_bohr[(row, j)]));
+            if point == Vector3::zeros() {
+                return None;
+            }
+            let group = (0..2).find(|&i| masks[i] == 0 || points[i] == point)?;
+            points[group] = point;
+            masks[group] |= 1 << row;
+        }
+        if masks[1] == 0 {
+            return None;
+        }
+        let [p, q] = points;
+        let a = p.norm();
+        let u = p / a;
+        let x = u.dot(&q);
+        let perpendicular = q - u * x;
+        let y = perpendicular.norm();
+        // The plane normal is ill-conditioned near collinearity. Keep the
+        // original Cartesian probes for that case, including focusing paths.
+        if y < 1e-4 * q.norm() {
+            return None;
+        }
+        let v = perpendicular / y;
+        self.positions_bohr.fill(0);
+        for row in 0..self.positions_bohr.nrows() - 1 {
+            if masks[0] & (1 << row) != 0 {
+                self.positions_bohr[(row, 0)] = a.to_bits();
+            } else if masks[1] & (1 << row) != 0 {
+                self.positions_bohr[(row, 0)] = x.to_bits();
+                self.positions_bohr[(row, 1)] = y.to_bits();
+            }
+        }
+        // Moving p also rotates the local frame: dx/dp = (y/a)v and
+        // dy/dp = -(x/a)v. Moving q alone leaves the first axis fixed.
+        Some((
+            [
+                Matrix3::from_columns(&[u, v * (y / a), v * (-x / a)]),
+                Matrix3::from_columns(&[Vector3::zeros(), u, v]),
+            ],
+            masks,
+        ))
+    }
 }
 
 impl PreparedRefeffContext {
@@ -342,7 +461,16 @@ impl PreparedRefeffContext {
         k: &[f64],
         curves: Option<&CurveIndex>,
     ) -> Result<(Arc<Vec<f64>>, bool), RmcError> {
-        let data = self.path_data(path, c, length)?;
+        let (data, _) = self.path_data(path, c, length)?;
+        self.sample_cached(data, k, curves)
+    }
+
+    fn sample_cached(
+        &self,
+        data: io::PathsDatGenfmtPath,
+        k: &[f64],
+        curves: Option<&CurveIndex>,
+    ) -> Result<(Arc<Vec<f64>>, bool), RmcError> {
         let slot = if let Some(index) = curves {
             let key = self.exact_key(&data)?;
             let mut entries = index.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -361,15 +489,100 @@ impl PreparedRefeffContext {
         if let Some(chi) = entry.as_ref().and_then(|weak| weak.upgrade()) {
             return Ok((chi, true));
         }
-        let chi = Arc::new(
-            self.electronic
-                .sampling
-                .sample(&self.scattering_data(data)?, k)?,
-        );
+        let chi = Arc::new(self.sample_path_data(data, k)?);
         if let Some(mut weak) = entry {
             *weak = Arc::downgrade(&chi);
         }
         Ok((chi, false))
+    }
+
+    /// Return the exact local geometry and whether ReFEFF reversed the
+    /// intermediate vertices. The catalogue has already screened the path.
+    pub(super) fn derivative_geometry(
+        &self,
+        path: &ScatteringPath,
+        c: &Configuration,
+        length: f64,
+    ) -> Result<(DerivativeGeometry, bool), RmcError> {
+        let (data, reversed) = self.path_data(path, c, length)?;
+        Ok((
+            DerivativeGeometry {
+                electronics: Arc::as_ptr(&self.electronic).addr(),
+                potentials: data.potential_indices,
+                positions_bohr: data.positions_bohr.mapv(f64::to_bits),
+            },
+            reversed,
+        ))
+    }
+
+    /// Estimate three derivatives of a single path's χ(k) per Å. For
+    /// Cartesian probes bit zero selects the first canonical scatterer. All
+    /// selected rows translate together, including repeated visits.
+    /// The grid owns its sampling coordinates in Å⁻¹ and the exact probe cache.
+    pub(super) fn path_derivative(
+        &self,
+        geometry: &DerivativeGeometry,
+        axes: ProbeAxes,
+        grid: &DerivativeGrid,
+    ) -> Result<[Vec<f64>; 3], RmcError> {
+        // This central difference is a rexafs choice. Hold the cutoff and
+        // canonical direction fixed on both sides. ReFEFF rounds coordinates
+        // to select the direction, which can otherwise switch within a probe.
+        // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/path/standard.rs#L136-L194
+        const STEP_ANGSTROM: f64 = 1e-4;
+        let mut derivatives = [Vec::new(), Vec::new(), Vec::new()];
+        for (axis, derivative) in derivatives.iter_mut().enumerate() {
+            let probe = |step: f64| {
+                core::execution::checkpoint().map_err(backend)?;
+                let mut positions_bohr = geometry.positions_bohr.mapv(f64::from_bits);
+                let (mask, component) = match axes {
+                    ProbeAxes::Triangle([p, q]) => [(p, 0), (q, 0), (q, 1)][axis],
+                    ProbeAxes::Cartesian(mask) => (mask, axis),
+                };
+                for row in 0..positions_bohr.nrows() - 1 {
+                    if mask & (1 << row) != 0 {
+                        positions_bohr[(row, component)] += step / core::FEFF_BOHR_ANGSTROM;
+                    }
+                }
+                let (values, reused) = self.sample_cached(
+                    io::PathsDatGenfmtPath {
+                        index: 1,
+                        degeneracy: 1.,
+                        // GENFMT derives the length from the perturbed legs.
+                        effective_half_path_length_bohr: 0.,
+                        potential_indices: geometry.potentials.clone(),
+                        positions_bohr,
+                    },
+                    &grid.curves.k,
+                    Some(&grid.curves),
+                )?;
+                if !reused {
+                    let mut retained = grid.retained.lock().unwrap_or_else(|e| e.into_inner());
+                    if retained.len() < grid.limit {
+                        retained.push(Arc::clone(&values));
+                    }
+                }
+                Ok::<_, RmcError>(values)
+            };
+            let plus = probe(STEP_ANGSTROM)?;
+            let minus = probe(-STEP_ANGSTROM)?;
+            *derivative = plus
+                .iter()
+                .zip(minus.iter())
+                .map(|(p, m)| (p - m) / (2. * STEP_ANGSTROM))
+                .collect();
+        }
+        Ok(derivatives)
+    }
+
+    fn sample_path_data(
+        &self,
+        data: io::PathsDatGenfmtPath,
+        k: &[f64],
+    ) -> Result<Vec<f64>, RmcError> {
+        self.electronic
+            .sampling
+            .sample(&self.scattering_data(data)?, k)
     }
 
     /// Run electronic setup once. Copies the reference and settings; failed
@@ -609,14 +822,16 @@ impl PreparedRefeffContext {
                 "no reference potential for scatterer Z={element} in the gradient displacement envelope. Increase cluster_radius to cover path_radius plus twice the displacement limit"
             )))?;
         let r = distance / core::FEFF_BOHR_ANGSTROM;
-        let path = self.scattering_data(io::PathsDatGenfmtPath {
-            index: 1,
-            degeneracy: 1.,
-            effective_half_path_length_bohr: r,
-            potential_indices: Array1::from_vec(vec![potential, 0]),
-            positions_bohr: ndarray::arr2(&[[r, 0., 0.], [0., 0., 0.]]),
-        })?;
-        self.electronic.sampling.sample(&path, k)
+        self.sample_path_data(
+            io::PathsDatGenfmtPath {
+                index: 1,
+                degeneracy: 1.,
+                effective_half_path_length_bohr: r,
+                potential_indices: Array1::from_vec(vec![potential, 0]),
+                positions_bohr: ndarray::arr2(&[[r, 0., 0.], [0., 0., 0.]]),
+            },
+            k,
+        )
     }
     /// Evaluate an explicit path's scattering table using current geometry and
     /// the prepared phase shifts. This operation is thread-safe and independent
@@ -641,14 +856,15 @@ impl PreparedRefeffContext {
             (1..=5).contains(&path.scatterers.len()),
             "prepared path requires 2..=6 legs",
         )?;
-        self.scattering_data(self.path_data(path, c, path.half_length(c)?)?)
+        let (data, _) = self.path_data(path, c, path.half_length(c)?)?;
+        self.scattering_data(data)
     }
     fn path_data(
         &self,
         path: &ScatteringPath,
         c: &Configuration,
         length: f64,
-    ) -> Result<io::PathsDatGenfmtPath, RmcError> {
+    ) -> Result<(io::PathsDatGenfmtPath, bool), RmcError> {
         let positions = path.positions(c)?;
         let origin = positions[0];
         let mut potentials = Vec::with_capacity(path.scatterers.len() + 1);
@@ -684,13 +900,13 @@ impl PreparedRefeffContext {
             potential_indices: Array1::from_vec(potentials),
             positions_bohr,
         };
-        self.canonicalize(&mut path_data)?;
-        Ok(path_data)
+        let reversed = self.canonicalize(&mut path_data)?;
+        Ok((path_data, reversed))
     }
     // ReFEFF's path search chooses one canonical time direction before GENFMT.
     // The two raw directions differ numerically in the backend; evaluating both
     // would disagree with its canonical-direction/degeneracy convention.
-    fn canonicalize(&self, path: &mut io::PathsDatGenfmtPath) -> Result<(), RmcError> {
+    fn canonicalize(&self, path: &mut io::PathsDatGenfmtPath) -> Result<bool, RmcError> {
         let count = path.potential_indices.len();
         let mut positions = Array2::<f64>::zeros((count, 3));
         let mut potentials = vec![0usize];
@@ -732,7 +948,7 @@ impl PreparedRefeffContext {
                 }
             }
         }
-        Ok(())
+        Ok(canonical.reversed)
     }
     fn scattering_data(
         &self,
@@ -794,6 +1010,27 @@ impl PreparedRefeffContext {
 mod tests {
     use super::*;
     #[test]
+    fn long_probe_key_shares_only_roundoff_and_preserves_the_actual_coordinates() {
+        let mut geometry = DerivativeGeometry {
+            electronics: 1,
+            potentials: Array1::from_vec(vec![1, 0, 1, 0]),
+            positions_bohr: ndarray::arr2(&[[4., 0., 0.], [0.; 3], [0., 4., 0.], [0.; 3]])
+                .mapv(f64::to_bits),
+        };
+        let original = Arc::new(geometry.clone());
+        geometry.positions_bohr[(0, 0)] = (4. + 8. * f64::EPSILON).to_bits();
+        geometry.positions_bohr[(0, 2)] = (-f64::EPSILON).to_bits();
+        let translated = Arc::new(geometry.clone());
+        assert_eq!(original.probe_key(), translated.probe_key());
+        assert_ne!(original.positions_bohr, translated.positions_bohr);
+        geometry.positions_bohr[(0, 0)] = (4. + 1e-10_f64).to_bits();
+        assert_ne!(original.probe_key(), Arc::new(geometry).probe_key());
+        let mut other = original.as_ref().clone();
+        other.potentials[2] = 2;
+        assert_ne!(original.probe_key(), Arc::new(other).probe_key());
+    }
+
+    #[test]
     fn shared_sampling_preserves_terp1_rounding_and_support() {
         let path = PathScattering {
             k: vec![-0.16, 0., 0.13, 0.25, 0.6, 0.85],
@@ -834,6 +1071,242 @@ mod tests {
                 })
                 .to_vec(),
         }
+    }
+
+    #[test]
+    fn path_derivative_tracks_bending_and_repeated_visits() {
+        let mut c = copper_cluster();
+        c.atoms[1].position = [2., 0., 0.];
+        c.atoms[2].position = [2., 2.5, 0.];
+        let context = PreparedRefeffContext::prepare(
+            c.clone(),
+            0,
+            Edge::K,
+            RefeffOptions {
+                path_criteria: [0.; 2],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let k = [2.01, 3.7, 7.2, 10., 11.98];
+        // At the right-angle corner, equal x and y increments lengthen
+        // the first leg and shorten the second by the same amount to first
+        // order. A derivative based on the half-length alone would vanish.
+        for (atoms, direction) in [
+            (&[1, 2][..], [1., 1., 0.]),
+            (&[1, 2, 1][..], [0.36, -0.48, 0.8]),
+        ] {
+            let path = ScatteringPath {
+                absorber: 0,
+                scatterers: atoms
+                    .iter()
+                    .map(|&atom| AtomImage {
+                        atom,
+                        image: [0; 3],
+                    })
+                    .collect(),
+            };
+            let length = path.half_length(&c).unwrap();
+            let (geometry, reversed) = context.derivative_geometry(&path, &c, length).unwrap();
+            let mask = if atoms.len() == 3 {
+                0b101
+            } else {
+                let mut reverse = path.clone();
+                reverse.scatterers.reverse();
+                let (other, flipped) = context.derivative_geometry(&reverse, &c, length).unwrap();
+                assert_eq!(geometry, other);
+                assert_ne!(reversed, flipped);
+                if reversed {
+                    0b10
+                } else {
+                    0b01
+                }
+            };
+            let jacobian = context
+                .path_derivative(
+                    &geometry,
+                    ProbeAxes::Cartesian(mask),
+                    &DerivativeGrid::new(&k),
+                )
+                .unwrap();
+            // Independently move the physical atom at half the probe step.
+            // The ordinary forward evaluation rebuilds every vertex and
+            // canonicalizes the path separately at each displaced geometry.
+            let sample = |step: f64| {
+                let mut displaced = c.clone();
+                for (v, d) in displaced.atoms[1].position.iter_mut().zip(direction) {
+                    *v += step * d;
+                }
+                context
+                    .scattering(&path, &displaced)
+                    .unwrap()
+                    .sample(&k)
+                    .unwrap()
+            };
+            let h = 5e-5;
+            let mut signal = 0_f64;
+            let mut error = 0_f64;
+            for (i, (plus, minus)) in sample(h).into_iter().zip(sample(-h)).enumerate() {
+                let expected = (plus - minus) / (2. * h);
+                let actual = (0..3).map(|j| direction[j] * jacobian[j][i]).sum::<f64>();
+                signal += expected * expected;
+                error += (actual - expected).powi(2);
+            }
+            assert!(
+                signal > 0. && error.sqrt() < 1e-4 * signal.sqrt(),
+                "{atoms:?} squared error {error} against squared signal {signal}"
+            );
+        }
+    }
+
+    #[test]
+    fn triangle_probes_match_cartesian_for_repeated_and_reversed_visits() -> Result<(), RmcError> {
+        let mut c = copper_cluster();
+        c.atoms[1].position = [1.8, 1.2, 0.6];
+        c.atoms[2].position = [-0.6, 2.1, 1.1];
+        let context = PreparedRefeffContext::prepare(
+            c.clone(),
+            0,
+            Edge::K,
+            RefeffOptions {
+                path_criteria: [0.; 2],
+                ..Default::default()
+            },
+        )?;
+        let grid = DerivativeGrid::new(&[2.01, 3.7, 7.2, 10., 11.98]);
+        let geometry = |atoms: &[usize]| {
+            let path = ScatteringPath {
+                absorber: 0,
+                scatterers: atoms
+                    .iter()
+                    .map(|&atom| AtomImage {
+                        atom,
+                        image: [0; 3],
+                    })
+                    .collect(),
+            };
+            context.derivative_geometry(&path, &c, path.half_length(&c)?)
+        };
+        for atoms in [&[1, 2, 1][..], &[1, 0, 2], &[1, 2, 1, 0, 2]] {
+            let (original, reversed) = geometry(atoms)?;
+            if atoms.first() != atoms.last() {
+                let reverse: Vec<_> = atoms.iter().rev().copied().collect();
+                let (other, flipped) = geometry(&reverse)?;
+                assert_ne!(flipped, reversed);
+                assert_eq!(original, other);
+            }
+            let mut local = original.clone();
+            let ([first, second], masks) = local.triangle_frame().unwrap();
+            let mut expected = [0u8; 2];
+            for (i, &atom) in atoms.iter().enumerate() {
+                if atom != 0 {
+                    let row = if reversed { atoms.len() - 1 - i } else { i };
+                    expected[atom - 1] |= 1 << row;
+                }
+            }
+            if reversed {
+                expected.reverse();
+            }
+            assert_eq!(masks, expected);
+            let slopes = context.path_derivative(&local, ProbeAxes::Triangle(masks), &grid)?;
+            // Include a common shift of both points, equivalent to moving
+            // the absorber in the opposite direction at every central visit.
+            for (mask, mapping) in [
+                (masks[0], first),
+                (masks[1], second),
+                (masks[0] | masks[1], first + second),
+            ] {
+                let direct =
+                    context.path_derivative(&original, ProbeAxes::Cartesian(mask), &grid)?;
+                let mut signal = 0_f64;
+                let mut error = 0_f64;
+                for (axis, values) in direct.iter().enumerate() {
+                    for (i, &expected) in values.iter().enumerate() {
+                        let actual = (0..3)
+                            .map(|j| mapping[(axis, j)] * slopes[j][i])
+                            .sum::<f64>();
+                        signal += expected * expected;
+                        error += (actual - expected).powi(2);
+                    }
+                }
+                assert!(
+                    signal > 0. && error.sqrt() < 1e-4 * signal.sqrt(),
+                    "{atoms:?} mask {mask:b}, squared error {error}, squared signal {signal}"
+                );
+            }
+        }
+        for atoms in [[1, 0, 1], [1, 2, 3]] {
+            let (original, _) = geometry(&atoms)?;
+            let mut fallback = original.clone();
+            assert!(fallback.triangle_frame().is_none());
+            assert_eq!(fallback, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn triangle_derivative_matches_transverse_motion_across_collinear_switch(
+    ) -> Result<(), RmcError> {
+        let mut c = copper_cluster();
+        let context = PreparedRefeffContext::prepare(
+            c.clone(),
+            0,
+            Edge::K,
+            RefeffOptions {
+                path_criteria: [0.; 2],
+                ..Default::default()
+            },
+        )?;
+        let path = ScatteringPath {
+            absorber: 0,
+            scatterers: [1, 2]
+                .map(|atom| AtomImage {
+                    atom,
+                    image: [0; 3],
+                })
+                .to_vec(),
+        };
+        let k = [2.01, 3.7, 7.2, 10., 11.98];
+        let grid = DerivativeGrid::new(&k);
+        c.atoms[1].position = [2.1, 0., 0.];
+        // The sine of the angle at the absorber lies just below or above
+        // 10⁻⁴. Compare the weak transverse slope separately so that a large
+        // longitudinal derivative cannot hide an error in the frame change.
+        for (ratio, internal) in [(0.8e-4, false), (1.2e-4, true)] {
+            c.atoms[2].position = [4.3, 4.3 * ratio, 0.];
+            let (mut geometry, reversed) =
+                context.derivative_geometry(&path, &c, path.half_length(&c)?)?;
+            let frame = geometry.triangle_frame();
+            assert_eq!(frame.is_some(), internal);
+            let row = usize::from(reversed);
+            let (axes, mapping) = match frame {
+                Some((matrices, masks)) => (ProbeAxes::Triangle(masks), matrices[row]),
+                None => (
+                    ProbeAxes::Cartesian(1 << row),
+                    nalgebra::Matrix3::identity(),
+                ),
+            };
+            let slopes = context.path_derivative(&geometry, axes, &grid)?;
+            let sample = |step: f64| {
+                let mut moved = c.clone();
+                moved.atoms[1].position[1] += step;
+                context.scattering(&path, &moved)?.sample(&k)
+            };
+            let h = 5e-5;
+            let mut signal = 0_f64;
+            let mut error = 0_f64;
+            for (i, (plus, minus)) in sample(h)?.into_iter().zip(sample(-h)?).enumerate() {
+                let expected = (plus - minus) / (2. * h);
+                let actual = (0..3).map(|j| mapping[(1, j)] * slopes[j][i]).sum::<f64>();
+                signal += expected * expected;
+                error += (actual - expected).powi(2);
+            }
+            assert!(
+                signal > 0. && error.sqrt() < 2e-3 * signal.sqrt(),
+                "offset ratio {ratio}, squared error {error}, squared signal {signal}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

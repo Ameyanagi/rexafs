@@ -6,16 +6,21 @@
 //! In 0.2.18, use `16 0 42 - 4` for 16 initial trials, no RMC moves, seed
 //! 42, no target override and up to four additional checked corrections.
 //! Omitting the pass limit keeps the quick fit. See `doc/rmc-gradient.md`.
+//! New fits differentiate pairs and triangles. Before the input, use
+//! `--single` for the radial model used in 0.2.18, `--important-paths`
+//! for screening (95% estimated sensitivity), or `--all-paths` for all orders.
+//! The saved radius and leg limits still govern the full score.
 mod rmc_input;
 use rexafs::rmc::{GradientSettings, PreparedRefeffCalculator, RmcSession};
 use rmc_input::Request;
 use serde_json::{json, Value};
-use std::{env, fs, time::Instant};
+use std::{fs, time::Instant};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let (paths, args) = rmc_input::gradient_args();
+    let mut args = args.into_iter();
     let path = args.next().ok_or(
-        "usage: rmc_gradient REQUEST.json [GRADIENT_STEPS [RMC_ATTEMPTS [SEED [TARGET_OR_DASH [PASSES]]]]]",
+        "usage: rmc_gradient [--single|--single-double|--important-paths|--all-paths] REQUEST.json [GRADIENT_STEPS [RMC_ATTEMPTS [SEED [TARGET_OR_DASH [PASSES]]]]]",
     )?;
     let mut input: Value = serde_json::from_slice(&fs::read(path)?)?;
     let Request {
@@ -24,7 +29,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         calculator,
         mut acceleration,
     } = Request::parse(input["request"].take())?;
-    let mut gradient = GradientSettings::default();
+    let mut gradient = GradientSettings {
+        paths: paths.unwrap_or_default(),
+        ..Default::default()
+    };
     if let Some(steps) = args.next() {
         gradient.max_steps = steps.parse()?;
     }
@@ -42,6 +50,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let passes: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
     if passes > 0 && gradient.max_steps == 0 {
         return Err("refinement passes require a positive initial gradient trial limit".into());
+    }
+    if paths.is_some() && gradient.max_steps == 0 {
+        return Err("the path selection requires a positive gradient trial limit".into());
     }
     if args.next().is_some() || problem.structures.len() != 1 || problem.datasets.len() != 1 {
         return Err(

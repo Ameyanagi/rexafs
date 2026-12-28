@@ -1,6 +1,26 @@
 use super::*;
 use crate::xafs::{fitting::FeffFitTransform, rmc::geometry::distance};
 
+mod long_paths;
+mod replay;
+
+#[test]
+fn new_fits_use_triangles_but_old_checkpoints_retain_radial_gradients() -> serde_json::Result<()> {
+    let settings = GradientSettings::default();
+    assert_eq!(settings.paths, GradientPaths::SingleAndDouble);
+    let mut saved = serde_json::to_value(settings)?;
+    assert_eq!(saved["paths"], "SingleAndDouble");
+    assert_eq!(
+        serde_json::from_value::<GradientSettings>(saved.clone())?,
+        settings
+    );
+    saved.as_object_mut().unwrap().remove("paths");
+    let old: GradientSettings = serde_json::from_value(saved.clone())?;
+    assert_eq!(old.paths, GradientPaths::Single);
+    assert_eq!(serde_json::to_value(old)?, saved);
+    Ok(())
+}
+
 fn calculator(
     references: Vec<Configuration>,
     radius: f64,
@@ -8,7 +28,7 @@ fn calculator(
 ) -> Result<PreparedRefeffCalculator, RmcError> {
     PreparedRefeffCalculator::new(
         RefeffOptions {
-            cluster_radius: 4.,
+            cluster_radius: radius.max(4.),
             path_radius: radius,
             max_legs,
             path_criteria: [0.; 2],
@@ -56,6 +76,13 @@ fn observation(
 // Generate the target with the same pinned potentials, shifted grid and
 // amplitude as the fit. Only the Cu–Cu distance changes, from 2.5 to 2.524 Å.
 fn dimer() -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator), RmcError> {
+    dimer_at(3., 2)
+}
+
+fn dimer_at(
+    radius: f64,
+    legs: u8,
+) -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator), RmcError> {
     let reference = Configuration {
         cell: None,
         atoms: [0., 2.5]
@@ -65,7 +92,7 @@ fn dimer() -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator
             })
             .to_vec(),
     };
-    let mut calc = calculator(vec![reference.clone()], 3., 2)?;
+    let mut calc = calculator(vec![reference.clone()], radius, legs)?;
     let mut target = reference.clone();
     target.atoms[1].position[0] += 0.024;
     let data = observation(&mut calc, &target, "Cu dimer", 2.)?;
@@ -1176,23 +1203,15 @@ fn refined_gradient_refreshes_the_full_residual_at_the_displaced_structure() -> 
     displaced.structures[0].configuration.atoms[0].position[2] += 0.008;
     let elite = evaluate_ensemble(&displaced, &settings, &mut calc.exact_reference()?)?;
     let control = calc.gradient_control(session.problem());
-    let propose = |input| {
-        search.correction(
-            input,
-            &settings,
-            &session.prepared,
-            &elite,
-            gradient.step_size,
-            &control,
-        )
-    };
-    assert!(propose(session.problem())?.1.is_some());
+    let propose =
+        |input| search.correction(input, &settings, &session.prepared, &elite, &calc, &control);
+    assert!(propose(session.problem())?.structures.is_some());
     let mut matched = session.problem().clone();
     matched.datasets[0]
         .exafs
         .chi
         .clone_from(&elite.evaluation.datasets[0].chi);
-    assert!(propose(&matched)?.1.is_none());
+    assert!(propose(&matched)?.structures.is_none());
     Ok(())
 }
 
@@ -1327,5 +1346,452 @@ fn gradient_honors_nonzero_target_and_rejects_energy_refinement() -> Result<(), 
     ));
     assert!(session.gradient_report().is_none());
     assert_eq!(calc.stats().requests, requests);
+    Ok(())
+}
+
+// Rotate the second neighbor about a fixed absorber. The two absorber
+// distances are unchanged. A two-leg-only model cannot identify this bend.
+fn triangle(degrees: f64) -> Configuration {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    Configuration {
+        cell: None,
+        atoms: [[0.; 3], [2.35, 0., 0.], [2.48 * cos, 2.48 * sin, 0.]]
+            .map(|position| Atom {
+                position,
+                atomic_number: 29,
+            })
+            .to_vec(),
+    }
+}
+
+#[test]
+fn all_paths_gradient_can_recover_a_rejected_step_without_changing_the_reference(
+) -> Result<(), RmcError> {
+    let input = triangle(61.);
+    let mut truth = input.clone();
+    truth.atoms[2].position[1] += 0.0016;
+    let mut calc = calculator(vec![input.clone()], 4., 3)?;
+    let data = observation(&mut calc, &truth, "overshoot", 2.)?;
+    let problem = EnsembleProblem::single(input, data.into());
+    let session = RmcSession::new(&problem, &SessionSettings::default(), &mut calc)?;
+    let before = session.initial().evaluation.score;
+    let mut proposed = problem.structures.clone();
+    proposed[0].configuration.atoms[2].position[1] += 0.008;
+    let mut check = |backtrack| {
+        session.check_gradient_trial(
+            &problem,
+            &mut calc,
+            None,
+            (&problem.structures, before),
+            proposed.clone(),
+            backtrack,
+        )
+    };
+    let (full, retries) = check(false)?;
+    assert!(retries.is_empty() && full.evaluation.score > before);
+    let (short, rejected) = check(true)?;
+    assert_eq!(rejected.len(), 2);
+    assert_eq!(rejected[0], full.evaluation.score);
+    assert!(rejected[1] > before && short.evaluation.score < before);
+    let shift = short.structures[0].configuration.atoms[2].position[1]
+        - problem.structures[0].configuration.atoms[2].position[1];
+    assert!((shift - 0.002).abs() < 1e-14);
+    assert_eq!(session.best().evaluation.score, before);
+    assert!(valid_backtracks(true, before, &rejected, true));
+    assert!(!valid_backtracks(false, before, &rejected, true));
+    assert!(!valid_backtracks(
+        true,
+        before,
+        &[short.evaluation.score],
+        true
+    ));
+    Ok(())
+}
+
+#[test]
+fn omitted_four_leg_path_allows_half_steps_without_triangles(
+) -> Result<(), Box<dyn std::error::Error>> {
+    // The only longer walk is 0–1–0–1–0. The spectral target favors an
+    // increase of 0.024 Å. A stiff bond favors 0.003 Å, so the first
+    // 0.008 Å trial fails the full check and its midpoint succeeds.
+    let (problem, mut settings, mut calc) = dimer_at(5.2, 4)?;
+    settings.constraints.bonds.push(BondRestraint {
+        structure: 0,
+        atoms: [0, 1],
+        bounds: None,
+        target: 2.503,
+        strength: 1e10,
+    });
+    let options = GradientSettings {
+        paths: GradientPaths::SingleAndDouble,
+        step_size: 0.008,
+        ..short_gradient()
+    };
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let report = session.initialize_refined_gradient(&options, &mut calc, 1, None, 1)?;
+    assert_eq!(
+        (report.multiple_paths, report.skipped_multiple_paths),
+        (0, 1)
+    );
+    assert_eq!(report.outcome, GradientOutcome::Accepted);
+    assert_eq!(report.rejected_scores.len(), 1);
+    assert!(
+        (session.best().structures[0].configuration.atoms[1].position[0] - 2.504).abs() < 1e-12
+    );
+    // At the midpoint, any further approach to the spectral target
+    // increases the bond penalty. Both correction retries are exhausted.
+    let pass = &report.refinement.as_ref().unwrap().passes[0];
+    assert_eq!((pass.multiple_paths, pass.skipped_multiple_paths), (0, 1));
+    assert_eq!(pass.rejected_scores.len(), MAX_BACKTRACKS);
+    assert!(pass.trial_score.unwrap() > pass.score_before);
+    let saved = serde_json::to_vec(&session.checkpoint())?;
+    let resumed = RmcSession::resume(serde_json::from_slice(&saved)?, &mut calc)?;
+    assert_eq!(resumed.gradient_report(), Some(&report));
+    let mut invalid = report.clone();
+    invalid.skipped_multiple_paths = 0;
+    assert!(invalid.validate_inputs(&problem, &settings).is_err());
+    let mut invalid = report.clone();
+    invalid.refinement.as_mut().unwrap().passes[0].skipped_multiple_paths = 0;
+    assert!(invalid.validate_inputs(&problem, &settings).is_err());
+    // Existing reports without retries remain valid for both passes.
+    let mut previous = report;
+    previous.rejected_scores.clear();
+    previous.refinement.as_mut().unwrap().passes[0]
+        .rejected_scores
+        .clear();
+    previous.validate_inputs(&problem, &settings)?;
+    Ok(())
+}
+
+#[test]
+fn all_paths_gradient_recovers_a_bend_at_constant_absorber_distances() -> Result<(), RmcError> {
+    for target in [59., 63.] {
+        let input = triangle(61.);
+        let truth = triangle(target);
+        let mut calc = calculator(vec![input.clone()], 4., 3)?;
+        let problem =
+            EnsembleProblem::single(input, observation(&mut calc, &truth, "bend", 2.)?.into());
+        let settings = SessionSettings {
+            moves: RmcSettings {
+                movable_atoms: vec![2],
+                max_displacement: Some(0.1),
+                ..Default::default()
+            },
+            retain_paths: true,
+            ..Default::default()
+        };
+        let mut results = Vec::new();
+        for paths in [
+            GradientPaths::Single,
+            GradientPaths::SingleAndDouble,
+            GradientPaths::Important,
+            GradientPaths::All,
+        ] {
+            let mut run = RmcSession::new(&problem, &settings, &mut calc)?;
+            // The two traversals add to the spectrum. Reversal preserves the
+            // triangle and must not remove or cancel the second contribution.
+            let triangles: Vec<_> = run.initial().paths[0]
+                .paths
+                .iter()
+                .filter(|p| p.legs == 3)
+                .collect();
+            assert_eq!(triangles.len(), 2);
+            assert_eq!(triangles[0].chi, triangles[1].chi);
+            assert!(triangles[0].chi.iter().any(|x| x.abs() > 1e-8));
+            let options = GradientSettings {
+                paths,
+                jitter: 0.,
+                ..Default::default()
+            };
+            let report = run.initialize_refined_gradient(&options, &mut calc, 1, None, 4)?;
+            assert_eq!(
+                report.multiple_paths,
+                if paths == GradientPaths::Single { 0 } else { 2 }
+            );
+            assert_eq!(report.pairs, 1);
+            let best = run.best();
+            let positions = &best.structures[0].configuration.atoms;
+            assert_eq!(
+                positions[..2],
+                problem.structures[0].configuration.atoms[..2]
+            );
+            let [x, y, _] = positions[2].position;
+            let angle = y.atan2(x).to_degrees();
+            let score = best.evaluation.score;
+            println!(
+            "Cu bend 61° toward {target}° {paths:?} start {:.10e} final {:.10e} angle {:.8} degrees, r {:.8} Å",
+            report.score_before,
+            score,
+            angle,
+            x.hypot(y)
+        );
+            let mut check = problem.clone();
+            check.structures.clone_from(&best.structures);
+            assert_eq!(
+                best,
+                &evaluate_ensemble(&check, &settings, &mut calc.exact_reference()?)?
+            );
+            results.push((angle, score));
+        }
+        assert!((results[0].0 - 61.).abs() < 1e-8);
+        assert!((results[1].0 - target).abs() < 0.01);
+        assert_eq!(results[1], results[2]);
+        assert_eq!(results[1], results[3]);
+        assert!(results[1].1 < 0.001 * results[0].1);
+    }
+    Ok(())
+}
+
+#[test]
+fn all_paths_gradient_matches_full_score_for_rotated_two_dataset_fit() -> Result<(), RmcError> {
+    let mut input = triangle(61.);
+    // Rotate out of the xy plane so that all three axes have nonzero slopes.
+    let z = input.atoms[2].position[1] * 0.6;
+    input.atoms[2].position[1] *= 0.8;
+    input.atoms[2].position[2] = z;
+    let mut calc = calculator(vec![input.clone()], 4., 4)?;
+    let mut target = input.clone();
+    target.atoms[2].position[0] -= 0.035;
+    let k = observation(&mut calc, &target, "K", 2.)?;
+    let mut r = RmcDataset::from(observation(&mut calc, &target, "R", -1.)?);
+    r.objective = Objective::R(FeffFitTransform {
+        kmin: 3.5,
+        kmax: 8.5,
+        dk: 1.,
+        kstep: Some(0.05),
+        rmin: 1.,
+        rmax: 3.5,
+        nfft: 1024,
+        ..Default::default()
+    });
+    let mut problem = EnsembleProblem::single(input, k.into());
+    problem.datasets.push(r);
+    let settings = SessionSettings {
+        moves: RmcSettings {
+            movable_atoms: vec![0, 1, 2],
+            max_displacement: Some(0.1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let options = GradientSettings {
+        paths: GradientPaths::All,
+        radial_step: 0.0005,
+        ..Default::default()
+    };
+    let search = session
+        .prepare_gradient(&options, &mut calc)?
+        .search
+        .unwrap();
+    let (paths, gradient) = search.derivative_at_input(&session, &calc)?;
+    assert_eq!(paths, 4);
+    for axis in 0..3 {
+        assert!(gradient.iter().map(|g| g[axis]).sum::<f64>().abs() < 1e-10);
+    }
+    for (i, slope) in gradient.iter().enumerate() {
+        for (axis, &derivative) in slope.iter().enumerate() {
+            let mut score = |step: f64| -> Result<f64, RmcError> {
+                let mut shifted = problem.clone();
+                shifted.structures[0].configuration.atoms[i].position[axis] += step;
+                Ok(evaluate_ensemble(&shifted, &settings, &mut calc)?
+                    .evaluation
+                    .score)
+            };
+            let h = 2e-5;
+            let reference = (score(h)? - score(-h)?) / (2. * h);
+            let diff = (reference - derivative).abs();
+            println!("Cu joint derivative atom {i} axis {axis}, full {reference:.9} combined {derivative:.9} error {diff:.3e}");
+            assert!(diff < 1e-6 + 5e-5 * reference.abs());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn all_paths_gradient_uses_the_half_length_and_leg_limit_including_revisits() -> Result<(), RmcError>
+{
+    let input = triangle(61.);
+    let target = triangle(62.);
+    let options = GradientSettings {
+        paths: GradientPaths::All,
+        jitter: 0.,
+        max_steps: 3,
+        ..Default::default()
+    };
+    let settings = SessionSettings {
+        moves: RmcSettings {
+            movable_atoms: vec![0, 1, 2],
+            max_displacement: Some(0.1),
+            ..Default::default()
+        },
+        retain_paths: true,
+        ..Default::default()
+    };
+    // This triangle has a perimeter of about 7.28 Å. Both neighbors
+    // stay within even the smallest radius. With a wide cutoff there
+    // are (2^n + 2(−1)^n)/3 closed walks of n legs from vertex zero.
+    for (cutoff, legs, expected) in [
+        (3.5, 6, 0),
+        (4., 2, 0),
+        (4., 6, 2),
+        (7.6, 4, 8),
+        (7.6, 5, 18),
+        (7.6, 6, 40),
+    ] {
+        let mut calc = calculator(vec![input.clone()], cutoff, legs)?;
+        let mut truth = target.clone();
+        truth.atoms[2].position[0] += 0.004;
+        let problem = EnsembleProblem::single(
+            input.clone(),
+            observation(&mut calc, &truth, "closed walks", 1.)?.into(),
+        );
+        let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+        let report = session.initialize_gradient(&options, &mut calc)?;
+        let selected = &session.initial().paths[0].paths;
+        assert_eq!(selected.len(), expected + 2);
+        assert!(selected
+            .iter()
+            .all(|p| p.half_length <= cutoff && p.legs <= legs as usize));
+        assert_eq!((report.pairs, report.multiple_paths), (2, expected));
+        if expected == 0 {
+            let mut radial = RmcSession::new(&problem, &settings, &mut calc)?;
+            let single = radial.initialize_gradient(
+                &GradientSettings {
+                    paths: GradientPaths::Single,
+                    ..options
+                },
+                &mut calc,
+            )?;
+            assert_eq!(report.trial_score, single.trial_score);
+            assert_eq!(session.best(), radial.best());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn all_paths_gradient_handles_periodic_visits_and_an_absorber_only_move() -> Result<(), RmcError> {
+    let (mut input, settings) = skew_cell();
+    // Break the reflection symmetry so the two in-plane slopes also carry
+    // information. The four-leg walk through two images of site 1 revisits
+    // the central absorber between them. Both visits to site 1 co-move.
+    input.atoms[1].position[0] += 0.037;
+    input.atoms[1].position[1] -= 0.023;
+    let radius = 5.05;
+    let catalogue = PathCatalogue::new(
+        input.clone(),
+        0,
+        PathCatalogueSettings {
+            radius,
+            max_legs: 4,
+            displacement: 0.1,
+            ..Default::default()
+        },
+    )?;
+    let mut expected = 0;
+    let mut repeated_image = false;
+    for path in catalogue.paths() {
+        if path.scatterers.len() < 2 || path.half_length(&input)? > radius {
+            continue;
+        }
+        // Walks through only self-images do not change under translation.
+        if path.scatterers.iter().any(|v| v.atom == 1) {
+            expected += 1;
+        }
+        if let [a, center, b] = path.scatterers.as_slice() {
+            repeated_image |= a.atom == 1
+                && b.atom == 1
+                && a.image != b.image
+                && center.atom == 0
+                && center.image == [0; 3];
+        }
+    }
+    assert!(repeated_image);
+    let mut calc = calculator(vec![input.clone()], radius, 4)?;
+    let mut truth = input.clone();
+    truth.atoms[0].position[2] += 0.024;
+    let problem = EnsembleProblem::single(
+        input,
+        observation(&mut calc, &truth, "periodic bend", 2.)?.into(),
+    );
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let options = GradientSettings {
+        paths: GradientPaths::All,
+        radial_step: 0.0005,
+        ..Default::default()
+    };
+    let search = session
+        .prepare_gradient(&options, &mut calc)?
+        .search
+        .unwrap();
+    let (count, gradient) = search.derivative_at_input(&session, &calc)?;
+    assert_eq!(count, expected);
+    for (axis, &derivative) in gradient[0].iter().enumerate() {
+        let mut score = |delta: f64| -> Result<f64, RmcError> {
+            let mut shifted = problem.clone();
+            shifted.structures[0].configuration.atoms[0].position[axis] += delta;
+            Ok(evaluate_ensemble(&shifted, &settings, &mut calc)?
+                .evaluation
+                .score)
+        };
+        let slope = (score(0.00002)? - score(-0.00002)?) / 0.00004;
+        assert!(
+            (derivative - slope).abs() < 1e-6 + 1e-4 * slope.abs(),
+            "axis {axis}, gradient {derivative}, full {slope}"
+        );
+    }
+    let report = session.initialize_refined_gradient(&options, &mut calc, 1, None, 4)?;
+    assert_eq!(report.multiple_paths, count);
+    assert_eq!(report.outcome, GradientOutcome::Accepted);
+    assert_eq!(
+        session.best().structures[0].configuration.atoms[1..],
+        problem.structures[0].configuration.atoms[1..]
+    );
+    Ok(())
+}
+
+#[test]
+fn all_paths_gradient_respects_the_table_budget_before_committing() -> Result<(), RmcError> {
+    let reference = triangle(61.);
+    let mut calc = calculator(vec![reference.clone()], 4., 3)?;
+    let problem = EnsembleProblem::single(
+        reference,
+        observation(&mut calc, &triangle(62.), "small budget", 1.)?.into(),
+    );
+    let settings = SessionSettings {
+        moves: RmcSettings {
+            movable_atoms: vec![2],
+            max_displacement: Some(0.1),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let before = session.checkpoint();
+    // Four rows are sufficient to interpolate this one radial pair.
+    let radial = GradientSettings {
+        paths: GradientPaths::Single,
+        radial_step: 0.1,
+        max_table_bytes: 4 * (size_of::<Vec<f64>>() + 31 * size_of::<f64>()),
+        ..Default::default()
+    };
+    session.prepare_gradient(&radial, &mut calc)?;
+    for paths in [
+        GradientPaths::SingleAndDouble,
+        GradientPaths::Important,
+        GradientPaths::All,
+    ] {
+        let error = session
+            .initialize_gradient(&GradientSettings { paths, ..radial }, &mut calc)
+            .unwrap_err();
+        assert!(
+            matches!(error, RmcError::Invalid(ref message) if message.contains("multiple-scattering derivatives"))
+        );
+    }
+    assert_eq!(
+        serde_json::to_vec(&session.checkpoint()).unwrap(),
+        serde_json::to_vec(&before).unwrap()
+    );
     Ok(())
 }

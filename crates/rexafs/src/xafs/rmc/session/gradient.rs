@@ -4,6 +4,8 @@ pub(in crate::xafs::rmc) const CORRECTION_TRIALS: usize = 64;
 mod fractions;
 pub use fractions::*;
 #[cfg(feature = "refeff-runner")]
+mod combined;
+#[cfg(feature = "refeff-runner")]
 mod starts;
 #[cfg(feature = "refeff-runner")]
 pub use starts::*;
@@ -13,6 +15,35 @@ pub use statistics::*;
 #[cfg(all(test, feature = "refeff-runner"))]
 mod tests;
 
+/// Scattering paths that contribute derivatives to a coordinate fit.
+/// All options check proposed structures with the complete prepared model.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GradientPaths {
+    /// Use the fast radial derivative for two-leg paths in every shell.
+    /// Higher orders stay fixed during each search. Projects saved before
+    /// this setting was available retain this behavior.
+    Single,
+    /// The default for new fits. Differentiate single and double scattering. Each active
+    /// triangle (absorber → A → B → absorber) contributes angular and radial
+    /// information in both directions. Longer paths still enter the score
+    /// when the catalogue allows them. Set the maximum to three legs to
+    /// limit the entire calculation to these two orders.
+    #[default]
+    SingleAndDouble,
+    /// Keep all pairs. Within each absorber's active longer paths, estimate
+    /// sensitivity to distance from the squared noise-weighted path signal
+    /// times the squared theory wave number. Differentiate the largest
+    /// contributors through 95% of that sum, including ties. This estimate
+    /// omits angle sensitivity and cannot bound the error of a gradient or
+    /// fit. Use [Self::All] to check it.
+    Important,
+    /// Also differentiate the amplitude and phase of every active longer
+    /// path with respect to atomic coordinates. Each pass uses a local
+    /// linear approximation at its starting structure. This costs extra
+    /// GENFMT evaluations and can resolve changes in bond angles.
+    All,
+}
+
 /// Settings for a single gradient search before the first Monte Carlo move.
 /// The search is off until explicitly requested. Starting with these defaults
 /// is recommended for typical EXAFS grids. Check sensitivity to the radial
@@ -20,6 +51,18 @@ mod tests;
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct GradientSettings {
+    /// Choose [`GradientPaths::SingleAndDouble`] for bond angles from triangles,
+    /// [`GradientPaths::Important`] to prioritize strong longer paths or
+    /// [`GradientPaths::All`] to differentiate all eligible paths.
+    /// The catalogue radius (half the closed path length in Å) and maximum
+    /// number of legs select the paths. New fits use triangles by default.
+    /// A saved setting with no path selection retains the original single
+    /// scattering behavior.
+    #[serde(
+        default = "legacy_gradient_paths",
+        skip_serializing_if = "GradientPaths::is_single"
+    )]
+    pub paths: GradientPaths,
     /// Maximum number of cheap proposals, including symmetry breaking and
     /// rejected line-search steps. Defaults to 16. No RMC steps are included.
     pub max_steps: usize,
@@ -33,7 +76,8 @@ pub struct GradientSettings {
     pub jitter: f64,
     /// Maximum grid spacing in Å for each cubic radial table. Defaults to 0.002.
     pub radial_step: f64,
-    /// Limit on temporary projected table data in bytes. Defaults to 256 MiB.
+    /// Limit on projected radial tables and multiple-scattering derivatives
+    /// in bytes. Defaults to 256 MiB.
     /// Independent of the calculator's cache, electronic inputs and work arrays.
     pub max_table_bytes: usize,
 }
@@ -41,11 +85,31 @@ pub struct GradientSettings {
 impl Default for GradientSettings {
     fn default() -> Self {
         Self {
+            paths: GradientPaths::default(),
             max_steps: 16,
             step_size: 0.048,
             jitter: 0.003,
             radial_step: 0.002,
             max_table_bytes: 256 * 1024 * 1024,
+        }
+    }
+}
+
+fn legacy_gradient_paths() -> GradientPaths {
+    GradientPaths::Single
+}
+
+impl GradientPaths {
+    fn is_single(&self) -> bool {
+        *self == Self::Single
+    }
+
+    fn valid_counts(self, included: usize, omitted: usize) -> bool {
+        match self {
+            Self::Single => included == 0 && omitted == 0,
+            Self::SingleAndDouble => true,
+            Self::Important => omitted == 0 || included > 0,
+            Self::All => omitted == 0,
         }
     }
 }
@@ -115,11 +179,27 @@ pub struct GradientReport {
     pub radial_samples: usize,
     /// Directed pairs whose signals can change during this search.
     pub pairs: usize,
+    /// Directed paths of three or more legs differentiated at the starting
+    /// geometry, summed over datasets, structures and absorbers. Rigid paths
+    /// have zero derivative. An extra pass selects paths at its own geometry.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub multiple_paths: usize,
+    /// Varying paths omitted from the initial derivative by the three-leg
+    /// limit or importance screening. The full score still includes them.
+    /// Single scattering alone does not enumerate longer paths.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_multiple_paths: usize,
     /// Starting total score from the exact prepared calculation.
     pub score_before: f64,
-    /// Final approximate spectral loss, excluding structural penalties.
+    /// Approximate spectral loss at the end of the local search, before
+    /// full-score checks or any shortening. Excludes structural penalties.
     /// None if no search was needed.
     pub proxy_loss: Option<f64>,
+    /// Full scores rejected before halving the displacement from the
+    /// initial structure. At most two halvings when varying longer paths
+    /// were counted, including those omitted from the derivative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_scores: Vec<f64>,
     /// Full starting candidate score including all configured path orders and penalties.
     /// None if no candidate needed a full calculation.
     /// Use [Self::best_score] for the result after any refinement passes.
@@ -132,6 +212,26 @@ pub struct GradientReport {
     /// as independent starts or Metropolis attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refinement: Option<GradientRefinement>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+const MAX_BACKTRACKS: usize = 2;
+
+// An omitted path can also cause a poor full-score prediction. Old
+// single-scattering checkpoints have zero counts and no rejected scores.
+fn can_backtrack(included: usize, skipped: usize) -> bool {
+    included > 0 || skipped > 0
+}
+
+fn valid_backtracks(allowed: bool, before: f64, scores: &[f64], checked: bool) -> bool {
+    scores.is_empty()
+        || (checked
+            && allowed
+            && scores.len() <= MAX_BACKTRACKS
+            && scores.iter().all(|&s| s.is_finite() && s >= before))
 }
 
 /// Further gradient passes after a successful single-structure initialization.
@@ -155,6 +255,17 @@ pub struct GradientPass {
     pub steps: usize,
     /// Full score retained before the pass.
     pub score_before: f64,
+    /// Active directed multiple-scattering paths differentiated this pass.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub multiple_paths: usize,
+    /// Varying paths omitted from this derivative by the three-leg limit
+    /// or importance screening.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_multiple_paths: usize,
+    /// Full scores rejected before halving the displacement from the
+    /// previous best. The last checked score is in [Self::trial_score].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_scores: Vec<f64>,
     /// Full score of the candidate. Absent if the approximation failed to
     /// improve or its proposal violated a hard constraint.
     pub trial_score: Option<f64>,
@@ -200,8 +311,19 @@ impl GradientReport {
         require(
             self.steps <= self.settings.max_steps
                 && self.accepted_steps <= self.steps
+                && (!skipped || (self.multiple_paths == 0 && self.skipped_multiple_paths == 0))
+                && self
+                    .settings
+                    .paths
+                    .valid_counts(self.multiple_paths, self.skipped_multiple_paths)
                 && self.score_before.is_finite()
                 && self.trial_score.is_some() == checked
+                && valid_backtracks(
+                    can_backtrack(self.multiple_paths, self.skipped_multiple_paths),
+                    self.score_before,
+                    &self.rejected_scores,
+                    checked,
+                )
                 && self.trial_score.is_none_or(f64::is_finite)
                 && self.trial_score.is_some_and(|s| s < self.score_before) == accepted
                 && self.proxy_loss.is_some() != skipped
@@ -247,6 +369,16 @@ impl GradientReport {
                         && target.is_none_or(|t| score > t)
                         && pass.steps <= CORRECTION_TRIALS
                         && pass.score_before == score
+                        && self
+                            .settings
+                            .paths
+                            .valid_counts(pass.multiple_paths, pass.skipped_multiple_paths)
+                        && valid_backtracks(
+                            can_backtrack(pass.multiple_paths, pass.skipped_multiple_paths),
+                            score,
+                            &pass.rejected_scores,
+                            pass.trial_score.is_some(),
+                        )
                         && pass
                             .trial_score
                             .is_none_or(|s| pass.steps > 0 && s.is_finite()),
@@ -334,8 +466,12 @@ impl RmcSession {
     /// fresh fixed-ΔE₀ session with an unpolarized, exact prepared calculator.
     /// Return the report immediately. Call `step` separately to continue RMC.
     ///
-    /// The gradient uses only changes in single scattering, with higher orders
-    /// held at their starting value. A small seeded trial can break crystal
+    /// By default the gradient uses pairs and three-leg triangles within
+    /// the path radius. The full EXAFS calculation at the candidate structure
+    /// uses every configured order, up to four legs by default. Choose
+    /// [`GradientPaths::All`] to include every varying path in the derivative.
+    /// If the full score rejects a proposal using multiple scattering, try up to two successive
+    /// halvings toward the reference. A small seeded trial can break crystal
     /// symmetry. The most restrictive active-site displacement applies to
     /// the entire proposal. The session target can stop the search early, but
     /// only the full score determines acceptance and the session's stop reason.
@@ -386,9 +522,9 @@ impl RmcSession {
     /// For multiple starts use positive jitter in Å. The optional shell
     /// limits in Å apply only to the independent starting fits. Providing
     /// a shell retains the starting measurements even for one start.
-    /// Each extra pass uses up to 64 radial trials without a new random
-    /// displacement. It updates the missing higher-order scattering at the
-    /// last checked structure, retaining the original displacement bounds.
+    /// Each extra pass uses up to 64 trials without a new random displacement.
+    /// It updates the full spectrum and the selected derivatives at the last
+    /// checked structure, retaining the original displacement bounds.
     /// Stop at the session target, the first pass without a strict full-score
     /// improvement, or the requested pass limit. Each pass has its own
     /// calculation timeout. Errors or cancellation leave the session unchanged.
@@ -426,35 +562,41 @@ impl RmcSession {
                     break;
                 }
                 let control = calculator.gradient_control(&cp.problem);
-                let (steps, structures) = search.correction(
+                let GradientCorrection {
+                    steps,
+                    multiple_paths,
+                    skipped_multiple_paths,
+                    structures,
+                } = search.correction(
                     &cp.problem,
                     &cp.settings,
                     &self.prepared,
                     current,
-                    settings.step_size,
+                    calculator,
                     &control,
                 )?;
-                let candidate = structures
-                    .map(|structures| {
-                        evaluate_prepared_with(
-                            &cp.problem,
-                            &cp.settings,
-                            &self.prepared,
-                            structures,
-                            &[],
-                            None,
-                            &mut |requests| {
-                                calculator.calculate_batch_until(requests, control.deadline)
-                            },
-                        )
-                    })
-                    .transpose()?;
+                let (candidate, rejected_scores) = if let Some(structures) = structures {
+                    let (checked, rejected) = self.check_gradient_trial(
+                        &cp.problem,
+                        calculator,
+                        control.deadline,
+                        (&current.structures, score_before),
+                        structures,
+                        can_backtrack(multiple_paths, skipped_multiple_paths),
+                    )?;
+                    (Some(checked), rejected)
+                } else {
+                    (None, Vec::new())
+                };
                 control
                     .check()
                     .map_err(|e| RmcError::Calculator(e.to_string()))?;
                 passes.push(GradientPass {
                     steps,
                     score_before,
+                    multiple_paths,
+                    skipped_multiple_paths,
+                    rejected_scores,
                     trial_score: candidate.as_ref().map(|state| state.evaluation.score),
                 });
                 calculator.finished_gradient_pass();

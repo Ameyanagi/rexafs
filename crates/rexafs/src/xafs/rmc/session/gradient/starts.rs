@@ -1,5 +1,7 @@
-//! Reuse an immutable single-scattering model across independent starts.
+//! Share radial tables and the starting geometry's derivatives across seeds.
+use super::combined::LocalFit;
 use super::*;
+use crate::xafs::rmc::accelerated::{MultiplePlan, PathJacobian};
 use ::refeff::{
     core::execution,
     exafs_gradient::{GradientOptions, SingleScatteringModel},
@@ -21,7 +23,7 @@ pub struct GradientProgress<'a> {
     pub proxy_loss: f64,
 }
 
-/// Prepared radial tables for independent coordinate fits. Borrowing the
+/// Prepared scattering model for independent coordinate fits. Borrowing the
 /// session prevents changes to the reference, objective or RMC state. The
 /// calculator can cache paths, but every fit starts at the original reference.
 pub struct PreparedGradient<'a> {
@@ -29,11 +31,14 @@ pub struct PreparedGradient<'a> {
     calculator: &'a mut PreparedRefeffCalculator,
     template: GradientReport,
     pub(in crate::xafs::rmc) search: Option<RadialSearch>,
+    jacobian: Option<PathJacobian>,
     skip: bool,
 }
 
 pub(in crate::xafs::rmc) struct RadialSearch {
     model: SingleScatteringModel,
+    multiple: MultiplePlan,
+    step_size: f64,
     reference: Vec<[f64; 3]>,
     prediction: Vec<f64>,
     target: Vec<f64>,
@@ -43,10 +48,20 @@ pub(in crate::xafs::rmc) struct RadialSearch {
     baseline: f64,
 }
 
+#[derive(Default)]
+pub(in crate::xafs::rmc) struct GradientCorrection {
+    pub steps: usize,
+    pub multiple_paths: usize,
+    pub skipped_multiple_paths: usize,
+    pub structures: Option<Vec<WeightedStructure>>,
+}
+
 impl RmcSession {
     /// Prepare once for several random starts on a fresh session. Use a
     /// positive [`GradientSettings::jitter`] and distinct seeds for variation.
-    /// Each [`PreparedGradient::fit`] returns a separate checked result.
+    /// The initial path derivatives are computed once during preparation
+    /// unless the target is already met. Each [`PreparedGradient::fit`]
+    /// returns a separate checked result.
     /// Neither this method nor the individual fits mutate the RMC session.
     /// Use [`Self::initialize_gradient`] to start a continuing RMC trajectory.
     ///
@@ -59,10 +74,16 @@ impl RmcSession {
         calculator: &'a mut PreparedRefeffCalculator,
     ) -> Result<PreparedGradient<'a>, RmcError> {
         let deadline = calculator.gradient_deadline(self.problem());
-        self.prepare_gradient_until(settings, calculator, deadline)
+        let mut prepared = self.prepare_gradient_until(settings, calculator, deadline)?;
+        let control = execution::Control {
+            cancellation: prepared.calculator.cancellation_token(),
+            deadline: Some(deadline),
+        };
+        prepared.prepare_derivatives(&control)?;
+        Ok(prepared)
     }
 
-    pub(super) fn prepare_gradient_until<'a>(
+    pub(in crate::xafs::rmc) fn prepare_gradient_until<'a>(
         &'a self,
         settings: &GradientSettings,
         calculator: &'a mut PreparedRefeffCalculator,
@@ -90,6 +111,9 @@ impl RmcSession {
             tables: 0,
             radial_samples: 0,
             pairs: 0,
+            multiple_paths: 0,
+            skipped_multiple_paths: 0,
+            rejected_scores: Vec::new(),
             score_before: cp.initial.evaluation.score,
             proxy_loss: None,
             trial_score: None,
@@ -110,8 +134,61 @@ impl RmcSession {
             calculator,
             template: report,
             search,
+            jacobian: None,
             skip,
         })
+    }
+
+    // The linear response can overstate the benefit of a large move. Only
+    // spend extra full evaluations when it actually fails, and keep the
+    // original deadline and physical constraints for every shorter trial.
+    pub(super) fn check_gradient_trial(
+        &self,
+        problem: &EnsembleProblem,
+        calculator: &mut PreparedRefeffCalculator,
+        deadline: Option<Instant>,
+        (anchor, score): (&[WeightedStructure], f64),
+        mut structures: Vec<WeightedStructure>,
+        backtrack: bool,
+    ) -> Result<(EnsembleState, Vec<f64>), RmcError> {
+        let settings = &self.checkpoint.settings;
+        let mut rejected = Vec::new();
+        loop {
+            let trial = evaluate_prepared_with(
+                problem,
+                settings,
+                &self.prepared,
+                structures,
+                &[],
+                None,
+                &mut |requests| calculator.calculate_batch_until(requests, deadline),
+            )?;
+            if !backtrack || trial.evaluation.score < score || rejected.len() == MAX_BACKTRACKS {
+                return Ok((trial, rejected));
+            }
+            structures = trial.structures.clone();
+            for (part, original) in structures.iter_mut().zip(anchor) {
+                for (atom, base) in part
+                    .configuration
+                    .atoms
+                    .iter_mut()
+                    .zip(&original.configuration.atoms)
+                {
+                    atom.position =
+                        std::array::from_fn(|a| f64::midpoint(atom.position[a], base.position[a]));
+                }
+            }
+            // A minimum-distance exclusion need not hold at the midpoint.
+            if !settings.constraints.allowed(
+                &structures,
+                &problem.structures,
+                &settings.moves,
+                None,
+            )? {
+                return Ok((trial, rejected));
+            }
+            rejected.push(trial.evaluation.score);
+        }
     }
 
     fn prepare_search(
@@ -146,7 +223,7 @@ impl RmcSession {
             movable[offsets[s] + i] = limit > 0.;
         }
         require(movable.contains(&true), "gradient fitting requires at least one movable site and a positive catalogue displacement")?;
-        let (model, residual) =
+        let (model, residual, multiple) =
             calculator.radial_model(cp, &self.prepared, &mut movable, &limits, report, deadline)?;
         // A fixed phase or an isolated site must not limit other atoms.
         let bound = limits
@@ -157,11 +234,14 @@ impl RmcSession {
         let numerical =
             |e: ::refeff::exafs_gradient::GradientError| RmcError::Calculator(e.to_string());
         // The target starts as P(observed − full(reference)). Shift it by
-        // P(single(reference)), freezing the omitted paths during the search.
+        // P(single(reference)). A higher-order derivative contributes only
+        // through displacements relative to this same reference.
         let prediction = model.predict(&reference).map_err(numerical)?;
         let (baseline, target) = shifted_target(residual, &prediction);
         Ok(RadialSearch {
             model,
+            multiple,
+            step_size: report.settings.step_size,
             reference,
             prediction,
             target,
@@ -245,6 +325,22 @@ impl PreparedGradient<'_> {
         Ok(score)
     }
 
+    // An initially matched observation can be replaced before the first
+    // actual start. The Jacobian depends on the grid, not the observed χ.
+    fn prepare_derivatives(&mut self, control: &execution::Control) -> Result<(), RmcError> {
+        if let (None, Some(search)) = (&self.jacobian, &self.search) {
+            self.jacobian = Some(search.multiple.linearize(
+                self.calculator,
+                self.session.problem(),
+                &self.session.prepared,
+                &self.session.problem().structures,
+                &search.movable,
+                control,
+            )?);
+        }
+        Ok(())
+    }
+
     /// Fit one seed. The shortest dataset timeout applies independently to
     /// preparation and each start. Identical seeds repeat the same search.
     pub fn fit(&mut self, seed: u64) -> Result<GradientStart, RmcError> {
@@ -276,6 +372,7 @@ impl PreparedGradient<'_> {
         };
         let interrupted = |e: ::refeff::Interrupted| RmcError::Calculator(e.to_string());
         control.check().map_err(interrupted)?;
+        self.prepare_derivatives(&control)?;
         let mut result = GradientStart {
             seed,
             report: self.template.clone(),
@@ -286,12 +383,18 @@ impl PreparedGradient<'_> {
             result.report.tables = 0;
             result.report.radial_samples = 0;
         } else if let Some(search) = &self.search {
+            let jacobian = self
+                .jacobian
+                .as_ref()
+                .expect("a prepared search has derivatives");
+            result.report.multiple_paths = jacobian.paths;
+            result.report.skipped_multiple_paths = jacobian.skipped;
             let trial = execution::with_control(control.clone(), || {
                 search.run(
                     self.session,
                     self.calculator,
-                    &mut result.report,
-                    seed,
+                    &mut result,
+                    jacobian,
                     deadline,
                     progress,
                 )
@@ -314,7 +417,8 @@ impl PreparedGradient<'_> {
 }
 
 impl RadialSearch {
-    // Recalculate the omitted-path offset at the current best structure.
+    // Refresh the higher-order offset and the derivatives of the selected
+    // active paths at the best structure.
     // Returning coordinates lets evolution batch the full score with its
     // other children. Standalone gradient refinement scores one at a time.
     pub(in crate::xafs::rmc) fn correction(
@@ -323,10 +427,9 @@ impl RadialSearch {
         session: &SessionSettings,
         prepared: &PreparedEnsemble,
         elite: &EnsembleState,
-        step_size: f64,
+        calculator: &PreparedRefeffCalculator,
         control: &execution::Control,
-    ) -> Result<(usize, Option<Vec<WeightedStructure>>), RmcError> {
-        use ::refeff::exafs_gradient::GradientError;
+    ) -> Result<GradientCorrection, RmcError> {
         let interrupted = |e: ::refeff::Interrupted| RmcError::Calculator(e.to_string());
         control.check().map_err(interrupted)?;
         let start: Vec<_> = elite.structures[0]
@@ -341,38 +444,57 @@ impl RadialSearch {
         for (i, &active) in self.movable.iter().enumerate() {
             if !active {
                 reference[i] = start[i];
+            } else if crate::xafs::rmc::geometry::distance(start[i], reference[i]) > self.bound {
+                // A legal RMC move may exceed the tightest shared radius.
+                // Reject the elite before computing its path derivatives.
+                return Ok(GradientCorrection::default());
             }
         }
         let residual = prepared.objectives[0].gradient_residual(
             &problem.datasets[0].exafs,
             &elite.evaluation.datasets[0].chi,
         )?;
+        let jacobian = self.multiple.linearize(
+            calculator,
+            problem,
+            prepared,
+            &elite.structures,
+            &self.movable,
+            control,
+        )?;
         let result = execution::with_control(control.clone(), || {
             let prediction = self.model.predict(&start)?;
             let (loss, target) = shifted_target(residual, &prediction);
-            let fit = self.model.refine(
+            let local = LocalFit {
+                radial: &self.model,
+                multiple: &jacobian,
+                anchor: &start,
+                target: &target,
+            };
+            let fit = local.refine(
                 &reference,
                 &start,
                 &self.movable,
                 self.bound,
-                &target,
                 &GradientOptions {
                     max_steps: CORRECTION_TRIALS,
-                    step_size,
+                    step_size: self.step_size,
                     target_loss: None,
                 },
+                |_| {},
             )?;
-            Ok((fit, loss))
+            Ok::<_, ::refeff::exafs_gradient::GradientError>((fit, loss))
         });
         control.check().map_err(interrupted)?;
-        let (fit, loss) = match result {
-            Ok(v) => v,
-            // A legal RMC move may exceed the most restrictive active radius.
-            Err(GradientError::StartOutsideBound { .. }) => return Ok((0, None)),
-            Err(e) => return Err(RmcError::Calculator(e.to_string())),
+        let (fit, loss) = result.map_err(|e| RmcError::Calculator(e.to_string()))?;
+        let mut correction = GradientCorrection {
+            steps: fit.steps,
+            multiple_paths: jacobian.paths,
+            skipped_multiple_paths: jacobian.skipped,
+            structures: None,
         };
-        if fit.loss >= loss {
-            return Ok((fit.steps, None));
+        if fit.accepted_steps == 0 || fit.loss >= loss {
+            return Ok(correction);
         }
         let mut structures = elite.structures.clone();
         for (atom, position) in structures[0]
@@ -387,18 +509,20 @@ impl RadialSearch {
             session
                 .constraints
                 .allowed(&structures, &problem.structures, &session.moves, None)?;
-        Ok((fit.steps, valid.then_some(structures)))
+        correction.structures = valid.then_some(structures);
+        Ok(correction)
     }
 
     fn run(
         &self,
         session: &RmcSession,
         calculator: &mut PreparedRefeffCalculator,
-        report: &mut GradientReport,
-        seed: u64,
+        result: &mut GradientStart,
+        jacobian: &PathJacobian,
         deadline: Instant,
         mut progress: impl FnMut(GradientProgress<'_>),
     ) -> Result<Option<EnsembleState>, RmcError> {
+        let report = &mut result.report;
         let settings = report.settings;
         let cp = &session.checkpoint;
         let numerical =
@@ -413,10 +537,16 @@ impl RadialSearch {
             observation,
             ..
         } = self;
+        let local = LocalFit {
+            radial: model,
+            multiple: jacobian,
+            anchor: reference,
+            target,
+        };
         let mut start = reference.clone();
         if settings.jitter > 0. {
             // A dedicated ChaCha stream preserves every subsequent RMC draw.
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let mut rng = ChaCha8Rng::seed_from_u64(result.seed);
             rng.set_stream(1);
             let width = (3f64.sqrt() * settings.jitter).min(bound / 4.);
             for (point, &free) in start.iter_mut().zip(movable) {
@@ -427,14 +557,8 @@ impl RadialSearch {
                 }
             }
             report.steps = 1;
-            match model.predict(&start) {
-                Ok(y)
-                    if y.iter()
-                        .zip(target)
-                        .map(|(v, t)| (v - t).powi(2))
-                        .sum::<f64>()
-                        < *baseline =>
-                {
+            match local.loss(&start) {
+                Ok(loss) if loss < *baseline => {
                     report.accepted_steps = 1;
                 }
                 // Even an uphill perturbation can escape a symmetric saddle.
@@ -455,23 +579,15 @@ impl RadialSearch {
                 .target_score
                 .map(|v| (v - cp.initial.penalty).max(0.)),
         };
-        let fit = model
-            .refine_with_progress(
-                reference,
-                &start,
-                movable,
-                *bound,
-                target,
-                &options,
-                |fit| {
-                    progress(GradientProgress {
-                        steps: report.steps + fit.steps,
-                        accepted_steps: report.accepted_steps + fit.accepted_steps,
-                        positions: &fit.positions,
-                        proxy_loss: fit.loss,
-                    });
-                },
-            )
+        let fit = local
+            .refine(reference, &start, movable, *bound, &options, |fit| {
+                progress(GradientProgress {
+                    steps: report.steps + fit.steps,
+                    accepted_steps: report.accepted_steps + fit.accepted_steps,
+                    positions: &fit.positions,
+                    proxy_loss: fit.loss,
+                });
+            })
             .map_err(numerical)?;
         report.steps += fit.steps;
         report.accepted_steps += fit.accepted_steps;
@@ -498,15 +614,44 @@ impl RadialSearch {
             report.outcome = GradientOutcome::ConstraintRejected;
             return Ok(None);
         }
-        evaluate_prepared_with(
+        let (checked, rejected) = session.check_gradient_trial(
             observation.as_ref().unwrap_or(&cp.problem),
-            &cp.settings,
-            &session.prepared,
+            calculator,
+            Some(deadline),
+            (&cp.problem.structures, report.score_before),
             structures,
-            &[],
-            None,
-            &mut |requests| calculator.calculate_batch_until(requests, Some(deadline)),
-        )
-        .map(Some)
+            can_backtrack(jacobian.paths, jacobian.skipped),
+        )?;
+        report.rejected_scores = rejected;
+        Ok(Some(checked))
+    }
+}
+
+#[cfg(test)]
+impl RadialSearch {
+    pub(super) fn derivative_at_input(
+        &self,
+        session: &RmcSession,
+        calculator: &PreparedRefeffCalculator,
+    ) -> Result<(usize, Vec<[f64; 3]>), RmcError> {
+        let problem = session.problem();
+        let jacobian = self.multiple.linearize(
+            calculator,
+            problem,
+            &session.prepared,
+            &problem.structures,
+            &self.movable,
+            &calculator.gradient_control(problem),
+        )?;
+        let fit = LocalFit {
+            radial: &self.model,
+            multiple: &jacobian,
+            anchor: &self.reference,
+            target: &self.target,
+        };
+        let (_, gradient) = fit
+            .loss_gradient(&self.reference)
+            .map_err(|e| RmcError::Calculator(e.to_string()))?;
+        Ok((jacobian.paths, gradient))
     }
 }
