@@ -63,6 +63,71 @@ and a 6.4 Å cluster gave 20.18% in 421.5 seconds. The latter changes two
 settings. These are local optimization results on one foil. They do not
 establish that a shorter cutoff describes the physics better.
 
+## Energy shift and phase error
+
+How can a good magnitude plot hide a large residual? Consider a fit that
+holds the theoretical shift ΔE₀ at +7 eV. The objective was 0.022208
+while the fourth structure pass was in progress. The displayed 28.51%
+referred to the last **completed** calculation in the 4–5 Å band. The
+fourth pass improved the objective to 0.019392. Its complex residual was
+0.12% at 1.15–4 Å and 23.50% at 4–5 Å. The strong inner peaks carry
+much of the measured power over the full range.
+
+Write Δφ for the phase difference between F and Y at each R. The
+[desktop calculation](../../../crates/rexafs-gui/src/rmc_fitting/range_residual.rs)
+uses the identity
+
+```text
+|F − Y|² = (|F| − |Y|)² + 2 |F| |Y| (1 − cos Δφ).
+```
+
+After summing and dividing by the measured power at 4–5 Å, the first
+term contributed 4.74 percentage points and the phase term contributed
+18.76. Phase accounted for 79.8% of the error. A plot of |χ(R)| alone
+omits this information. An energy shift changes the theoretical wave
+number, so a fixed shift can leave a phase mismatch even when the
+first peak is well reproduced.
+
+[![Cu Fourier magnitude, real component, complex residuals and retained energy shift](energy.png)](energy.png)
+
+The [replay](energy.py) starts at +7 eV with S₀² = 1 and changes only
+the energy policy or pass limit. It uses a 5.2 Å path radius, up to
+four legs for scoring, pair and triangle derivatives, seed 20260918,
+a 16-step initial fit and up to 64 trial moves per extra pass. There
+are no subsequent Monte Carlo moves. Each row is one release process
+on the same ten-core M4 with ten workers and a 256 MiB cache budget.
+
+| ΔE₀ policy | Extra passes tried | Retained ΔE₀ | Objective | 1.15–5 Å | 4–5 Å | 4.5–5 Å | Time | Peak resident memory |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Fixed | 4 | +7.0 eV | 0.019392 | 4.71% | 23.50% | 37.72% | 74.1 s | 478 MiB |
+| Refine | 4 | +5.0 eV | 0.010087 | 2.11% | 9.56% | 14.12% | 116.1 s | 791 MiB |
+| Refine | 8 | +4.9 eV | 0.007107 | 1.42% | 6.10% | 8.53% | 206.5 s | 830 MiB |
+
+With **Refine**, check 0 used +6.8 eV. The blue circle marks the
+four-pass result. In the longer run the upper limit was 32 passes.
+The first seven improved the score. The eighth and its shorter retries
+failed to improve it, leaving the seventh result in place. The same
+energy checks and scores occurred up through pass four in both runs.
+The shaded band marks 4.5–5 Å. The final curve still misses part of
+the minimum around 4.4 Å. These results alone cannot distinguish a
+calibration error from changes in atomic distances.
+
+The [measurements](energy.csv) include a second pair starting at 0 eV.
+With four passes, refinement changed the objective from 0.025206 to
+0.010034 and the full residual from 3.17% to 2.01%. The 4–5 Å residual
+**increased** from 8.11% to 8.98%. The objective weights the full window,
+so a single region can get worse. The fixed and refined runs took 78.2 s
+and 107.3 s. Compare within each pair. The 0 eV controls use the Python
+normalization. The +7 eV cases reproduce the desktop weight, which
+differs in the last few digits. This can affect the path through the
+optimization. Timings include preparation and exclude writing the result.
+
+The CSV stores residuals and the phase share as fractions. The script
+checks the energy history, retained score and input settings, recomputes
+the residuals from χ(k) and measures displacements from the starting
+coordinates. Omit `--binary` from the command below to audit an existing
+output directory. Use a new filename for `--plot` or omit that option.
+
 ## Displacement limits
 
 The [nine fits](displacement.csv) use the three seeds above, a 5.2 Å path
@@ -92,7 +157,9 @@ the same spectrum outside the fit window. They are not independent data.
 
 ## Desktop progress through 5 Å
 
-In the [desktop workflow](../../rmc-desktop-workflow.md#following-a-gradient-fit),
+This earlier walkthrough used a fixed shift of 0 eV. Its screenshots
+predate the separate full-range and outer residuals and the energy
+readout. In the [desktop workflow](../../rmc-desktop-workflow.md#following-a-gradient-fit),
 the [measured spectrum](desktop-input.png) appears as soon as the fit
 starts. The left plot below records full checks. On the right, the
 experimental Fourier magnitude is blue and the best calculation is green.
@@ -233,6 +300,8 @@ cargo build --release --locked -p rexafs --features refeff-runner \
   --example rmc_gradient --example rmc_hypotheses
 bin="$PWD/target/release/examples"
 python3 "$d/inputs.py" "$out/data" --write
+python3 "$d/energy.py" "$out/energy" --binary "$bin/rmc_gradient" \
+  --plot "$out/energy.png" > "$out/energy.csv"
 python3 "$d/probe.py" "$out/probe"
 python3 "$d/controls.py" "$out/controls"
 python3 "$d/compare.py" "$out/short" --binary "$bin/rmc_gradient" \
