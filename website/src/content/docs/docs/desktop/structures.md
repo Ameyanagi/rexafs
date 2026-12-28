@@ -40,8 +40,8 @@ construction](https://github.com/Ameyanagi/rexafs/blob/v0.2.4/crates/rexafs-gui/
 
 ## Calculate and select paths
 
-Choose the engine and cluster radius, then **Calculate paths**. Every 0.2.11
-desktop package offers ReFEFF and FEFF10; see the
+Choose the engine and cluster radius, then **Calculate paths**. The 0.2.18
+desktop offers ReFEFF 0.6.0 and FEFF10. See the
 [Windows ARM64 requirement](/docs/getting-started/install/#arm64-availability).
 Record the engine and settings in your methods.
 
@@ -60,23 +60,33 @@ apply to the visible calculation source and preserve selections from other
 sources.
 See the [path presets](https://github.com/Ameyanagi/rexafs/blob/v0.2.4/crates/rexafs-gui/src/app/shell/path_picker.rs#L60).
 
-**Unreleased:** each calculation appears as a source above the path list. A
-source whose FEFF files cannot be read, for example in a project saved with
-linked files by an earlier version, is marked **FEFF files missing**, and
-**Fit** asks you to fix it. **Recalculate** runs that source's `feff.inp` again
-when it is available; otherwise choose the structure and calculate again. When
-the new calculation has a file of the same name for every missing path, and
-any geometry recorded in fit history (half path length, degeneracy, number of
-legs) agrees, the paths are re-linked in place and keep their parameters.
-Otherwise the result is added as a new source. The **×** on a source removes it
-and its paths after confirmation, together with variables that no remaining
-path uses. See [`path_picker.rs`](https://github.com/Ameyanagi/rexafs/blob/main/crates/rexafs-gui/src/app/shell/path_picker.rs).
-
-
 [![Full path selection view showing Cu geometry and shell-grouped scattering paths](/screenshots/0.2.11/paths.jpg)](/screenshots/0.2.11/paths.jpg)
 
 *First-shell path selection. Full window, rexafs 0.2.11 on macOS; select to enlarge.*
 
+### Recover a missing calculation
+
+Since 0.2.17, **Fit → Paths** lists each calculation as a source. **FEFF
+files missing** means rexafs cannot read one or more of that source's files.
+This can happen after moving a linked project saved by an older release.
+**Run fit** stays unavailable until you resolve the missing files, including
+for a joint fit.
+
+1. Select **Recalculate** on the affected source. If rexafs can read that
+   source's `feff.inp`, it runs the input again. Otherwise, choose the structure
+   in **Structure**, check the calculation settings and select **Calculate paths**.
+2. Check the source list. rexafs reconnects the existing paths when every
+   missing filename is present and the reference geometry agrees with the fit
+   history, where recorded. It checks the half path length, degeneracy and
+   number of legs. Parameter expressions, fit variables and joint assignments
+   follow the restored paths.
+3. If the calculation appears as a new source, review the differences before
+   selecting replacement paths. To remove an obsolete source, choose **×**
+   and confirm. This also removes its paths and any variables that the
+   remaining model no longer uses.
+
+See the [path controls](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app/shell/path_picker.rs)
+and [project storage options](/docs/desktop/projects/#raw-data-paths-or-embedded-originals).
 
 ## Path parameters
 

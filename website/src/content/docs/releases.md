@@ -8,10 +8,58 @@ Published changes and migration notes are listed below. Back up projects before
 updating. Source-checkout APIs are documented in the [Next API
 reference](/docs/reference/).
 
-## Stable 0.2.16
+## Stable 0.2.18
 
-[Download 0.2.16](/download/) or read the
-[published release](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.16).
+[Download 0.2.18](/download/) or read the
+[release notes](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/release-notes-0.2.18.md).
+
+- In [Fit → RMC](/docs/desktop/rmc/#try-a-gradient-fit), **Gradient fit**
+  can improve the starting coordinates before any Monte Carlo moves.
+  One start with **Refinement passes** off gives a quick result. Try **4**
+  passes for a closer fit. Compare the fitted spectrum and distances with
+  independent evidence before drawing structural conclusions.
+- In [genetic and hybrid searches](/docs/desktop/rmc/#genetic-and-hybrid-search),
+  **Use gradients** initializes the population and refines new best structures.
+  Saved runs keep their history. You can adjust cache memory before resuming.
+- The desktop and browser scattering preview use ReFEFF 0.6.0. An older
+  fit still opens for review and export. Keep a project copy before choosing
+  [**Preview new fit**](/docs/desktop/rmc/#open-a-project-from-an-earlier-version).
+  To continue the original trajectory, use the version that created it.
+- [Series](/docs/desktop/series/#exafs-parameter-trends) shows progress
+  while fitting. **Next issue** jumps to the next missing, failed or
+  unconverged frame. In Live, holding the display keeps acquisition
+  running while you inspect an earlier frame.
+- The browser identifies the active input and lets you restore the last
+  working HDF5 dataset selection. In [TypeScript](/docs/libraries/typescript/),
+  inspect a measurement with `preview()` or read its format and warnings
+  with `diagnostics()` without copying the entire dataset.
+- The [Rust examples](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md#fit-phases-contributing-to-one-edge)
+  estimate contributions to an absorption edge. Their probability estimates
+  and confidence bounds depend on the candidate spectra and noise model.
+
+See the [workflow checks and copper measurements](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/validation/2026-12-28-gradient/README.md)
+for details of the benchmark and its limits.
+
+<span id="stable-0217"></span>
+
+## Previous stable 0.2.17
+
+[Version 0.2.17](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.17)
+keeps FEFF calculations with [linked projects](/docs/desktop/projects/).
+Spectra remain linked. When FEFF files are missing or changed, the
+desktop can restore them from the project. For older projects, **Fit →
+Paths** identifies missing files before you start the fit.
+
+Version 0.2.16 and earlier cannot open linked projects containing
+embedded FEFF data. Keep the earlier project file if you need to use
+those versions. See the
+[compatibility notes](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/doc/release-notes-0.2.17.md).
+
+<span id="stable-0216"></span>
+
+## Previous stable 0.2.16
+
+[Download 0.2.16](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.16).
 
 - **Focus** in the [Process stage](/docs/desktop/processing/#the-process-stage)
   plot bar (**All**, **Normalize**, **Background**, **Forward FT**, **Back FT**)

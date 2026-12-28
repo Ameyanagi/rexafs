@@ -189,9 +189,23 @@ and links against the implementation and earlier release tags.
   website still named 0.2.16 as stable, while the latest GitHub release was
   0.2.17. Stable links and package references follow artifact verification.
 
-## Release gates
+## Release and publication
 
-The [release workflow](../../releasing.md) requires a reviewed promotion
-from `dev` to `main`, an immutable version tag and successful platform
-and package checks. Verify the signed Mac artifacts, updater, distribution
-checksums and registry packages separately from source validation.
+[PR 246](https://github.com/Ameyanagi/rexafs/pull/246) prepared the release on
+`dev`. [PR 247](https://github.com/Ameyanagi/rexafs/pull/247) promoted the
+same tree to `main`. The annotated tag [v0.2.18](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.18)
+identifies [commit `34553faaec814f565bf7b58aa4aee216cec8090b`](https://github.com/Ameyanagi/rexafs/commit/34553faaec814f565bf7b58aa4aee216cec8090b).
+GitHub published the stable release on 28 December 2026 at 14:56:44 UTC.
+
+The [release workflow](../../releasing.md) produced these records.
+
+| Stage | Evidence |
+|---|---|
+| [Tagged build](https://github.com/Ameyanagi/rexafs/actions/runs/52309876178) | All 30 jobs passed. The build manifest identifies the unsigned Mac archive, Windows and Linux artifacts and six registry packages. |
+| [Mac signing and notarization](https://github.com/Ameyanagi/rexafs/actions/runs/52318718376) | The signing record identifies the tagged build and input archive. The signed DMG and ZIP have separate distribution checksums. |
+| [Release draft](https://github.com/Ameyanagi/rexafs/actions/runs/52318721992) | The 22 public downloads matched the final file set, including the distribution manifest. |
+| Registry publication | The [crates.io](https://github.com/Ameyanagi/rexafs/actions/runs/52319071133), [PyPI](https://github.com/Ameyanagi/rexafs/actions/runs/52319076001) and [npm](https://github.com/Ameyanagi/rexafs/actions/runs/52319081791) downloads matched the tagged build. |
+
+See the [published artifact inventory](published-artifacts.md) for exact
+checksums, signing and platform checks. The [consumer checks](published-consumers.md)
+cover the released Rust, Python and JavaScript packages on Apple Silicon.

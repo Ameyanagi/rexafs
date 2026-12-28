@@ -27,25 +27,28 @@ to save unsaved work before replacing it. See the
 
 Choose **Save project**, then **Include source files** or **Link source files**.
 The selected mode is recorded in the project and also applies to
-**Export analysis folder**. **From 0.2.15:** each Save project dialog starts with
-**Include source files** selected, including after opening a linked project;
-choose links explicitly when needed. See the
+**Publish report…**. Since 0.2.15, each Save project dialog starts with
+**Include source files** selected, even after opening a linked project.
+Choose links explicitly when needed. See the
 [save dialog](https://github.com/Ameyanagi/rexafs/blob/v0.2.15/crates/rexafs-gui/src/app/shell/chrome.rs).
 
 | Mode | Contents | Moving or sharing |
 |---|---|---|
 | **Include source files** (`Embedded`) | Losslessly compressed original spectra and referenced FEFF inputs | Reopen the `.rxs` file without its original input files |
-| **Link source files** (`Paths`) | Source references and metadata for spectra; the FEFF calculation is embedded (unreleased) | Move the project and source folders together, preserving their relative layout |
+| **Link source files** (`Paths`) | References to the original spectra and an embedded copy of the available FEFF calculation | Move the project and source folders together, preserving their relative layout |
 
-**Unreleased:** a linked project also embeds its FEFF calculation: the path
-files, `feff.inp`, the crystal record and the engine name. These files are
-generated in rexafs's own workspace (`~/.rexafs/feff`) rather than kept beside
-your data, so they would otherwise be lost when that folder is cleaned or the
-project moves to another computer. On opening, FEFF files still at their
-recorded location with unchanged contents are used; a calculation folder with
-any file missing or changed is restored from the embedded copy. rexafs 0.2.16
-and older reject a linked project that contains embedded data, so they cannot
-open linked projects saved this way.
+Since [0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/crates/rexafs-gui/src/project/storage.rs),
+**Link source files** keeps the spectra linked but includes
+the available FEFF path files, `feff.inp`, crystal record and engine record.
+These calculation files normally live in `~/.rexafs/feff`. When you reopen a
+project, rexafs uses the original calculation folder if its files are unchanged.
+If any file is missing or changed, rexafs restores the whole calculation from
+the embedded copy.
+
+**Sharing with an older release?** rexafs 0.2.16 and earlier cannot open a
+linked project that contains embedded files. Keep a separate copy before
+using an older application. If a project predates this change and its FEFF
+files are missing, see [Recover a missing calculation](/docs/desktop/structures/#recover-a-missing-calculation).
 
 Relative paths resolve against the **project's directory**. For example,
 `run.rxs` beside a `data` folder stores `data/cu.xmu`; a project inside `projects`
@@ -61,15 +64,16 @@ including comments, line endings and non-text bytes, survive unchanged.
 Identical files share one compressed payload. Extraction checks byte counts and
 SHA-256 hashes and writes only inside the private rexafs cache.
 
-Paths mode permits unavailable sources, without size/checksum metadata, so
-settings can still be saved. Linked files can change independently; their hashes
-record the bytes present at save time. Switching an embedded project to paths
-references extracted cache files. Keep embedded mode for a portable snapshot.
+You can save a linked project when a source file is missing. That file has
+no saved size or checksum. A linked spectrum that is present at save time
+gets a checksum, but rexafs reads its current contents when you reopen the
+project. It does not compare the spectrum with its saved checksum. The
+[project loader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/project/storage.rs)
+checks the embedded files during extraction.
 
-Opening a paths project does not compare linked files against their saved hashes;
-processing reads their current content. Embedded mode checks payload hashes
-during extraction. See the [project
-loader](https://github.com/Ameyanagi/rexafs/blob/v0.2.4/crates/rexafs-gui/src/project/storage.rs#L547).
+Switching from **Include source files** to **Link source files** can leave
+links to spectra extracted into the private cache. Use **Include source files**
+to keep a portable snapshot.
 
 Processed spectra are recomputed on reopening. Derived spectra retain full
 energy and μ arrays in both modes. Historical fit statistics, models, result
@@ -85,7 +89,7 @@ and [project restoration](https://github.com/Ameyanagi/rexafs/blob/v0.2.15/crate
 Projects saved by older releases still open; their fits keep statistics and
 models, and their curves return after a refit.
 Embedded mode excludes unrelated workspace files and executables/backends.
-[**Export analysis folder**](/docs/desktop/publication/#analysis-folder-contents)
+[**Publish report…**](/docs/desktop/publication/#analysis-folder-contents)
 adds processed arrays, available fit arrays and captioned figures/tables beside
 `project.rxs`.
 
@@ -115,11 +119,11 @@ complete original bytes. Limits are 512 MiB per project file and 1 GiB for
 expanded inputs. Missing/corrupt embedded payloads and unsafe archive paths
 produce errors.
 
-**Unreleased.** Each series measurement or fit run stores identical processing
+In 0.2.18, each Series measurement or fit run stores identical processing
 settings once. Live and series fits also share identical copies of the frozen
 FEFF scattering files in both storage modes. Each model keeps its own file
 names, labels and expressions. Opening a project verifies the frozen bytes
-against their saved checksums. Earlier prototype projects with a separate copy
+against their saved checksums. Projects with a separate copy
 of the settings and files in every record still open.
 
 ## Compatibility from the first release onward
@@ -138,7 +142,9 @@ Backward compatibility means **new releases read projects from earlier released
 versions**. An older executable cannot be guaranteed to retain later features
 when saving a newer file. Keep the original/backup when switching versions.
 
-## Unsaved work (unreleased)
+<a id="unsaved-work-unreleased"></a>
+
+## Unsaved work
 
 A dot after the project name marks work that the project file does not contain.
 Settings, imported files, fits and other retained results count, including results

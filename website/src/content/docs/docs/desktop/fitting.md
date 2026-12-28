@@ -10,13 +10,14 @@ constraints; this example does not establish a unique structural interpretation.
 
 ## 1. Choose a structure and calculate paths
 
-Open **Fit → Structure → Curated**, select **Cu / Copper**, then
-**Use structure →**. In Calculate, select Cu as absorber, the K edge, an 8 Å
-radius and **ReFEFF**. Choose **Calculate paths** and wait for completion.
+Open **Fit**. In the **Method** menu, choose **Path fitting**. Open
+**Structure → Curated**, select **Cu / Copper**, then **Use structure →**.
+In **Calculate**, select Cu as absorber, the K edge, an 8 Å radius
+and **ReFEFF**. Choose **Calculate paths** and wait for completion.
 
-Every 0.2.11 desktop package offers ReFEFF and FEFF10; see the
+The 0.2.18 desktop offers ReFEFF 0.6.0 and FEFF10. See the
 [Windows ARM64 requirement](/docs/getting-started/install/#arm64-availability).
-Record the engine used.
+Record the engine and version with your calculation.
 
 
 [![Full structure and calculation setup for the built-in Cu model](/screenshots/0.2.11/structure.jpg)](/screenshots/0.2.11/structure.jpg)
@@ -25,6 +26,10 @@ Record the engine used.
 
 
 ## 2. Select a model
+
+If an older project shows **FEFF files missing** in **Paths**,
+[recover the calculation](/docs/desktop/structures/#recover-a-missing-calculation)
+before fitting.
 
 Choose **First shell** in Paths, then **Set up model →**. The Cu example selects
 the first Cu–Cu single-scattering path. The calculated reference distance and path
@@ -118,17 +123,21 @@ The initial objective is R real plus imaginary, with R minimum at or above
 the saved AUTOBK Rbkg. Adaptive scattering remains experimental and is not
 exposed by these controls.
 
-Results update during a run with initial/best curves, coordinates, residual
-history and calculation statistics. Pause retains a warm calculator; Stop and
-save or an automatic checkpoint supports later resume. **Recover latest run**
-loads the most recent durable checkpoint after reopening the application.
-Resume uses its original inputs and random-number state. Wait for Pause or
-Stop and save to finish before closing if the latest state is needed; an
-unexpected exit can lose moves since the previous checkpoint.
+Results show the initial and best curves, coordinates, residual history and
+calculation statistics. **Pause** saves the current state and keeps the
+calculator ready to resume. **Stop and save** ends the worker. Wait for
+confirmation before closing. An unexpected exit can lose moves since the
+last checkpoint.
 
-The current desktop supports one spectrum and one structure. Hybrid EA and
-mixture controls are later additions. Reaching a step limit does not establish
-convergence: the display separately reports the shared residual-trend criterion.
+**Recover latest run** opens the latest saved checkpoint. Resume uses
+the saved inputs and random-number state. If the engine has changed,
+you can still inspect and export the result. Use the original application
+build to continue the same run.
+
+The desktop supports one spectrum and one structure. Its search methods
+include **RMC**, **Genetic / EA** and **Hybrid EA–RMC**. Reaching a step
+limit does not establish convergence. Inspect the residual trend for a
+single RMC run or the population history for a genetic or hybrid search.
 Follow the [RMC workflow](/docs/desktop/rmc/) for setup, saved preprocessing,
 resume and convergence diagnostics.
 

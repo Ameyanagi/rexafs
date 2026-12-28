@@ -17,7 +17,7 @@ package:
 ```bash
 uv init --python 3.12 rexafs-analysis
 cd rexafs-analysis
-uv add rexafs==0.2.11 numpy
+uv add rexafs==0.2.18 numpy
 uv run python -c "import rexafs; print(rexafs.__version__)"
 ```
 

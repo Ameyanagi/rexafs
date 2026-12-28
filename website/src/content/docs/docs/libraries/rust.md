@@ -6,10 +6,11 @@ audience: user
 
 ## Install and process
 
-Add the stable crate:
+Use [Rust 1.98 or later](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/Cargo.toml#L22)
+and add the crate to your project.
 
 ```sh
-cargo add rexafs@0.2.16
+cargo add rexafs@0.2.18
 ```
 
 ```rust
@@ -23,8 +24,10 @@ fn transform(energy: &[f64], mu: &[f64]) -> rexafs::Result<()> {
 }
 ```
 
-Energy is in eV. Inputs must be finite and energy strictly increasing. Rust methods
-return `Result`. `k()` and `chi()` borrow slices; `chir()` borrows the complete
+[`Spectrum::from_arrays`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/lib.rs#L26-L30)
+copies two equal-length slices with at least two finite samples each.
+Energy must increase strictly, in eV. Construction and processing return
+`Result`. `k()` and `chi()` borrow slices. `chir()` borrows the complete
 complex FFT representation. Other array getters return owned vectors. Getters
 return `None` when results are unavailable and never calculate a stage implicitly.
 
@@ -34,10 +37,10 @@ after direct edits to legacy public fields, call `invalidate_derived()`.
 
 ## Full API reference
 
-The [stable reference](/api/rust/rexafs/index.html) uses the published 0.2.16 crate
+The [stable reference](/api/rust/rexafs/index.html) covers the 0.2.18 crate
 with the default nalgebra backend and optional features. It excludes the legacy
 `ndarray-compat` backend, which replaces parts of that API and has different
-defaults. [Versioned docs.rs](https://docs.rs/rexafs/0.2.16/rexafs/) is also available.
+defaults.
 
 The [Next reference](/api/rust-next/rexafs/index.html) uses the checkout with the
 same features. Use it when working from source.
@@ -50,6 +53,7 @@ same features. Use it when working from source.
 | `io` | Content-detected measurement import, raw columns/datasets and explicit signal selection |
 | `structure` | CIF/XYZ models, symmetry, clusters, neighbors, structure databases and FEFF input |
 | `fitting` | FEFF paths, variables/expressions, k/R/q transforms, joint and independent fitting |
+| `rmc` | Reverse Monte Carlo (RMC) refinement, evolutionary searches and optional gradient fits |
 | `plot` | Optional spectrum/group/fit figures |
 
 Read beamline files with `rexafs::io::read_measurement(path)`. Inspect the returned
@@ -63,14 +67,15 @@ automatic choices, units, angle conversion and supported containers.
 |---|---|
 | `trust-region` | Default trust-region solver support |
 | `plotting` | ruviz plotting integration |
-| `refeff-runner` | Embedded ReFEFF calculations |
+| `refeff-runner` | Embedded [ReFEFF 0.6.0](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/Cargo.toml#L71) calculations and gradient fits |
 | `feff10-runner` | FEFF10 integration; verify platform compatibility |
 | `amcsd` | Local AMCSD catalog support |
 | `materials-project`, `cod` | HTTP structure-source integrations |
 | `ndarray-compat` | Legacy ndarray compatibility backend |
 
-For example, `cargo add rexafs@0.2.16 --features plotting,refeff-runner` enables
-plotting and ReFEFF. Backend availability depends on the platform; see
+For example, `cargo add rexafs@0.2.18 --features plotting,refeff-runner` enables
+plotting and ReFEFF. Fitting existing FEFF paths needs neither runner.
+Backend availability depends on the platform. See
 [WebAssembly support](/docs/libraries/webassembly/) for browser limits.
 
 Follow [theory and units](/docs/science/processing/),
@@ -117,10 +122,12 @@ the desktop's backup, migration or atomic replacement behavior.
 
 ## RMC from a processed Spectrum
 
-Enable `refeff-runner` to use the RMC API in 0.2.16. Construct a dataset from
-`Spectrum` so its normalization, background and Fourier settings are retained,
-then prepare a structure and an exact cached ReFEFF session. The
-[RMC guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.16/doc/rmc.md) provides
+Call `spectrum.calc_background()?` if you have not yet calculated χ(k). Use
+[`RmcDataset::from_spectrum`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/rmc/spectrum.rs#L166-L216)
+to copy the selected samples and processing state. Supply the R-space fit
+transform in `RmcSpectrumOptions`. The constructor leaves the spectrum
+unchanged. Enable `refeff-runner` for a prepared ReFEFF calculation. The
+[RMC guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc.md) provides
 runnable examples, checkpoint/resume and evolutionary search. The
 [desktop workflow](/docs/desktop/rmc/) explains the shared background-range
 guard and residual-trend interpretation. Adaptive scattering remains experimental
@@ -137,5 +144,33 @@ Since 0.2.12, `radial_distribution` calculates species-resolved distributions
 with density and shell-volume normalization for periodic cells. Prepared-cache
 diagnostics distinguish cold from repeated misses. The desktop retains bounded
 structural histories and chooses memory and catalogue budgets automatically;
-Rust retains explicit resource settings. See the [structural and resource guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.16/doc/rmc-structural-evolution.md)
+Rust retains explicit resource settings. See the [structural and resource guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-structural-evolution.md)
 for normalization, defaults, limits and saved-state behavior.
+
+## Gradient fits
+
+In 0.2.18 you can fit coordinates before the first RMC move. Start a fresh
+`RmcSession` with a fixed theoretical energy shift ΔE₀ in eV, unpolarized
+scattering and the exact `PreparedRefeffCalculator`. With that session and
+calculator, call the [initializer](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/rmc/session/gradient.rs#L331-L362) once.
+
+```rust
+use rexafs::rmc::GradientSettings;
+
+let report = session.initialize_gradient(&GradientSettings::default(), &mut calculator)?;
+println!("{:?}, retained score {}", report.outcome, report.best_score());
+```
+
+The [defaults](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/rmc/session/gradient.rs#L15-L51)
+allow up to 16 trial geometries, including a small random displacement to
+break symmetry. Trials vary single scattering while holding higher orders
+fixed. The session keeps a structure only if it satisfies the constraints
+and lowers the score across all configured paths and structural penalties.
+These trials leave the RMC attempt count at zero.
+
+For one structure and spectrum, use `initialize_gradient_ensemble` for
+independent starts or `initialize_refined_gradient` to update the higher-order
+estimate between passes on the best improved start. The
+[gradient guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md)
+shows how to compare starts and continue with RMC. A lower score alone cannot
+identify a unique structure.

@@ -1,0 +1,23 @@
+{
+  "release": "0.2.18",
+  "source_tag": "v0.2.18",
+  "source_commit": "34553faaec814f565bf7b58aa4aee216cec8090b",
+  "origin": "Packaged development builds on Apple Silicon. These full-window indexed PNGs predate the signed release.",
+  "workflow": "doc/validation/2026-12-28-gradient/README.md#desktop-walkthrough",
+  "images": [
+    {
+      "file": "hybrid-settings.png",
+      "source": "doc/validation/2026-12-28-gradient/hybrid-settings.png",
+      "width": 2880,
+      "height": 1864,
+      "sha256": "3109441cf64bfdd70686e18e72b0d8e1055a442b5c59102aa53cc5e5ba9dd34e"
+    },
+    {
+      "file": "refined-results.png",
+      "source": "doc/validation/2026-12-28-gradient/refined-results.png",
+      "width": 2880,
+      "height": 1864,
+      "sha256": "7b39ccc812409f6487a4122b55f009a1e5a3be9bda54aea25a32105843d6a26d"
+    }
+  ]
+}
