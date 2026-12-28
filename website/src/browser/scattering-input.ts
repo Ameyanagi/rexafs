@@ -22,7 +22,7 @@ export function validateWorkspacePath(name: string): void {
  * Read the first two columns of ReFEFF chi.dat: k in Å⁻¹ and dimensionless χ(k).
  * The upstream codec also writes magnitude, phase and optional diagnostic
  * columns. Reject malformed rows instead of silently dropping data.
- * See https://github.com/Ameyanagi/refeff/blob/v0.5.0/crates/refeff-io/src/chi_dat.rs.
+ * See https://github.com/Ameyanagi/refeff/blob/v0.6.0/crates/refeff-io/src/chi_dat.rs.
  */
 export function parseScatteringChi(bytes: Uint8Array): { x: Float64Array; y: Float64Array } {
   if (bytes.byteLength > SCATTERING_LIMITS.outputBytes) throw new Error('chi.dat exceeds the browser output limit.');

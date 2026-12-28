@@ -1,16 +1,17 @@
 # WebAssembly build assessment
 
 **Implementation update:** `/app/` provides local spectrum processing, plots and
-CSV/provenance export. `/app/scattering/` runs the published ReFEFF 0.5.0 WASI
+CSV/provenance export. `/app/scattering/` runs the published ReFEFF 0.6.0 WASI
 engine in a separate Worker. Native rexafs 0.2.16 and
 [0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178)
 shipped with ReFEFF 0.4.0. The browser preview has its own release manifest.
 
 <a id="refeff-040-integration"></a>
+<a id="refeff-050-integration"></a>
 
-## ReFEFF 0.5.0 integration
+## ReFEFF 0.6.0 integration
 
-[ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0)
+[ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
 supports serial execution through the WebAssembly System Interface (WASI).
 Its browser adapter provides a virtual filesystem,
 progress and cancellation. The website stages its published archive after
@@ -20,14 +21,14 @@ user-selected input bytes; it does not upload calculation files.
 
 The processing engine remains a separate `wasm-bindgen` module. ReFEFF uses
 `wasm32-wasip1` and the upstream `browser_wasi_shim` adapter; it is not linked
-into the npm processing package. The [upstream guide](https://github.com/Ameyanagi/refeff/blob/v0.5.0/wasm/README.md)
+into the npm processing package. The [upstream guide](https://github.com/Ameyanagi/refeff/blob/v0.6.0/wasm/README.md)
 documents the runtime and native/browser ZnSe comparison. Browser calculations
 use one thread and memory-backed intermediate files. Compiling the full CLI
 does not qualify every FEFF workflow in a browser.
 
 The [browser test](../website/tests/browser/scattering.spec.ts) compares all
 4,010 numeric values in `chi.dat` and `xmu.dat` with the
-[serial native 0.5.0 run](../website/tests/fixtures/refeff-0.5.0/provenance.json).
+[serial native 0.6.0 run](../website/tests/fixtures/refeff-0.6.0/provenance.json).
 The native executable matched the SHA-256 in the upstream release evidence.
 Its two spectra reproduced the retained 0.4.0 files byte for byte. The
 [earlier qualification record](validation/2026-09-13-browser-refeff/review.md)

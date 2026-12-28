@@ -82,7 +82,7 @@ text/CSV, beamline, HDF5, Athena and XTUNES import through the shared Rust
 reader, explicit scan/detector/dataset roles and energy calibration, normalization, AUTOBK,
 forward Fourier transforms and CSV/JSON export.
 
-`/app/scattering/` runs the published ReFEFF 0.5.0 WASI engine through its browser
+`/app/scattering/` runs the published ReFEFF 0.6.0 WASI engine through its browser
 Worker. It accepts a FEFF input, displays calculated EXAFS and offers generated
 files and a provenance record for download. Native rexafs 0.2.16 and
 [0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178)
@@ -127,16 +127,16 @@ Staging uses Python 3's standard ZIP reader; `REXAFS_PYTHON` can select it.
 builds without bypassing checksum verification.
 The browser verifies the WASM bytes before starting a calculation and loads
 them only on demand. Its tests compare all ZnSe `chi.dat`/`xmu.dat` numeric
-columns with [serial native 0.5.0 output](tests/fixtures/refeff-0.5.0/provenance.json)
+columns with [serial native 0.6.0 output](tests/fixtures/refeff-0.6.0/provenance.json)
 at the upstream tolerance of `5e-8 + 5e-5 * abs(reference)`. The new native run
 reproduced both retained 0.4.0 files byte for byte, so the test reuses those
 files. That case does not qualify every FEFF workflow.
 The unchanged upstream input includes a Kr scatterer; preserve this distinction
 when describing the example.
 
-`vendor/refeff-0.5.0/` retains the Cargo dependency notices and source inventory.
+`vendor/refeff-0.6.0/` retains the Cargo dependency notices and source inventory.
 Ordinary builds verify and copy these files. When updating the pinned engine,
-follow the [notice generation instructions](vendor/refeff-0.5.0/README.md) and
+follow the [notice generation instructions](vendor/refeff-0.6.0/README.md) and
 update the staging hashes with the reviewed outputs. The Python 3.12 generator
 reads the pinned upstream commit without modifying its checkout or rebuilding
 WebAssembly. From the repository root, verify the retained outputs with:

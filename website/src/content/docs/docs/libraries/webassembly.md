@@ -6,7 +6,7 @@ audience: user
 
 [Process a spectrum](/app/) or [calculate scattering with ReFEFF](/app/scattering/).
 Both previews run locally in the browser. The processing engine follows the
-website's source checkout; scattering uses the published ReFEFF 0.5.0 engine.
+website's source checkout; scattering uses the published ReFEFF 0.6.0 engine.
 
 The TypeScript package already runs the Rust spectrum-processing engine in
 WebAssembly (WASM). Install `rexafs`; the package includes the compiled module.
@@ -29,7 +29,7 @@ through the browser and pass arrays to `Spectrum`.
 
 ## Can ReFEFF run in WASM?
 
-Yes. [ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0)
+Yes. [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
 provides a browser Worker with an in-memory filesystem through WASI, the
 WebAssembly System Interface. It runs on one calculation thread. Its compiled
 engine loads separately when you start a scattering calculation.
@@ -47,10 +47,10 @@ Record the input and engine version when using calculated paths in a fit.
 
 The unchanged upstream test input includes a krypton (Kr) scatterer; it is not
 a pure ZnSe material model. The browser test compares every numeric column in
-`chi.dat` and `xmu.dat` with a serial native ReFEFF 0.5.0 calculation. This
+`chi.dat` and `xmu.dat` with a serial native ReFEFF 0.6.0 calculation. This
 checks agreement for this example only. Inputs, intermediate files and
 outputs share the browser's memory, so large calculations may exceed its limits.
-The [ReFEFF guide](https://github.com/Ameyanagi/refeff/blob/v0.5.0/wasm/README.md)
+The [ReFEFF guide](https://github.com/Ameyanagi/refeff/blob/v0.6.0/wasm/README.md)
 describes the adapter and upstream validation. See [licenses and example
 provenance](/licenses/) before redistributing its assets.
 

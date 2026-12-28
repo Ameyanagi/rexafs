@@ -10,10 +10,10 @@ retained the shared Zed revision. See the [manifest](../Cargo.toml) and
 The native `refeff-runner` feature uses the published
 [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
 library with the `exafs` feature and 0.5.0 component crates. On Apple Silicon,
-[ReFEFF's linear algebra library](https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/crates/refeff-linalg/Cargo.toml#L29-L34)
+[ReFEFF's linear algebra library](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-linalg/Cargo.toml#L29-L34)
 links Apple Accelerate. The optional ReFEFF GPU solver stays disabled.
-The [browser integration](webassembly.md#refeff-050-integration) verifies the
-separate 0.5.0 WebAssembly archive. [Gradient fitting](rmc-gradient.md) uses
+The [browser integration](webassembly.md#refeff-060-integration) verifies the
+separate 0.6.0 WebAssembly archive. [Gradient fitting](rmc-gradient.md) uses
 the 0.6.0 native API and is available in Rust and the desktop application.
 
 When updating the native pin, keep [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)

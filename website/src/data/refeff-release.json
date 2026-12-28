@@ -1,34 +1,34 @@
 {
-  "version": "0.5.0",
-  "tag": "v0.5.0",
-  "sourceCommit": "2ad69cc20bf601a2f51df5722f68beddbf4c1653",
-  "cliVersion": "0.4.0",
+  "version": "0.6.0",
+  "tag": "v0.6.0",
+  "sourceCommit": "6b553e8fbd683fd088d6b6572708275c7a01dbef",
+  "cliVersion": "0.5.0",
   "target": "wasm32-wasip1",
-  "releaseUrl": "https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0",
-  "sourceUrl": "https://github.com/Ameyanagi/refeff/tree/2ad69cc20bf601a2f51df5722f68beddbf4c1653",
-  "archiveUrl": "https://github.com/Ameyanagi/refeff/releases/download/v0.5.0/refeff-wasm-0.5.0.zip",
-  "archiveSha256": "fb88ddb2acf496b4b397a7b270afc00d4c7051992ea83e032f498fda4211bfdf",
-  "archiveBytes": 8205312,
-  "wasmSha256": "9ed4dedea186a6aac03838eb35c5bbd3a637d69a13d5c3f9e7f7b31a666898ee",
-  "wasmBytes": 13522456,
+  "releaseUrl": "https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0",
+  "sourceUrl": "https://github.com/Ameyanagi/refeff/tree/6b553e8fbd683fd088d6b6572708275c7a01dbef",
+  "archiveUrl": "https://github.com/Ameyanagi/refeff/releases/download/v0.6.0/refeff-wasm-0.6.0.zip",
+  "archiveSha256": "16b4a8b2946509f92deb7cc91b3761b8b1ff8f814693499b66fb1de2269e292d",
+  "archiveBytes": 8193516,
+  "wasmSha256": "697e74a451beb7aa05e044103a6ec291ab2bbe2a62a5751f651c881754063561",
+  "wasmBytes": 13519790,
   "notice": {
-    "sourceUrl": "https://raw.githubusercontent.com/Ameyanagi/refeff/2ad69cc20bf601a2f51df5722f68beddbf4c1653/NOTICE.md",
+    "sourceUrl": "https://raw.githubusercontent.com/Ameyanagi/refeff/6b553e8fbd683fd088d6b6572708275c7a01dbef/NOTICE.md",
     "sha256": "8d253291e5703548135012f3fa112fb0a28deb449e2761fba990344d3ce11d31",
     "bytes": 1124
   },
   "rustNotices": {
     "RUST-NOTICES.txt": {
-      "sha256": "6a001707f92d1aa7f2eb4e347d6b59795f76e96d8c9d873c7527e11e3672e0e1",
+      "sha256": "319f8c035f24226d04befecfb293a15a35e5f5953c3f85ba6dfa018e75ab5d27",
       "bytes": 227970
     },
     "rust-dependencies.json": {
-      "sha256": "495fba8b2e40bd57c91e12357f85474aceb6b4958f5db69178e305503b7def53",
+      "sha256": "c6477241d03b4041d5f1fff391c4385b0e0dfbdde100f467bd27246ca55a8a48",
       "bytes": 115235
     }
   },
   "toolchainNotices": {
     "TOOLCHAIN-NOTICES.txt": {
-      "sha256": "ce57b9605d2722ba01af891e6a9396b0cd9fd3f4b041a268f88f672f5ceb5e19",
+      "sha256": "7f26433212d6d983ba498619da28dddb509a5dcf17a35da38062d484cd3b40cb",
       "bytes": 68027
     },
     "rust-COPYRIGHT-library.html": {
@@ -36,7 +36,7 @@
       "bytes": 425661
     },
     "toolchain-provenance.json": {
-      "sha256": "710b4e9b8a9c3dba0a429c68ead4ccc8ff151e718d0e335ddf2428dac325fb63",
+      "sha256": "3655a64d3ca587f40f0df10bcd81b52c313cc8fa82351b2c4a9ea61ef3656b4e",
       "bytes": 9952
     }
   }

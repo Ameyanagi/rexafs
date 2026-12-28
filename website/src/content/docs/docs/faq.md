@@ -56,7 +56,7 @@ helper. See [ARM64 availability](/docs/getting-started/install/#arm64-availabili
 Every 0.2.11 desktop package includes ReFEFF and FEFF10. Rust exposes them as
 optional features. Record the engine and version you used. Older desktop
 calculations may record only the engine name. The browser scattering preview
-uses ReFEFF 0.5.0 separately.
+uses ReFEFF 0.6.0 separately.
 
 **How does rexafs relate to Athena, Artemis and XrayLarch?**
 It is an independent implementation with its own engine, defaults and project

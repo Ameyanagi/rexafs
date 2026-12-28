@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const base = (process.env.SITE_BASE || '/rexafs').replace(/\/$/, '');
-const fixtureRoot = new URL('../fixtures/refeff-0.5.0/', import.meta.url);
+const fixtureRoot = new URL('../fixtures/refeff-0.6.0/', import.meta.url);
 const referenceRecord = JSON.parse(readFileSync(new URL('provenance.json', fixtureRoot), 'utf8'));
 const minimal = 'TITLE Browser input contract\nCONTROL 0 0 0 0 0 0\nPOTENTIALS\n0 29 Cu\nATOMS\n0 0 0 0 Cu\nEND\n';
 const hash = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');

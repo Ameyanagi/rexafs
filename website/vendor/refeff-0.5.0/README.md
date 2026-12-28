@@ -1,6 +1,11 @@
 # ReFEFF 0.5.0 WASI dependency notices
 
-The [release manifest](../../src/data/refeff-release.json) pins the upstream
+This directory preserves the 0.5.0 qualification. Use the
+[source from the original check](https://github.com/Ameyanagi/rexafs/tree/9598550a478cc04ff1865ae503b5bdf5ff23aef8)
+to reproduce the steps below. The current generator follows the active
+website manifest.
+
+The [0.5.0 manifest](https://github.com/Ameyanagi/rexafs/blob/9598550a478cc04ff1865ae503b5bdf5ff23aef8/website/src/data/refeff-release.json) pins the upstream
 [ReFEFF 0.5.0 archive](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0),
 its WebAssembly module and the notices distributed with it. The archive's
 `build-info.json` identifies the source as
