@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.18"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.98"
 authors = ["Ameyanagi <contact@ameyanagi.com>"]
@@ -71,7 +71,7 @@ ruviz-gpui = { version = "0.15.2", features = ["gpu", "3d"] }
 refeff = { version = "=0.6.0", default-features = false, features = ["exafs"] }
 feff10 = { version = "0.2.4", features = ["prebuilt"] }
 
-rexafs = { version = "0.2.18", path = "crates/rexafs" }
+rexafs = { version = "0.3.0", path = "crates/rexafs" }
 
 [patch.crates-io]
 # The vendored parser uses quick-xml 0.43. See vendor/citationberg/SECURITY-PROVENANCE.md.

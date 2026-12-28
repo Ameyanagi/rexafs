@@ -2,7 +2,7 @@
 
 ## Preview, run and recover a fit
 
-For a first coordinate fit in the **unreleased desktop**, choose **RMC** with
+For a first coordinate fit in the **0.3.0 desktop**, choose **RMC** with
 unpolarized scattering. In **3 · Fit settings**, select **Gradient fit**.
 New fits use **Single + double**, **1** start, up to **4** extra passes
 and **ΔE₀ → Refine**. For a quick fit, turn **Structure passes** off.
@@ -142,7 +142,7 @@ measure setup, coordinate moves and memory use on the same example.
 
 ### Following a gradient fit
 
-In the unreleased desktop, **Gradient fit** opens **4 · Results** immediately.
+In version 0.3.0, **Gradient fit** opens **4 · Results** immediately.
 The experimental Fourier magnitude appears while the app calculates the
 input structure. The run bar highlights the current operation. Watch its
 counts to see what is happening between changes to the fit plot.
@@ -195,7 +195,7 @@ See the [desktop copper example](validation/2026-12-28-path-gradients/README.md#
 See the [measured Cu comparison](validation/2026-12-28-path-gradients/README.md)
 for the effect of adding passes and changing the path radius.
 
-In the unreleased desktop, choose **Fit plots → High R** to inspect the
+In version 0.3.0, choose **Fit plots → High R** to inspect the
 last ångström of the fitted interval. Compare the Fourier magnitudes on
 the left and the magnitude of the complex difference on the right. A phase
 error can leave the first plot almost unchanged. Use **R real + imaginary**
@@ -230,7 +230,9 @@ the shortest pair distances and repeat the fit with several seeds before
 relaxing it. In the [copper comparison](validation/2026-12-28-path-gradients/README.md#displacement-limits),
 larger limits improved the objective but worsened the fit at 4–5 Å.
 
-### Measuring coordination, distances and angles (unreleased)
+<a id="measuring-coordination-distances-and-angles-unreleased"></a>
+
+### Measuring coordination, distances and angles in 0.3.0
 
 The [structure walkthrough](validation/2026-12-28-structures/README.md)
 checks the exported coordinates against the shell tables.
@@ -261,7 +263,7 @@ and `shell-method.json`. Measure again after changing the cutoff or pair.
 
 ### Opening the exported structures
 
-For one file in the unreleased desktop, pause or finish the run, open
+To export one structure in 0.3.0, pause or finish the run, open
 **Results → Structure**, choose a frame and click **Save structure…**.
 The default `.extxyz` preserves coordinates and any periodic cell. For
 coordinates alone, choose `.xyz`. In ReShiki use **3D Studio → Import**

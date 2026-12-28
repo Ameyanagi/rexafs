@@ -1,4 +1,6 @@
 path,audience,website_action,proposed_route,notes
+doc/release-notes-0.3.0.md,user,adapt,/releases/,Summarize the gradient defaults and link the checked installers after publication.
+doc/validation/2026-12-29-release-0.3.0/review.md,developer,exclude,,Project compatibility and source qualification for version 0.3.0.
 doc/release-notes-0.2.18.md,user,adapt,/releases/,Publish download links after verifying the release artifacts.
 doc/validation/2026-12-28-release-0.2.18/review.md,developer,exclude,,Source and distribution qualification for version 0.2.18.
 doc/validation/2026-12-28-release-0.2.18/published-artifacts.md,developer,exclude,,Registry and desktop checksums for the published 0.2.18 release.

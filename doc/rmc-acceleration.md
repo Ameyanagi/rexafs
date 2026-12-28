@@ -172,7 +172,9 @@ hypermutation policy remains distinct from Metropolis cooling.
 
 Include preparation when reporting end-to-end RMC performance.
 
-### Curve reuse and gradient fits in the unreleased build
+<a id="curve-reuse-and-gradient-fits-in-the-unreleased-build"></a>
+
+### Curve reuse and gradient fits in 0.3.0
 
 The [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
 now clears a full curve index before the next worker group, even within
@@ -305,7 +307,7 @@ state. Default settings preserve the original random-draw sequence.
 and mixture fractions fixed. It scans an explicit ΔE₀ grid and solves the
 bounded S₀² optimum at each energy. By default, one batch covers the union
 of all requested theoretical k points. Exact prepared paths can use fewer
-[interpolation knots](#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+[interpolation knots](#curve-reuse-and-gradient-fits-in-030)
 through `ExafsCalculator::calibration_grid`. The result includes the full
 candidate trace and calculator identity. `fit_report` reports χ RMSE and a
 noise-scaled, k-weighted normalized residual separately from the chosen objective.

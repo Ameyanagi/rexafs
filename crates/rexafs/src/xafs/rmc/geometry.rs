@@ -176,8 +176,9 @@ impl Configuration {
         Ok(out)
     }
 
-    /// Unreleased. Return one [Extended XYZ](https://docs.ase-lib.org/ase/io/formatoptions.html#extxyz)
+    /// Return one [Extended XYZ](https://docs.ase-lib.org/ase/io/formatoptions.html#extxyz)
     /// frame with element symbols and unwrapped Cartesian positions in Å.
+    /// This export is available since 0.3.0.
     /// Atom order and floating-point precision are preserved. Periodic frames
     /// list the Cartesian components of a, b and c in Å, in that order. Finite
     /// clusters omit the lattice and mark all three axes as nonperiodic.

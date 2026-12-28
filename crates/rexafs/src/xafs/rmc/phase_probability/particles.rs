@@ -6,7 +6,7 @@ use super::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Edge and particle summaries of one measurement in reXAFS (unreleased).
+/// Edge and particle summaries of one measurement in rexafs 0.3.0.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ParticleComparison {
     /// The unchanged [PhaseEvidence::compare_variants] result. Its confidence
@@ -65,7 +65,7 @@ pub struct ParticleSizeContribution {
 
 impl PhaseEvidence {
     /// Infer particle number fractions for finite, single-element particles
-    /// alongside [Self::compare_variants] in reXAFS (unreleased).
+    /// alongside [Self::compare_variants] in rexafs 0.3.0.
     ///
     /// Supply the positive atom count Nᵢ of each structure in [Self::spectra]
     /// order. Use an empty alternatives slice for the baseline alone. Each

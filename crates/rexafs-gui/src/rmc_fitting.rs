@@ -65,7 +65,7 @@ pub struct Draft {
     pub repeats: [usize; 3],
     pub steps: usize,
     pub search: search::Mode,
-    /// Unreleased. New fits differentiate pairs and triangles. The full
+    /// Since 0.3.0, new fits differentiate pairs and triangles. The full
     /// EXAFS calculation keeps the configured radius and leg limit, including
     /// four-leg paths by default. Earlier projects retain radial proposals.
     #[serde(default = "legacy_gradient_paths")]
@@ -77,8 +77,8 @@ pub struct Draft {
     /// separate RMC gradient fit uses this.
     #[serde(default, skip_serializing_if = "no_passes")]
     pub gradient_passes: usize,
-    /// Unreleased. Use checked gradient fits to seed a new genetic or hybrid
-    /// population. Off by default. Resuming always uses the saved population.
+    /// Use checked gradient fits to seed a new genetic or hybrid population.
+    /// Available since 0.2.18 and off by default. Resuming uses the saved population.
     pub seed_evolution: bool,
     pub evolution: EvolutionSettings,
     pub step_size: f64,
@@ -927,7 +927,7 @@ fn same_problem(left: &EnsembleProblem, right: &EnsembleProblem) -> Result<bool,
     Ok(true)
 }
 
-/// Unreleased. Count atoms limited by the original displacement sphere.
+/// In 0.3.0, count atoms limited by the original displacement sphere.
 /// Positions are unwrapped Cartesian coordinates in Å. A tolerance of 10⁻¹² Å
 /// includes positions projected just inside the boundary by the optimizer.
 pub fn displacement_limit_summary(request: &Request, best: &Configuration) -> Option<String> {
@@ -2008,7 +2008,7 @@ fn create_csv(directory: &Path, name: &str) -> Result<BufWriter<std::fs::File>, 
         .map_err(|e| format!("Could not create {name}. {e}"))
 }
 
-/// Unreleased. Describe the saved gradient model, including the initial count
+/// In 0.3.0, describe the saved gradient model, including the initial count
 /// of varying directed multiple-scattering paths when the fit used them.
 pub fn gradient_path_summary(report: &GradientReport, request: &Request) -> String {
     let paths = report.settings.paths;

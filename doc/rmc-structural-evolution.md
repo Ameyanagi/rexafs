@@ -199,7 +199,7 @@ one child receives a checked gradient update from it. Choose **Off**
 for the ordinary population and its preview. Resuming skips the initial
 fits and continues from the saved population.
 
-Both evolutionary modes require fixed ΔE₀. The unreleased desktop shows
+Both evolutionary modes require fixed ΔE₀. The 0.3.0 desktop shows
 **Fixed** for these searches and restores the energy setting when you return
 to **RMC**. The Rust API rejects a population with variable shifts.
 Pause completes the current generation. Stop can interrupt a

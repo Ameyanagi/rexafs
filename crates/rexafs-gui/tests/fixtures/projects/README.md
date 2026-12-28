@@ -31,6 +31,7 @@ are not supported or retained as compatibility fixtures.
 | `rexafs-0.2.16-links.rxs`, `rexafs-0.2.16-embedded.rxs` | Saved and reopened through the 0.2.16 writer; unchanged format-1 state (the Process focus and XANES view anchor are not saved) |
 | `rexafs-0.2.17-links.rxs`, `rexafs-0.2.17-embedded.rxs` | Saved and reopened through the 0.2.17 writer; format-1 state whose linked project embeds its FEFF calculation (`archive_path` and payload) while spectra stay linked; 0.2.16 and older reject this linked file |
 | `rexafs-0.2.18-links.rxs`, `rexafs-0.2.18-embedded.rxs` | Saved and reopened with the 0.2.18 writer. Both use format 1 and retain the RMC setup. Desktop worker tests cover gradient reports and saved populations. |
+| `rexafs-0.3.0-links.rxs`, `rexafs-0.3.0-embedded.rxs` | The 0.3.0 writer stores format 1 with pair and triangle derivatives, four additional structure passes and energy refinement enabled. |
 | `future-version.rxs` | Future format: reject without modification |
 | `truncated.rxs` | Corrupt/incomplete input: reject without modification |
 | `data/*.xmu`, `feff/*.dat` | Real inputs for relocation, byte recovery and processing checks |

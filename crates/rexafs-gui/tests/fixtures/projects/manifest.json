@@ -120,6 +120,11 @@
       "project": "rexafs-0.2.18-links.rxs",
       "embedded_project": "rexafs-0.2.18-embedded.rxs",
       "format_version": 1
+    },
+    "0.3.0": {
+      "project": "rexafs-0.3.0-links.rxs",
+      "embedded_project": "rexafs-0.3.0-embedded.rxs",
+      "format_version": 1
     }
   },
   "invalid_projects": [
@@ -184,6 +189,8 @@
     "rexafs-0.2.17-links.rxs": "bca3410d343c0e9c246fe64463a8ed9367e1258bf63a461c013dd8e99e7c6481",
     "rexafs-0.2.17-embedded.rxs": "ab9ed86bcb21d954d6ef5d8ac2afe9147d8b0be1091faa0df8760972e11108cf",
     "rexafs-0.2.18-links.rxs": "6970191238416838bf2ef2ce8f0c08cb975a67327c40fb2a724bda347158e280",
-    "rexafs-0.2.18-embedded.rxs": "8856d7a168796cece1011a65fad8bef1b869c440084062309a9b3ccddfbaf853"
+    "rexafs-0.2.18-embedded.rxs": "8856d7a168796cece1011a65fad8bef1b869c440084062309a9b3ccddfbaf853",
+    "rexafs-0.3.0-links.rxs": "75f4fdedb8528b5a40aa31effe827a6aa20948fb44c03ca3743d6d980e5ca22c",
+    "rexafs-0.3.0-embedded.rxs": "4c633af53f578b2d7d90211998952c24628df8075fa06f9962844664a6dcfd78"
   }
 }

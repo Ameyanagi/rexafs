@@ -2,8 +2,8 @@
 
 Version 0.2.18 introduced **Gradient fit**. It runs one or several
 starts on the desktop. The native Rust examples also compare competing
-structures, resample data and estimate mixture fractions. The new
-**Gradient paths** control and the triangle derivatives below are unreleased.
+structures, resample data and estimate mixture fractions. Version 0.3.0
+adds **Gradient paths** and includes triangle derivatives by default.
 
 Use **Gradient fit** to find a starting structure quickly. It can also give
 you a checked fit by itself. Use [reverse Monte Carlo (RMC)](rmc.md) when
@@ -26,7 +26,7 @@ initial path derivatives.
 New desktop fits allow **4** extra [structure passes](#refine-the-best-start).
 Choose **Off** for a quick first fit or **32** for a longer one.
 Watch the [live spectrum and scores](rmc-desktop-workflow.md#following-a-gradient-fit)
-in the unreleased desktop. Inspect the structure in **Results**. Choose
+in the 0.3.0 desktop. Inspect the structure in **Results**. Choose
 **Fit plots → Start RMC** to continue if desired.
 
 Saving the project preserves the outcome. Exporting the result includes
@@ -72,7 +72,7 @@ RMC skips the gradient search unless you explicitly request it.
 
 ### Refine the energy shift
 
-The unreleased [gradient initializer](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+The 0.3.0 [gradient initializer](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
 can alternate coordinate fitting and [bounded energy searches](../crates/rexafs/src/xafs/rmc/energy_refinement.rs).
 This schedule is a reXAFS choice. In Rust, use
 `settings.with_energy_refinement(-10.0..=10.0)` before creating the session,
@@ -92,7 +92,7 @@ The Rust default keeps ΔE₀ fixed.
    evaluate the candidate at the last retained ΔE₀. Search locally around
    that shift, normally ±1 eV in 0.1 eV steps within the global bounds.
    One [combined grid](../crates/rexafs/src/xafs/rmc/calibration.rs)
-   covers the candidate shifts. The [prepared calculator](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+   covers the candidate shifts. The [prepared calculator](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-030)
    can sum exact paths on the native knots before interpolation.
    Verify a changed shift on its own grid and keep it only if the full
    score decreases. An unchanged shift already has a full calculation
@@ -115,7 +115,7 @@ calibration before interpreting small changes as structural disorder.
 
 ### Observe full calculations in Rust
 
-The unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
+The 0.3.0 [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
 accepts an optional callback. Set it before preparing a gradient fit.
 For example, to follow the full objective, including structural penalties,
 insert this before the initializer above.
@@ -589,7 +589,7 @@ Alloy comparisons require the same atomic proportions. Particles require
 finite structures without a periodic cell. Each candidate gets its own
 electronic inputs. Its spectrum averages over the selected absorbers.
 
-The unreleased [hypothesis generator](../crates/rexafs/examples/rmc_hypotheses.rs)
+The 0.3.0 [hypothesis generator](../crates/rexafs/examples/rmc_hypotheses.rs)
 also offers a fixed-composition **swaps** example. For example, generate
 a synthetic Cu₈Pd₂₄ measurement and compare three chemical arrangements.
 
@@ -809,7 +809,7 @@ The [structure checks](validation/2026-12-28-structures/README.md)
 show how to open fitted coordinates and check the labels and probability
 estimates with simulated particles and metal substitutions.
 
-The unreleased `rmc_ensemble` and `rmc_mixture` examples record one
+The 0.3.0 `rmc_ensemble` and `rmc_mixture` examples record one
 `phase_library[*].structures` entry per spectral column. Each entry gives
 the exact configuration, label, seed and zero-based absorber indices used
 to compute that prediction. A null seed identifies the input geometry.

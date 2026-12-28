@@ -798,7 +798,7 @@ impl PreparedRefeffCalculator {
         self.monitor.clone()
     }
 
-    /// Unreleased. Observe the starting state after any ΔE₀ calibration and
+    /// In 0.3.0, observe the starting state after any ΔE₀ calibration and
     /// every subsequent full trial, including rejected and shortened steps.
     /// The score includes structural penalties and any verified local
     /// energy update for the trial geometry. Local approximate steps and

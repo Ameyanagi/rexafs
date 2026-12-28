@@ -8,7 +8,7 @@ use errorfunctions::RealErrorFunctions;
 use nalgebra::{DMatrix, SVD};
 use serde::{Deserialize, Serialize};
 
-/// Absolute fit of the allowed structures and mixtures in reXAFS (unreleased).
+/// Absolute fit of the allowed structures and mixtures in rexafs 0.3.0.
 /// See [super::PhaseEvidence::compare_variants].
 ///
 /// For fixed spectra and the true mixture fractions, under known Gaussian

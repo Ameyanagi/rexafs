@@ -3,10 +3,10 @@
 //! limits gradient trials. Zero selects the original RMC session. The second
 //! limits subsequent RMC attempts and defaults to zero for a gradient-only fit.
 //! A seed, target total score and extra refinement pass limit are optional.
-//! In 0.2.18, use `16 0 42 - 4` for 16 initial trials, no RMC moves, seed
+//! Use `16 0 42 - 4` for 16 initial trials, no RMC moves, seed
 //! 42, no target override and up to four additional checked corrections.
 //! Omitting the pass limit keeps the quick fit. See `doc/rmc-gradient.md`.
-//! New fits differentiate pairs and triangles. Before the input, use
+//! Since 0.3.0, new fits differentiate pairs and triangles. Before the input, use
 //! `--single` for the radial model used in 0.2.18, `--important-paths`
 //! for screening (95% estimated sensitivity), or `--all-paths` for all orders.
 //! The saved radius and leg limits still govern the full score. With a saved

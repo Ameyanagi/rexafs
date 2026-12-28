@@ -30,7 +30,7 @@
 //! Use [SessionSettings::with_energy_refinement] to calibrate the theoretical
 //! shift ΔE₀ initially and refine it locally at every full gradient check.
 //! The Rust default keeps ΔE₀ fixed. New desktop RMC drafts refine it.
-//! In the unreleased build, [`GradientPaths::SingleAndDouble`] is the default.
+//! Since 0.3.0, [`GradientPaths::SingleAndDouble`] is the default.
 //! Two-leg paths provide distance information and three-leg paths add angular
 //! sensitivity. Acceptance requires a lower full score, including structural
 //! penalties and all paths within the configured limits. By default these
@@ -180,7 +180,7 @@ pub trait ExafsCalculator {
         self.name().to_owned()
     }
 
-    /// Unreleased. Optional knots for a fixed-structure calibration in Å⁻¹.
+    /// Optional knots in Å⁻¹ for fixed-structure calibration since 0.3.0.
     ///
     /// The default evaluates every wave number in the increasing union of
     /// shifted grids. Return a shorter increasing grid only when linear

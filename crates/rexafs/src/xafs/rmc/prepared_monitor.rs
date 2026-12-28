@@ -36,7 +36,7 @@ pub struct PreparedProgress {
     pub stats: PreparedRefeffStats,
 }
 
-/// Unreleased. Work in the current part of a coordinate fit. Counters restart
+/// Work in the current part of a coordinate fit in 0.3.0. Counters restart
 /// for each operation and measure work completed. Only a full check can
 /// change the retained objective. See
 /// [`PreparedRefeffMonitor::snapshot_with_gradient`].
@@ -153,7 +153,7 @@ impl PreparedRefeffMonitor {
         self.snapshot_with_gradient().0
     }
 
-    /// Unreleased. Read the usual calculation counters and the active gradient
+    /// In 0.3.0, read the usual calculation counters and the active gradient
     /// operation together. The second value is `None` outside these operations,
     /// including after cancellation. Polling never triggers a calculation.
     /// To receive each checked score use

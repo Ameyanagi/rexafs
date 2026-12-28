@@ -52,7 +52,7 @@ pub struct PhaseVariantProbability {
     /// Simultaneous bounds and residual diagnostics computed using this library alone.
     pub confidence: PhaseConfidence,
     /// Posterior mean of each edge fraction multiplied by the indicator for
-    /// this library, in [PhaseEvidence::spectra] order (unreleased). Entries
+    /// this library, in [PhaseEvidence::spectra] order (since 0.3.0). Entries
     /// sum to [Self::posterior]. Summing a component over libraries gives its
     /// pooled mean. With exclusively singleton models an entry is the joint
     /// probability of the library and that structure. Older results deserialize
@@ -60,7 +60,7 @@ pub struct PhaseVariantProbability {
     /// marginal probabilities alone.
     #[serde(default)]
     pub joint_edge_means: Vec<f64>,
-    /// Conservative lack-of-fit check over all allowed models (unreleased).
+    /// Conservative lack-of-fit check over all allowed models (since 0.3.0).
     /// Absent only for older results saved without this check.
     #[serde(default)]
     pub model_fit: Option<PhaseModelFit>,

@@ -602,11 +602,11 @@ impl RmcSession {
         Ok(self.commit_gradient(seeds.report, seeds.states.pop()))
     }
 
-    /// In 0.2.18, fit one structure and spectrum, then improve the best
-    /// accepted start before the first Monte Carlo move. Use a fresh
-    /// session with an unpolarized, exact prepared calculator. With
-    /// [EnergyRefinement], every full check also searches for a local ΔE₀
-    /// improvement. The next pass uses the accepted shift for all path orders.
+    /// Fit one structure and spectrum, then improve the best accepted start
+    /// before the first Monte Carlo move. Use a fresh session with an
+    /// unpolarized, exact prepared calculator. Since 0.3.0, enabling
+    /// [EnergyRefinement] adds a local ΔE₀ search to every full check.
+    /// The next pass uses the accepted shift for all path orders.
     ///
     /// Begin with `count = 1`, `shell = None` and `pass_limit = 4`.
     /// For multiple starts use positive jitter in Å. The optional shell

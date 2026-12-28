@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.0
+
+See the [release notes](doc/release-notes-0.3.0.md) for the new fit defaults,
+project compatibility and Rust migration steps.
+
 - New desktop RMC fits default to **ΔE₀ → Refine** and allow four extra
   [gradient passes](doc/rmc-gradient.md#refine-the-energy-shift).
   **Gradient fit** calibrates the input, then refines the theoretical shift
@@ -11,12 +16,11 @@
   Rust default are preserved. Rust struct literals for `GradientReport`
   and `GradientFitMetrics` now need `energy_updates` and `delta_e0`,
   respectively. Old records deserialize with those fields absent.
-- [Energy scans](doc/rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+- [Energy scans](doc/rmc-acceleration.md#curve-reuse-and-gradient-fits-in-030)
   reduce memory use by summing exact prepared path signals before
   interpolation. The new optional `ExafsCalculator::calibration_grid`
   method defaults to the original union grid. A gradient trial reuses
   its full calculation if the energy stays fixed.
-
 - The desktop now [plots gradient fits as they run](doc/rmc-desktop-workflow.md#following-a-gradient-fit).
   Results shows the measured spectrum immediately, then the best fit and
   the score after each full calculation. The run bar tracks derivative

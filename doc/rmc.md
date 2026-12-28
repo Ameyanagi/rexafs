@@ -17,7 +17,7 @@ theoretical energy shift ΔE₀ on the starting structure and at each full
 for an independent calibration. Standard RMC starts
 from the input geometry unless you explicitly request a gradient fit.
 
-In the **unreleased build**, [`GradientSettings::default()`](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+In **0.3.0**, [`GradientSettings::default()`](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
 uses `GradientPaths::SingleAndDouble`. Two-leg paths (single scattering)
 and three-leg paths (double scattering) guide the coordinate changes.
 The fit accepts a structure only if the full score decreases, including
@@ -29,7 +29,7 @@ Use `GradientPaths::All` to check how derivatives from longer paths affect the
 fit. For large catalogues, `GradientPaths::Important` keeps all pairs and
 selects longer paths covering 95% of estimated distance sensitivity per
 absorber, including ties. This can miss angular effects. The
-[acceleration guide](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+[acceleration guide](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-030)
 explains the cost of these choices. Use `GradientPaths::Single` for the
 radial proposals used in 0.2.18. Saved settings without a path selection
 retain that behavior.
@@ -44,7 +44,7 @@ parity or experimental accuracy.
 ## Refine theoretical ΔE₀ with fixed S₀² (0.2.11)
 
 Version 0.2.11 introduced optional energy refinement in `RmcSession`.
-The Rust default keeps the supplied shifts. The unreleased desktop enables
+The Rust default keeps the supplied shifts. The 0.3.0 desktop enables
 refinement on new RMC drafts, including **Gradient fit**. Saved projects
 retain the previous choice. Enable refinement in Rust when the measured
 grid and calculated scattering cover the requested bounds.
@@ -519,7 +519,7 @@ The default remains ordinary mutation of the input structure. Gradient
 initialization changes the starting population and leaves the generation
 and local-refinement budgets untouched. With a prepared ReFEFF calculator,
 `step_with_gradient` also attempts a checked gradient update from each
-new best member. In the unreleased build these updates reuse the saved
+new best member. In 0.3.0 these updates reuse the saved
 gradient path choice, including after a cold resume.
 The [desktop algorithm](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
 combines this update with single-site mutations and an ordinary crossover

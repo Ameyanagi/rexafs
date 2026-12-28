@@ -1,7 +1,7 @@
 //! Compare the complex R curves in the plots and fit-r.csv before the fit's R taper.
 use rexafs::fitting::transform::TransformOutput;
 
-/// Unreleased. Squared complex error divided by measured power, as a fraction.
+/// The 0.3.0 residual is the squared complex error divided by measured power, as a fraction.
 /// Bounds are Fourier distances in Å. Each interval excludes its upper end.
 #[derive(Clone, Copy, Debug)]
 pub struct Comparison {
@@ -22,7 +22,7 @@ fn has_outer_interval(rmin: f64, rmax: f64) -> bool {
     rmax > (rmin + 1.).next_up()
 }
 
-/// Unreleased. Borrow the experimental and model plotting arrays produced by
+/// In 0.3.0, borrow the experimental and model plotting arrays produced by
 /// the same transform settings. No additional transform or window is applied.
 /// The common grid spacing cancels in the ratio of the two integrals.
 pub fn compare(

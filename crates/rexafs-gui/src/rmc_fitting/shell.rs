@@ -9,7 +9,7 @@ use rexafs::{
 };
 use std::{io::Write, path::Path};
 
-/// Unreleased. One saved structure measured against the input atom order.
+/// One saved structure in 0.3.0 measured against the input atom order.
 #[derive(Clone, Debug)]
 pub struct Row {
     pub label: &'static str,
@@ -22,7 +22,7 @@ pub struct Row {
     pub displacement: DisplacementReport,
 }
 
-/// Unreleased. Owned measurements for one neighbor species around the fitted absorbers.
+/// Owned measurements in 0.3.0 for one neighbor species around the fitted absorbers.
 #[derive(Clone, Debug)]
 pub struct Analysis {
     /// Atomic number of the fitted absorbers.
@@ -40,7 +40,7 @@ pub struct Analysis {
     center_indices: Vec<usize>,
 }
 
-/// Unreleased. Measure a neighbor element (atomic number) from zero up to,
+/// In 0.3.0, measure a neighbor element (atomic number) from zero up to,
 /// but excluding, the cutoff in Å. Use a worker thread for large structures.
 /// Invalid saved data, selections or distance searches return an error.
 /// Failed angle searches leave the other measurements available with a warning.
@@ -185,7 +185,7 @@ fn measure(
 }
 
 impl Analysis {
-    /// Unreleased. Write the two CSV tables and their method notes into the
+    /// In 0.3.0, write the two CSV tables and their method notes into the
     /// caller's staging directory. On error discard the incomplete directory.
     pub fn export(&self, directory: &Path) -> Result<(), String> {
         let mut summary = create_csv(directory, "shell-summary.csv")?;
