@@ -1,4 +1,95 @@
-# Desktop RMC workflow (0.2.11)
+# Desktop RMC workflow
+
+## Preview, run and recover a fit (unreleased)
+
+1. Open a processed spectrum and choose **Fit → Method → RMC**. For a first
+   run, try **Open Cu example** and select **Cu · Copper** in **1 · Structure**.
+   Choose **Use structure →** and check the repeat counts and total atoms in
+   **2 · Supercell**. Larger cells introduce more absorbing sites and paths.
+2. In **3 · Fit settings**, check the k and R intervals, the absorbing sites and
+   the calibration. Leave **Cache memory (MiB)** on **Auto** to adjust the
+   budget to available memory. Select **Preview initial fit** to check the
+   calculated curves before committing to a long search. **Run RMC →** starts
+   both stages if you already know the settings.
+3. The run bar shows preparation progress. **Cancel preview** stops this work.
+   Once the initial fit is saved, inspect the experiment and calculation in
+   **4 · Results**. Identical initial and best curves appear only once.
+   **Start optimization** reuses the prepared calculator. Use **3 · Fit
+   settings** to change the draft for a new calculation.
+4. During optimization, check completed attempts or generations and the rate
+   since the latest start or resume. **Pause** saves the current state at a
+   step boundary and keeps the calculator ready. **Resume** continues in
+   memory. **Stop and save** ends the worker. A completed budget alone cannot
+   establish convergence. Inspect the trend and structural diagnostics.
+
+If a cache warning appears, you can keep the fit running. Open **Run details**
+and compare **Active path reuse** with **Exact path calculations**. A site
+miss means the calculator could not use a saved snapshot for that absorber.
+It can still reuse [matching individual paths](rmc-acceleration.md#determinism-and-resources).
+To keep a snapshot for every absorber, use the **One snapshot per absorber**
+estimate as a starting point if memory permits. The estimate rounds up to
+whole MiB and excludes [other application memory](rmc-structural-evolution.md#cache-memory-and-responsive-preparation).
+For a saved run, the **last session** heading identifies the cache statistics
+recorded in the checkpoint. Changing a limit takes effect on the next start.
+The total active time includes earlier sessions and excludes pauses.
+
+To return after closing the app, choose **Open checkpoint…** for a specific
+`checkpoint.json` or **Recover latest run** for the latest recovery file.
+Both controls are available on every RMC step while idle. The checkpoint
+includes the spectrum, model, settings and random sequence. You can resume with
+no groups open. A project that contains just the saved RMC run opens directly
+in **Fit → Results**. To change the scattering cache before resuming, enter a
+limit in **Cache memory (MiB)** next to **Resume saved run →** or clear the
+field for **Auto**. You can do this without choosing a structure again.
+The [numeric fields](../crates/rexafs-gui/src/widgets/numeric_field.rs)
+accept full-width digits such as `２７` and the minus sign `−` used on plots.
+Enter the number alone, without the unit or thousands separators. If the
+text is invalid, correct it or choose **Restore previous value**. The
+resume button becomes available when the displayed settings are valid.
+**Run details** describes the last session until the next one starts.
+
+Once a run reaches its limit, enter how many more steps to run in
+**Additional attempts** or, for a population search, **Additional generations**.
+Choose **Continue optimization →**. The increase must be positive and the
+new total must be at most 1,000,000,000. For example, adding two attempts
+after two completed attempts gives four in total. The
+[continuation logic](../crates/rexafs-gui/src/rmc_fitting.rs) keeps the
+saved model, random sequence and cooling schedule.
+
+If the active spectrum differs, **Resume saved run →** still uses the saved
+inputs. Starting a new run instead uses the current draft.
+
+Checkpoints are saved after preparation, about every 30 seconds at step
+boundaries, on pause and when stopping or finishing. The desktop streams the
+JSON to a temporary file and replaces the previous file after flushing and
+syncing the new one. Both reading and writing have a 512 MiB limit. A failed
+write does not turn unsaved progress into a resumable result. Canceling a cold
+resume leaves the saved state available. Canceling a fresh run before the
+initial evaluation produces no new checkpoint.
+
+Pause, stop or finish and select **Export result…**. Start with `REPORT.md` for
+scores, fit ranges, calibration, trend interpretation and links to the files.
+The applied parameters are in `fit-parameters.json`. A separate calibration
+preview is included only when its original or applied inputs match the saved
+run. Older previews may lack a record of the applied inputs.
+`search-history.csv` contains the retained portion of the search.
+
+- RMC rows give the attempt number, current, best and trial objective values,
+  acceptance and hard-constraint rejection. A blank trial value means no score
+  was recorded. Acceptance describes the proposed move. The current and best
+  values include any subsequent energy refinement.
+- Population rows give the generation, best and mean objective, positional
+  diversity in Å and local move counts. A historical record can lack a mean.
+  Use the population history to interpret these runs. The single-chain
+  residual plateau test applies only to RMC.
+
+The [worker and exporter](../crates/rexafs-gui/src/rmc_fitting.rs) and
+[desktop controls](../crates/rexafs-gui/src/app/shell/rmc.rs) implement these
+steps. The [Cu desktop checks](validation/2026-12-27-rmc/README.md) cover
+recovery and export. The [paired release runs](validation/2026-12-28-rmc/README.md)
+measure setup, coordinate moves and memory use on the same example.
+
+## Historical desktop workflow
 
 For the 0.2.12 adaptive cache, Structural evolution view, and genetic/hybrid
 controls, see [the follow-up guide](rmc-structural-evolution.md). The versioned
@@ -297,7 +388,7 @@ objective. The RMC-compatible Morlet and Gaussian STFT implementation remains in
 These are distinct wavelet conventions; no numerical equivalence is implied.
 The earlier Morlet desktop preview is superseded by the Cauchy workspace.
 
-## Scope and implementation
+## Scope and implementation in 0.2.11
 
 Hybrid EA–RMC, multiple weighted structures, joint datasets, automatic copying of
 path-fit calibration, advanced proposal/annealing controls, structural distributions

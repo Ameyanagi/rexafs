@@ -13,13 +13,17 @@ mod wavelet;
 pub use wavelet::{MetricValue, WaveletStatistic, WaveletTrend};
 mod recipe;
 pub mod recovery;
-mod storage;
+pub(crate) mod storage;
 pub use catalogue::{CoordinateDefinition, TrendAxis};
 pub use recipe::{AnalysisRecipe, InputContract};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SeriesArchive {
+    /// Only populated on disk. The project loader verifies each payload before
+    /// sharing the exact bytes between Live recipes and independent fit runs.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) frozen_feff: std::collections::BTreeMap<String, String>,
     pub fit_runs: Vec<Arc<crate::series_fits::SeriesFitRun>>,
     pub live_sessions: Vec<crate::live::LiveSession>,
     pub series: Vec<SeriesDefinition>,
@@ -290,7 +294,7 @@ impl SeriesRun {
             series_revision: series.revision,
             coordinate: series.coordinate.clone(),
             definition,
-            created: chrono::Utc::now().to_rfc3339(),
+            created: crate::timestamp::now(),
             software: env!("CARGO_PKG_VERSION").into(),
             recipe: inputs.first().and_then(|input| input.recipe.clone()),
             rows: series

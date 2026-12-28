@@ -18,6 +18,7 @@ use rexafs::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    io::{BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -454,14 +455,18 @@ pub struct CacheStats {
     pub contexts: usize,
 }
 impl CacheStats {
+    /// Round up to a limit the user can enter in whole MiB.
+    pub fn minimum_mib(&self) -> usize {
+        self.minimum_bytes.div_ceil(memory::MIB)
+    }
+
     /// Warn about current capacity, not normal cold preparation or low reuse
     /// caused by moving many atoms. Historical misses remain visible in details.
     pub fn warning(&self) -> Option<String> {
         (self.minimum_bytes > self.limit_bytes).then(|| format!(
-            "Cache capacity is too small to retain one snapshot per absorber: {:.0} MiB limit, about {:.0} MiB needed. {} repeated cache misses have required recalculation. Use Auto or raise the memory limit if memory is available.",
-            self.limit_bytes as f64 / memory::MIB as f64,
-            self.minimum_bytes as f64 / memory::MIB as f64,
-            self.repeat_misses,
+            "The fit can continue with a {} MiB cache. Keeping one snapshot per absorber needs about {} MiB. Raise the limit only if memory is available.",
+            self.limit_bytes / memory::MIB,
+            self.minimum_mib(),
         ))
     }
     pub fn active_reuse(&self) -> Option<f64> {
@@ -511,7 +516,8 @@ pub struct Progress {
 pub struct SavedRun {
     pub version: u32,
     pub request: Request,
-    pub checkpoint: search::Checkpoint,
+    // Clones of a saved run share the immutable population or trajectory.
+    pub checkpoint: Arc<search::Checkpoint>,
     pub progress: Progress,
     pub status: String,
 }
@@ -521,64 +527,108 @@ impl SavedRun {
     pub fn validate(&self) -> Result<(), String> {
         memory::validate_manual(self.request.cache_mib)?;
         memory::validate_catalogue_limit(self.request.max_total_paths)?;
-        let evolutionary = self.request.evolution.is_some();
-        if self.version != if evolutionary { 2 } else { 1 }
-            || evolutionary != matches!(self.checkpoint, search::Checkpoint::Evolution { .. })
-        {
-            return Err("Unsupported desktop RMC checkpoint version.".into());
-        }
-        validate_progress(&self.progress, &self.request)?;
-        let checkpoint = self.checkpoint.numerical_value()?;
-        if evolutionary {
-            let settings = self.request.evolution.as_ref().unwrap();
-            settings.validate().map_err(|e| e.to_string())?;
-            if self.request.settings.energy_refinement.is_some() {
-                return Err("Evolutionary checkpoints require fixed ΔE₀.".into());
+        match (
+            self.version,
+            &self.request.evolution,
+            self.checkpoint.as_ref(),
+        ) {
+            (2, Some(settings), search::Checkpoint::Evolution { evolution }) => {
+                validate_progress(&self.progress, &self.request)?;
+                settings.validate().map_err(|e| e.to_string())?;
+                if self.request.settings.energy_refinement.is_some() {
+                    return Err("Evolutionary checkpoints require fixed ΔE₀.".into());
+                }
+                // A continuation may change only the total generation limit.
+                let mut settings = settings.clone();
+                settings.generations = evolution.settings().generations;
+                if evolution.settings() != &settings
+                    || evolution.session_settings() != &self.request.settings
+                    || !same_problem(evolution.problem(), &self.request.problem)?
+                    || evolution.best() != Some(self.progress.best.as_ref())
+                    || evolution.completed() != self.progress.completed
+                    || evolution.settings().generations != self.progress.limit
+                    || evolution.local_completed() != self.progress.local_attempts
+                    || evolution.history() != self.progress.evolution_history.as_slice()
+                    || self.progress.initial.structures != self.request.problem.structures
+                {
+                    return Err(
+                        "Saved evolutionary results differ from their numerical checkpoint.".into(),
+                    );
+                }
             }
-            let mut settings = serde_json::to_value(settings).map_err(|e| e.to_string())?;
-            settings["generations"] = checkpoint["settings"]["generations"].clone();
-            if checkpoint["settings"] != settings
-                || checkpoint["session"]
-                    != serde_json::to_value(&self.request.settings).map_err(|e| e.to_string())?
-                || checkpoint["problem"]
-                    != serde_json::to_value(&self.request.problem).map_err(|e| e.to_string())?
-                || checkpoint["population"][0]
-                    != serde_json::to_value(&self.progress.best).map_err(|e| e.to_string())?
-                || checkpoint["completed"] != serde_json::json!(self.progress.completed)
-                || checkpoint["local_completed"] != serde_json::json!(self.progress.local_attempts)
-                || checkpoint["history"]
-                    != serde_json::to_value(&self.progress.evolution_history)
-                        .map_err(|e| e.to_string())?
-                || self.progress.initial.structures != self.request.problem.structures
-            {
-                return Err(
-                    "Saved evolutionary results differ from their numerical checkpoint.".into(),
-                );
+            (1, None, search::Checkpoint::Rmc(checkpoint)) => {
+                validate_progress(&self.progress, &self.request)?;
+                for (key, matches) in [
+                    (
+                        "problem",
+                        same_problem(checkpoint.problem(), &self.request.problem)?,
+                    ),
+                    (
+                        "initial",
+                        checkpoint.initial() == self.progress.initial.as_ref(),
+                    ),
+                    ("best", checkpoint.best() == self.progress.best.as_ref()),
+                    (
+                        "history",
+                        checkpoint.history() == self.progress.history.as_slice(),
+                    ),
+                    (
+                        "completed",
+                        checkpoint.completed() == self.progress.completed,
+                    ),
+                    (
+                        "limit",
+                        checkpoint.settings().moves.steps == self.progress.limit,
+                    ),
+                ] {
+                    if !matches {
+                        return Err(format!(
+                            "Saved RMC {key} differs from its numerical checkpoint."
+                        ));
+                    }
+                }
+                // Avoid copying settings unless the request changed for a continuation.
+                if checkpoint.settings() != &self.request.settings {
+                    let mut settings = self.request.settings.clone();
+                    settings.moves.steps = checkpoint.settings().moves.steps;
+                    if checkpoint.settings() != &settings {
+                        return Err(
+                            "Saved RMC settings differ from their numerical checkpoint.".into()
+                        );
+                    }
+                }
             }
-            return Ok(());
-        }
-        for (key, value) in [
-            ("problem", serde_json::to_value(&self.request.problem)),
-            ("initial", serde_json::to_value(&self.progress.initial)),
-            ("best", serde_json::to_value(&self.progress.best)),
-            ("completed", serde_json::to_value(self.progress.completed)),
-        ] {
-            if checkpoint.get(key) != Some(&value.map_err(|e| e.to_string())?) {
-                return Err(format!(
-                    "Saved RMC {key} differs from its numerical checkpoint."
-                ));
-            }
-        }
-        // The total attempt limit is the only input a continuation may change.
-        let mut settings =
-            serde_json::to_value(&self.request.settings).map_err(|e| e.to_string())?;
-        settings["moves"]["steps"] = checkpoint["settings"]["moves"]["steps"].clone();
-        if checkpoint.get("settings") != Some(&settings) {
-            return Err("Saved RMC settings differ from their numerical checkpoint.".into());
+            _ => return Err("Unsupported desktop RMC checkpoint version.".into()),
         }
         Ok(())
     }
 }
+
+// XrayFFTF equality intentionally omits its complex transform. Compare that
+// cache separately because the source spectrum is part of the saved provenance.
+// Only the serialized cache exposes easyfft's original input length.
+fn same_problem(left: &EnsembleProblem, right: &EnsembleProblem) -> Result<bool, String> {
+    if left != right {
+        return Ok(false);
+    }
+    for (a, b) in left.datasets.iter().zip(&right.datasets) {
+        let a = a.source.as_ref().and_then(|s| s.spectrum().chir());
+        let b = b.source.as_ref().and_then(|s| s.spectrum().chir());
+        match (a, b) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                if serde_json::to_vec(a).map_err(|e| e.to_string())?
+                    != serde_json::to_vec(b).map_err(|e| e.to_string())?
+                {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> {
     let problem = &request.problem;
     if let Some(settings) = &request.structural {
@@ -593,6 +643,14 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
         return Err("The desktop RMC viewer requires one spectrum and one structure.".into());
     }
     let data = &problem.datasets[0];
+    let centers = request.absorbers();
+    let atoms = problem.structures[0].configuration.atoms.len();
+    if data.absorbers_by_structure.len() > 1
+        || centers.is_empty()
+        || centers.iter().any(|&index| index >= atoms)
+    {
+        return Err("Saved RMC absorbing sites do not match the structure.".into());
+    }
     let n = data.exafs.k.len();
     if n < 2
         || data.exafs.chi.len() != n
@@ -622,6 +680,7 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
             return Err("Fixed-energy RMC result contains refined shifts.".into());
         }
         if state.structures.len() != 1
+            || state.structures[0].configuration.atoms.len() != atoms
             || state.evaluation.datasets.len() != 1
             || state.evaluation.datasets[0].chi.len() != n
             || !state.evaluation.datasets[0]
@@ -639,11 +698,7 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
             .map_err(|e| e.to_string())?;
     }
     if let Some(history) = &p.structural {
-        let centers = data
-            .absorbers_by_structure
-            .first()
-            .unwrap_or(&data.exafs.absorbers);
-        if request.structural.as_ref() != Some(&history.settings) || &history.centers != centers {
+        if request.structural.as_ref() != Some(&history.settings) || history.centers != centers {
             return Err(
                 "Structural history differs from the saved sampling settings or centers.".into(),
             );
@@ -680,14 +735,21 @@ pub fn validate_progress(p: &Progress, request: &Request) -> Result<(), String> 
 
 /// Most recent durable checkpoint, discoverable after an unexpected app close.
 pub fn latest_recovery(root: &Path) -> Result<PathBuf, String> {
+    const EMPTY: &str = "No saved RMC run yet. Preview a fit or open a checkpoint file.";
     std::fs::read_dir(root)
-        .map_err(|e| e.to_string())?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                EMPTY.to_string()
+            } else {
+                e.to_string()
+            }
+        })?
         .filter_map(Result::ok)
         .map(|entry| entry.path().join("checkpoint.json"))
         .filter_map(|path| Some((path.metadata().ok()?.modified().ok()?, path)))
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, path)| path)
-        .ok_or_else(|| "No saved RMC recovery checkpoint was found.".into())
+        .ok_or_else(|| EMPTY.into())
 }
 
 pub enum Event {
@@ -894,6 +956,15 @@ impl Request {
         })
     }
 
+    /// Effective absorbing sites for the desktop's single structure and dataset.
+    pub fn absorbers(&self) -> &[usize] {
+        let dataset = &self.problem.datasets[0];
+        dataset
+            .absorbers_by_structure
+            .first()
+            .unwrap_or(&dataset.exafs.absorbers)
+    }
+
     pub fn limit(&self) -> usize {
         self.evolution
             .as_ref()
@@ -984,31 +1055,84 @@ pub fn continuation_limit(
         .checked_add(additional)
         .filter(|total| additional > 0 && *total <= 1_000_000_000)
         .ok_or_else(|| {
-            "Additional attempts must be positive and keep the total at or below 1,000,000,000."
-                .into()
+            "Enter a positive increase that keeps the total at or below 1,000,000,000.".into()
         })
 }
 
-pub fn save_run(path: &Path, run: &SavedRun) -> Result<(), String> {
-    use std::io::Write;
+const MAX_CHECKPOINT_BYTES: u64 = 512 * 1024 * 1024;
+const CHECKPOINT_SIZE_ERROR: &str = "RMC checkpoint exceeds 512 MiB.";
+
+struct CheckpointWriter<'a> {
+    file: &'a std::fs::File,
+    remaining: u64,
+}
+
+impl Write for CheckpointWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(std::io::Error::other(CHECKPOINT_SIZE_ERROR));
+        }
+        let written = self.file.write(bytes)?;
+        self.remaining -= written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+fn write_checkpoint(
+    path: &Path,
+    run: &SavedRun,
+    limit: u64,
+    cancel_preparation: Option<&AtomicBool>,
+) -> std::io::Result<bool> {
     let parent = path
         .parent()
-        .ok_or("Recovery file has no parent directory")?;
-    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    serde_json::to_writer(file.as_file_mut(), run).map_err(|e| e.to_string())?;
-    file.flush().map_err(|e| e.to_string())?;
-    file.as_file().sync_all().map_err(|e| e.to_string())?;
-    file.persist(path).map_err(|e| e.to_string())?;
-    Ok(())
-}
-pub fn load_run(path: &Path) -> Result<SavedRun, String> {
-    if std::fs::metadata(path).map_err(|e| e.to_string())?.len() > 512 * 1024 * 1024 {
-        return Err("RMC checkpoint exceeds 512 MiB.".into());
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let file = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut writer = BufWriter::new(CheckpointWriter {
+            file: file.as_file(),
+            remaining: limit,
+        });
+        serde_json::to_writer(&mut writer, run)?;
+        writer.flush()?;
     }
-    let run: SavedRun =
-        serde_json::from_reader(std::fs::File::open(path).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("RMC checkpoint: {e}"))?;
+    file.as_file().sync_all()?;
+    // A large population can take seconds to serialize. Honor cancellation
+    // while the UI still offers Cancel preview or Cancel resume.
+    if cancel_preparation.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Ok(false);
+    }
+    file.persist(path)?;
+    #[cfg(unix)]
+    std::fs::File::open(parent)?.sync_all()?;
+    Ok(true)
+}
+
+/// Atomically replace the checkpoint only after the complete JSON fits the
+/// same 512 MiB limit used when opening a saved run. Only the first evaluation
+/// can be canceled. Stop and save always commits its last completed step.
+fn save_run(
+    path: &Path,
+    run: &SavedRun,
+    cancel_preparation: Option<&AtomicBool>,
+) -> Result<bool, String> {
+    write_checkpoint(path, run, MAX_CHECKPOINT_BYTES, cancel_preparation)
+        .map_err(|e| format!("Could not save RMC checkpoint: {e}"))
+}
+
+pub fn load_run(path: &Path) -> Result<SavedRun, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > MAX_CHECKPOINT_BYTES {
+        return Err(CHECKPOINT_SIZE_ERROR.into());
+    }
+    let run: SavedRun = serde_json::from_reader(BufReader::new(file))
+        .map_err(|e| format!("RMC checkpoint: {e}"))?;
     run.validate()?;
     Ok(run)
 }
@@ -1034,7 +1158,7 @@ pub fn spawn(
                 saved.validate()?;
                 // Preserve the last durable result before cold reconstruction,
                 // including when preparation is cancelled or its backend fails.
-                save_run(&path, saved)?;
+                save_run(&path, saved, None)?;
                 let _ = events.send(Event::Saved(saved.clone()));
             }
             let settings = request.acceleration_settings()?;
@@ -1055,7 +1179,8 @@ pub fn spawn(
                 .map_err(|_| "RMC cancellation state failed")? =
                 Some(Box::new(move || token.cancel()));
             if worker_stopping.load(Ordering::Relaxed) {
-                return Err("Stopped before preparation.".into());
+                let _ = events.send(Event::Stopped);
+                return Ok(());
             }
             memory::validate_manual(request.cache_mib)?;
             let _monitor = monitor::MonitorGuard::start(&request, &calculator, worker_telemetry);
@@ -1071,14 +1196,7 @@ pub fn spawn(
             )
         })();
         if let Err(e) = result {
-            let event = if worker_stopping.load(Ordering::Relaxed)
-                && (e == "Stopped before preparation." || e.contains("cancelled"))
-            {
-                Event::Stopped
-            } else {
-                Event::Error(e)
-            };
-            let _ = events.send(event);
+            let _ = events.send(Event::Error(e));
         }
     });
     (
@@ -1153,26 +1271,33 @@ fn drive(
 ) -> Result<(), String> {
     let started = Instant::now();
     let prior_structural = resume.as_ref().and_then(|s| s.progress.structural.clone());
-    let (mut session, prior_elapsed, mut accepted, mut rejected) = if let Some(saved) = resume {
+    let (session, prior_elapsed, mut accepted, mut rejected) = if let Some(saved) = resume {
         // A saved request supplies the original reference and calculator settings.
-        if serde_json::to_value(&request.problem).map_err(|e| e.to_string())?
-            != serde_json::to_value(&saved.request.problem).map_err(|e| e.to_string())?
-        {
+        if !same_problem(&request.problem, &saved.request.problem)? {
             return Err("Resume inputs differ from the saved problem.".into());
         }
+        let elapsed = saved.progress.elapsed_seconds;
+        let accepted = saved.progress.accepted;
+        let rejected = saved.progress.constraint_rejected;
         (
-            search::Session::resume(&saved, calculator).map_err(|e| e.to_string())?,
-            saved.progress.elapsed_seconds,
-            saved.progress.accepted,
-            saved.progress.constraint_rejected,
+            search::Session::resume(*saved, calculator),
+            elapsed,
+            accepted,
+            rejected,
         )
     } else {
-        (
-            search::Session::new(&request, calculator).map_err(|e| e.to_string())?,
-            0.,
-            0,
-            0,
-        )
+        (search::Session::new(&request, calculator), 0., 0, 0)
+    };
+    // ReFEFF can report a user stop as an interrupted pipeline, a cancelled
+    // path search or a completed, non-interruptible kernel. Handle the control
+    // signal here, independently of backend wording and checkpoint I/O errors.
+    let mut session = match session {
+        Ok(_) | Err(RmcError::Calculator(_)) if stopping.load(Ordering::Relaxed) => {
+            let _ = events.send(Event::Stopped);
+            return Ok(());
+        }
+        Err(e) => return Err(e.to_string()),
+        Ok(session) => session,
     };
     session
         .set_step_limit(request.limit())
@@ -1181,15 +1306,9 @@ fn drive(
         .structural
         .as_ref()
         .map(|settings| {
-            let data = &request.problem.datasets[0];
-            let centers = data
-                .absorbers_by_structure
-                .first()
-                .unwrap_or(&data.exafs.absorbers)
-                .clone();
             structural::Worker::new(
                 settings.clone(),
-                centers,
+                request.absorbers().to_vec(),
                 session.initial().structures[0].configuration.clone(),
                 prior_structural,
             )
@@ -1214,6 +1333,7 @@ fn drive(
     let mut working_seconds = setup_seconds;
     let mut active_started = Instant::now();
     let auto_moves = request.settings.adaptation.is_some();
+    let initial_state = Arc::new(session.initial().clone());
     let make_progress = |session: &search::Session,
                          calculator: &PreparedRefeffCalculator,
                          accepted,
@@ -1222,7 +1342,7 @@ fn drive(
                          limit|
      -> Result<Progress, String> {
         Ok(Progress {
-            initial: Arc::new(session.initial().clone()),
+            initial: Arc::clone(&initial_state),
             best: Arc::new(session.best().clone()),
             current_score: session.current().evaluation.score,
             completed: session.completed(),
@@ -1255,16 +1375,22 @@ fn drive(
         working_seconds,
         request.limit(),
     )?;
+    if stopping.load(Ordering::Relaxed) {
+        let _ = events.send(Event::Stopped);
+        return Ok(());
+    }
     let saved = SavedRun {
         version: session.version(),
         request: request.clone(),
-        checkpoint: session.checkpoint(),
+        checkpoint: Arc::new(session.checkpoint()),
         progress: initial.clone(),
         status: if paused { "Prepared" } else { "Running" }.into(),
     };
-    let persisted = save_run(path, &saved);
+    if !save_run(path, &saved, Some(stopping))? {
+        let _ = events.send(Event::Stopped);
+        return Ok(());
+    }
     let _ = events.send(Event::Saved(Box::new(saved)));
-    persisted?;
     let _ = events.send(Event::Progress(Box::new(initial)));
     if paused {
         let _ = events.send(Event::Paused);
@@ -1309,13 +1435,12 @@ fn drive(
                 let saved = SavedRun {
                     version: session.version(),
                     request: request.clone(),
-                    checkpoint: session.checkpoint(),
+                    checkpoint: Arc::new(session.checkpoint()),
                     progress: p,
                     status: "Paused".into(),
                 };
-                let persisted = save_run(path, &saved);
+                save_run(path, &saved, None)?;
                 let _ = events.send(Event::Saved(Box::new(saved)));
-                persisted?;
                 let _ = events.send(Event::Paused);
                 continue;
             }
@@ -1390,21 +1515,20 @@ fn drive(
                 let saved = SavedRun {
                     version: session.version(),
                     request: request.clone(),
-                    checkpoint: session.checkpoint(),
+                    checkpoint: Arc::new(session.checkpoint()),
                     progress: progress.clone(),
                     status: status.into(),
                 };
-                let persisted = save_run(path, &saved);
+                save_run(path, &saved, None)?;
+                if let Some(error) = failure {
+                    let _ = events.send(Event::Saved(Box::new(saved)));
+                    return Err(error);
+                }
                 if done {
                     let _ = events.send(Event::Finished(Box::new(saved)));
-                    persisted?;
-                    if let Some(error) = failure {
-                        return Err(error);
-                    }
                     return Ok(());
                 }
                 let _ = events.send(Event::Saved(Box::new(saved)));
-                persisted?;
                 last_save = Instant::now();
             }
             if let Err(mpsc::TrySendError::Disconnected(_)) =
@@ -1448,15 +1572,26 @@ pub fn pair_distances(text: &str) -> Result<Vec<PairDistance>, String> {
     }
     Ok(pairs)
 }
-pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
-    use std::io::Write;
+fn create_csv(directory: &Path, name: &str) -> Result<BufWriter<std::fs::File>, String> {
+    std::fs::File::create(directory.join(name))
+        .map(BufWriter::new)
+        .map_err(|e| format!("Could not create {name}. {e}"))
+}
+
+/// Keep the new directory only when all selected parts of the export succeed.
+pub fn export(
+    parent: &Path,
+    saved: &SavedRun,
+    refinement: Option<&LocalRefinementResult>,
+    calibration: Option<&diagnostics::CalibrationPreview>,
+) -> Result<PathBuf, String> {
     saved.validate()?;
-    let directory = tempfile::Builder::new()
+    let staging = tempfile::Builder::new()
         .prefix("rexafs-rmc-")
         .tempdir_in(parent)
-        .map_err(|e| e.to_string())?
-        .keep();
-    save_run(&directory.join("checkpoint.json"), saved)?;
+        .map_err(|e| e.to_string())?;
+    let directory = staging.path();
+    save_run(&directory.join("checkpoint.json"), saved, None)?;
     for (name, state) in [
         ("initial", &saved.progress.initial),
         ("best", &saved.progress.best),
@@ -1477,13 +1612,23 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    let initial_shift = saved
+        .progress
+        .initial
+        .energy_shifts(&saved.request.problem)
+        .map_err(|e| e.to_string())?;
+    let best_shift = saved
+        .progress
+        .best
+        .energy_shifts(&saved.request.problem)
+        .map_err(|e| e.to_string())?;
     let parameters = serde_json::json!({
         "delta_e0_units": "eV",
         "convention": "theoretical q = sqrt(k^2 - ETOK * delta_e0); experimental energies unchanged",
         "datasets": saved.request.problem.datasets.iter().map(|d| &d.exafs.name).collect::<Vec<_>>(),
         "s02_fixed": saved.request.problem.datasets.iter().map(|d| d.exafs.s02).collect::<Vec<_>>(),
-        "initial_delta_e0": saved.progress.initial.energy_shifts(&saved.request.problem).map_err(|e| e.to_string())?,
-        "best_delta_e0": saved.progress.best.energy_shifts(&saved.request.problem).map_err(|e| e.to_string())?,
+        "initial_delta_e0": initial_shift,
+        "best_delta_e0": best_shift,
         "energy_refinement": saved.request.settings.energy_refinement,
     });
     std::fs::write(
@@ -1497,7 +1642,7 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
         .datasets
         .first()
         .ok_or("Missing saved spectrum")?;
-    let mut csv = std::fs::File::create(directory.join("fit-k.csv")).map_err(|e| e.to_string())?;
+    let mut csv = create_csv(directory, "fit-k.csv")?;
     writeln!(csv, "k,experimental,initial,best").map_err(|e| e.to_string())?;
     for i in 0..data.exafs.k.len() {
         writeln!(
@@ -1510,6 +1655,7 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    csv.flush().map_err(|e| e.to_string())?;
     if let Objective::R(transform) = &data.objective {
         let transformed = [
             &data.exafs.chi,
@@ -1522,8 +1668,7 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
                 .map_err(|e| e.to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-        let mut csv =
-            std::fs::File::create(directory.join("fit-r.csv")).map_err(|e| e.to_string())?;
+        let mut csv = create_csv(directory, "fit-r.csv")?;
         writeln!(csv, "r,experimental_real,experimental_imag,experimental_magnitude,initial_real,initial_imag,initial_magnitude,best_real,best_imag,best_magnitude").map_err(|e| e.to_string())?;
         for i in 0..transformed[0].r_space.r.len() {
             write!(csv, "{:.17}", transformed[0].r_space.r[i]).map_err(|e| e.to_string())?;
@@ -1537,6 +1682,7 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
             }
             writeln!(csv).map_err(|e| e.to_string())?;
         }
+        csv.flush().map_err(|e| e.to_string())?;
     }
     std::fs::write(
         directory.join("convergence.json"),
@@ -1546,44 +1692,148 @@ pub fn export(parent: &Path, saved: &SavedRun) -> Result<PathBuf, String> {
     let p = &saved.progress;
     let unit = saved.request.unit();
     let method = saved.request.mode().label();
+    let mut trace = create_csv(directory, "search-history.csv")?;
+    let retained = if saved.request.evolution.is_some() {
+        writeln!(trace, "generation,best_score,mean_score,diversity_angstrom,local_attempts,local_accepted,local_constraint_rejected")
+            .map_err(|e| e.to_string())?;
+        for g in &p.evolution_history {
+            writeln!(
+                trace,
+                "{},{},{},{},{},{},{}",
+                g.generation,
+                g.best_score,
+                g.mean_score.map(|v| v.to_string()).unwrap_or_default(),
+                g.diversity,
+                g.local_attempts,
+                g.local_accepted,
+                g.local_constraint_rejected
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        p.evolution_history.len()
+    } else {
+        writeln!(
+            trace,
+            "attempt,current_score,best_score,trial_score,accepted,constraint_rejected"
+        )
+        .map_err(|e| e.to_string())?;
+        for step in &p.history {
+            writeln!(
+                trace,
+                "{},{},{},{},{},{}",
+                step.step,
+                step.score,
+                step.best_score,
+                step.trial_score.map(|v| v.to_string()).unwrap_or_default(),
+                step.accepted,
+                step.constraint_rejected
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        p.history.len()
+    };
+    trace.flush().map_err(|e| e.to_string())?;
+    let trend = if saved.request.evolution.is_some() {
+        "Inspect the population scores and diversity across generations. The single-chain RMC plateau test does not apply.".into()
+    } else {
+        match p.trend.status {
+            ResidualTrendStatus::InsufficientHistory => format!(
+                "Too little history to assess the trend. The current test requires at least {} attempts and enough retained comparison windows.",
+                p.trend.settings.minimum_attempts),
+            ResidualTrendStatus::StillChanging => "The residual is still changing. Inspect the recent score history before extending the run.".into(),
+            ResidualTrendStatus::ResidualPlateau => "The residual reached a numerical plateau over the retained comparison windows.".into(),
+        }
+    };
     let mut report = format!(
-        "# {method} result\n\nSource: {}\n\nTermination: {}. Residual trend: {:?}.\n\nInitial objective: {:.10}. Best objective: {:.10}. Structural penalty: {:.10}.\n\nCompleted {unit}: {} / {}. Accepted local/MC moves: {}. Local/MC constraint rejections: {}.\n\nActive elapsed time: {:.3} s. Current-session setup: {:.3} s.\n\nThe objective is the normalized squared real-plus-imaginary R residual plus configured structural penalties. A completed budget does not establish convergence or structural uniqueness. Exact ReFEFF path updates use fixed reference electronic potentials.\n\nThe checkpoint contains the original processing snapshot, job settings, RNG and best/current states. Configuration JSON preserves the periodic cell; ordinary XYZ does not.\n",
+        "# {method} result\n\n{} · {} · {} of {} {unit} completed\n\n\
+        | Quantity | Value |\n| --- | ---: |\n\
+        | Initial objective | {:.10} |\n| Best objective | {:.10} |\n\
+        | Structural penalty at the best fit | {:.10} |\n\
+        | Accepted Monte Carlo moves | {} |\n| Moves rejected by hard constraints | {} |\n\
+        | Active time, including setup | {:.3} s |\n| Setup in this session | {:.3} s |\n\n\
+        ## Interpreting this run\n\n{trend} A completed budget alone cannot establish convergence or a unique structure.\n\n\
+        The objective combines the normalized squared residual of the real and imaginary parts in R space with the structural penalty. Lower scores indicate a closer fit under these settings. Exact ReFEFF path updates use fixed reference electronic potentials.\n",
         saved.request.source.label,
         saved.status,
-        p.trend.status,
+        p.completed,
+        p.limit,
         p.initial.evaluation.score,
         p.best.evaluation.score,
         p.best.penalty,
-        p.completed,
-        p.limit,
         p.accepted,
         p.constraint_rejected,
         p.elapsed_seconds,
         p.setup_seconds
     );
-    report.push_str(&format!("\nFixed S₀²: {:.6}. Initial theoretical ΔE₀: {:+.6} eV. Best theoretical ΔE₀: {:+.6} eV. These parameters match the exported initial/best curves and structures; full precision is in fit-parameters.json. Experimental energy alignment is unchanged.\n",
-        data.exafs.s02, saved.progress.initial.energy_shifts(&saved.request.problem).map_err(|e| e.to_string())?[0],
-        saved.progress.best.energy_shifts(&saved.request.problem).map_err(|e| e.to_string())?[0]));
+    if let Objective::R(transform) = &data.objective {
+        report.push_str(&format!(
+            "\nThe fit covers k = {:.3}–{:.3} Å⁻¹ with k weight {} and R = {:.3}–{:.3} Å. The curve files may cover a wider interval.\n",
+            transform.kmin, transform.kmax, data.exafs.kweight, transform.rmin, transform.rmax
+        ));
+    }
+    report.push_str(&format!(
+        "\nThe amplitude factor S₀² was fixed at {:.6}. The theoretical energy shift ΔE₀ was {:+.6} eV initially and {:+.6} eV at the best fit. Experimental energy alignment is unchanged. See [fit parameters](fit-parameters.json) for full precision.\n\n\
+        ## Files\n\n\
+        - [Search history](search-history.csv) contains {retained} retained {unit}. The first column keeps the original step numbers.\n\
+        - [Curves in k](fit-k.csv) and [curves in R](fit-r.csv) compare the experiment with the initial and best fits.\n\
+        - [Best configuration](best-configuration.json) and [initial configuration](initial-configuration.json) preserve any periodic cell. Use the XYZ files for Cartesian coordinates in Å.\n\
+        - Open [checkpoint.json](checkpoint.json) in the RMC workspace to resume with the saved input, settings, random stream and structures.\n",
+        data.exafs.s02, initial_shift[0], best_shift[0]
+    ));
     if let Some(settings) = &saved.request.evolution {
         std::fs::write(
             directory.join("evolution-generations.json"),
-            serde_json::to_vec_pretty(&saved.progress.evolution_history)
-                .map_err(|e| e.to_string())?,
+            serde_json::to_vec_pretty(&p.evolution_history).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        report.push_str(&format!("\nEvolutionary population: {} individuals, {} elite survivors, {} local RMC attempts per nonelite child. Total local attempts: {}. Current structural diagnostics show the best individual, not a population-averaged structure. Full population and RNG are retained in the checkpoint.\n", settings.population, settings.elite, settings.local_steps, saved.progress.local_attempts));
+        report.push_str(&format!("\nThe population has {} individuals and {} elite survivors. Each nonelite child has a budget of {} local RMC attempts. The run completed {} local attempts. Structural diagnostics describe the best individual. A blank population mean indicates a historical record without that statistic.\n", settings.population, settings.elite, settings.local_steps, p.local_attempts));
+    } else {
+        report.push_str("\nIn the history, a blank trial score means no proposal score was recorded. Acceptance describes the move itself. Current and best scores include any subsequent energy update. See [convergence details](convergence.json) for window settings.\n");
     }
-    if let Some(history) = &saved.progress.structural {
-        history.export(&directory)?;
-        report.push_str("\nStructural diagnostics: structural-curves.csv contains initial/current/best and retained samples; structural-history.csv contains moments over the declared radial interval. Periodic g(r) uses species density and exact spherical shell volumes. Finite clusters have neighbor counts only. Steps denote optimizer iterations (attempts or generations as specified in the JSON settings), not physical time. Sampling settings and gaps are retained in structural-evolution.json.\n");
+    if let Some(history) = &p.structural {
+        history.export(directory)?;
+        report.push_str("\n[Structural curves](structural-curves.csv) and [structural history](structural-history.csv) describe the sampled configurations and radial intervals. Periodic g(r) uses species density and spherical shell volumes. Finite clusters report neighbor counts. Step numbers refer to optimizer iterations, with sampling settings and gaps in [structural evolution](structural-evolution.json).\n");
+    }
+    if let Some(result) = refinement {
+        diagnostics::export_refinement(directory, saved, result)?;
+        report.push_str("\nThe [local refinement](local-refinement.json) starts from the best structure and leaves the resumable checkpoint unchanged. Compare the [refined curves](refined-fit-k.csv) separately.\n");
+    }
+    if let Some(preview) = calibration
+        && {
+            let input = diagnostics::input_key(&saved.request)?;
+            preview.input == input || preview.applied_input.as_ref() == Some(&input)
+        }
+    {
+        std::fs::write(
+            directory.join("calibration-preview.json"),
+            serde_json::to_vec_pretty(preview).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        report.push_str("\nThe [calibration preview](calibration-preview.json) is a separate estimate. The applied fit parameters are recorded in [fit parameters](fit-parameters.json).\n");
     }
     std::fs::write(directory.join("REPORT.md"), report).map_err(|e| e.to_string())?;
-    Ok(directory)
+    Ok(staging.keep())
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn cache_advice_rounds_up_and_clears_when_the_limit_is_sufficient() {
+        let mut cache = CacheStats {
+            minimum_bytes: 38 * memory::MIB + 1,
+            limit_bytes: 38 * memory::MIB,
+            ..Default::default()
+        };
+        let advice = cache.warning().unwrap();
+        assert!(advice.contains("39 MiB"));
+        cache.repeat_misses = 5;
+        assert_eq!(cache.warning().unwrap(), advice);
+        cache.limit_bytes = 39 * memory::MIB;
+        assert!(cache.warning().is_none());
+    }
+
     pub(crate) fn spectrum() -> Spectrum {
         let energy: Vec<_> = (0..=650).map(|i| 8800. + 2. * i as f64).collect();
         let mu: Vec<_> = energy
@@ -1603,7 +1853,7 @@ pub(crate) mod tests {
             .unwrap();
         s
     }
-    fn request() -> Request {
+    pub(crate) fn request() -> Request {
         let spectrum = spectrum();
         let mut draft = Draft::default();
         draft.ranges.kmin = 3.;
@@ -1687,6 +1937,23 @@ pub(crate) mod tests {
             let project_roundtrip: SavedRun =
                 serde_json::from_value(serde_json::to_value(&resumed).unwrap()).unwrap();
             project_roundtrip.validate().unwrap();
+            let mut extension = project_roundtrip.clone();
+            assert!(Arc::ptr_eq(
+                &extension.checkpoint,
+                &project_roundtrip.checkpoint
+            ));
+            extension.request.set_limit(5);
+            extension.validate().unwrap();
+            let mut inconsistent = extension.clone();
+            inconsistent.progress.limit = 5;
+            assert!(inconsistent.validate().is_err());
+            extension.request.settings.moves.seed += 1;
+            assert!(extension.validate().is_err());
+            let mut empty = serde_json::to_value(&resumed).unwrap();
+            assert!(empty["checkpoint"]["evolution"]["population"].is_array());
+            empty["checkpoint"]["evolution"]["population"] = serde_json::json!([]);
+            let empty: SavedRun = serde_json::from_value(empty).unwrap();
+            assert!(empty.validate().is_err());
             assert_eq!(resumed.progress.completed, 4);
             assert_eq!(resumed.progress.local_attempts, 4 * 2 * local_steps);
             assert_eq!(
@@ -1698,18 +1965,31 @@ pub(crate) mod tests {
                 resumed.progress.structural.as_ref().unwrap().current.step,
                 4
             );
-            let exported = export(directory.path(), &resumed).unwrap();
+            let exported = export(directory.path(), &resumed, None, None).unwrap();
+            let trace = std::fs::read_to_string(exported.join("search-history.csv")).unwrap();
+            assert!(trace.starts_with("generation,best_score,mean_score"));
+            assert_eq!(
+                trace.lines().count(),
+                resumed.progress.evolution_history.len() + 1
+            );
+            let report = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+            assert!(report.contains("population scores"));
+            assert!(!report.contains("InsufficientHistory"));
             assert!(exported.join("structural-history.csv").exists());
             if let Some(capture) = std::env::var_os("REXAFS_TEST_CAPTURE_DIR") {
                 save_run(
                     &PathBuf::from(capture)
                         .join(format!("synthetic-evolution-local-{local_steps}.json")),
                     &resumed,
+                    None,
                 )
                 .unwrap();
             }
             let mut corrupted = (*resumed).clone();
             corrupted.progress.local_attempts += 1;
+            assert!(corrupted.validate().is_err());
+            let mut corrupted = (*resumed).clone();
+            corrupted.progress.evolution_history[0].best_score += 1.;
             assert!(corrupted.validate().is_err());
             let mut corrupted = (*resumed).clone();
             corrupted.request.structural.as_mut().unwrap().generations = false;
@@ -1823,7 +2103,7 @@ pub(crate) mod tests {
         );
         let loaded = load_run(&directory.path().join("energy-run.json")).unwrap();
         assert_eq!(loaded.progress.best.delta_e0, saved.progress.best.delta_e0);
-        let exported = export(directory.path(), &loaded).unwrap();
+        let exported = export(directory.path(), &loaded, None, None).unwrap();
         let parameters: serde_json::Value =
             serde_json::from_slice(&std::fs::read(exported.join("fit-parameters.json")).unwrap())
                 .unwrap();
@@ -1844,8 +2124,28 @@ pub(crate) mod tests {
             loaded.request.acceleration_settings().unwrap(),
         )
         .unwrap();
-        let resumed = search::Session::resume(&loaded, &mut calc).unwrap();
-        assert_eq!(resumed.best(), loaded.progress.best.as_ref());
+        let best = loaded.progress.best.clone();
+        let resumed = search::Session::resume(loaded, &mut calc).unwrap();
+        assert_eq!(resumed.best(), best.as_ref());
+    }
+
+    #[test]
+    fn checkpoint_problem_includes_the_full_complex_fourier_cache() {
+        let mut problem = request().problem;
+        let source = problem.datasets[0].source.as_ref().unwrap();
+        let mut spectrum = source.spectrum().clone();
+        spectrum.fft().unwrap();
+        problem.datasets[0] =
+            RmcDataset::from_spectrum(&spectrum, source.options().clone()).unwrap();
+        assert!(same_problem(&problem, &problem.clone()).unwrap());
+        let mut changed = serde_json::to_value(&problem).unwrap();
+        let cache = &mut changed["datasets"][0]["source"]["spectrum"]["xftf"]["chir"];
+        assert!(cache["original_length"].is_number());
+        cache["original_length"] = serde_json::json!(1);
+        let changed: EnsembleProblem = serde_json::from_value(changed).unwrap();
+        // Ordinary spectrum equality intentionally skips the cached transform.
+        assert_eq!(problem, changed);
+        assert!(!same_problem(&problem, &changed).unwrap());
     }
 
     #[test]
@@ -2326,6 +2626,177 @@ pub(crate) mod tests {
         let legacy: crate::project::ProjectFile = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.fit_mode, FitMode::Path);
     }
+    #[test]
+    fn empty_and_missing_recovery_directories_offer_the_same_next_action() {
+        let dir = tempfile::tempdir().unwrap();
+        let message = latest_recovery(dir.path()).unwrap_err();
+        assert!(message.contains("open a checkpoint"));
+        assert_eq!(
+            latest_recovery(&dir.path().join("rmc")).unwrap_err(),
+            message
+        );
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn an_interrupted_initial_calculation_is_a_stop_without_a_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint.json");
+        let request = request();
+        let mut calculator = PreparedRefeffCalculator::new(
+            request.calculator.clone(),
+            vec![request.problem.structures[0].configuration.clone()],
+            request.acceleration_settings().unwrap(),
+        )
+        .unwrap();
+        calculator.cancellation_token().cancel();
+        let (_, commands) = mpsc::channel();
+        let (events, rx) = mpsc::sync_channel(2);
+        drive(
+            request,
+            None,
+            &mut calculator,
+            commands,
+            events,
+            &path,
+            true,
+            &AtomicBool::new(true),
+        )
+        .unwrap();
+        assert!(matches!(rx.recv().unwrap(), Event::Stopped));
+        assert!(rx.try_recv().is_err());
+        assert!(!path.exists());
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn failed_initial_checkpoint_never_reports_a_saved_run() {
+        let directory = tempfile::tempdir().unwrap();
+        // A directory cannot be replaced by the staged checkpoint file.
+        let path = directory.path().join("checkpoint.json");
+        std::fs::create_dir(&path).unwrap();
+        let (_control, events) = spawn(request(), None, path.clone(), true);
+        match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Event::Error(e) => assert!(e.contains("Could not save RMC checkpoint"), "{e}"),
+            _ => panic!("The worker announced a result before the checkpoint was saved"),
+        }
+        assert!(path.is_dir());
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn oversized_replacement_preserves_recovery_and_failed_stop_reports_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint.json");
+        let (control, events) = spawn(request(), None, path.clone(), true);
+        loop {
+            match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Paused => break,
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let mut replacement = load_run(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        replacement.status = "Replacement".into();
+        let bytes = serde_json::to_vec(&replacement).unwrap().len() as u64;
+        let error = write_checkpoint(&path, &replacement, bytes - 1, None).unwrap_err();
+        assert!(error.to_string().contains(CHECKPOINT_SIZE_ERROR), "{error}");
+        let cancel = AtomicBool::new(true);
+        assert!(!save_run(&path, &replacement, Some(&cancel)).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(load_run(&path).unwrap().status, "Prepared");
+
+        // Force the final rename to fail after preparation succeeded.
+        let backup = directory.path().join("previous.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        control.stop();
+        match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Event::Error(e) => assert!(e.contains("Could not save RMC checkpoint"), "{e}"),
+            _ => panic!("The worker announced a result after the final save failed"),
+        }
+        assert_eq!(load_run(&backup).unwrap().status, "Prepared");
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    fn prepared_run() -> Box<SavedRun> {
+        let directory = tempfile::tempdir().unwrap();
+        let mut request = request();
+        request.structural = None;
+        let (control, events) = spawn(request, None, directory.path().join("prepared.json"), true);
+        let saved = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Event::Saved(saved) => saved,
+            Event::Error(e) => panic!("{e}"),
+            _ => panic!("Expected an initial checkpoint"),
+        };
+        control.stop();
+        for event in events {
+            if let Event::Error(e) = event {
+                panic!("{e}");
+            }
+        }
+        saved
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn saved_site_indices_must_fit_both_structures_without_structural_sampling() {
+        let saved = prepared_run();
+        let mut data = serde_json::to_value(&saved).unwrap();
+        for object in ["request", "checkpoint"] {
+            data[object]["problem"]["datasets"][0]["exafs"]["absorbers"] = serde_json::json!([99]);
+        }
+        let malformed: SavedRun = serde_json::from_value(data).unwrap();
+        assert!(
+            malformed
+                .validate()
+                .unwrap_err()
+                .contains("absorbing sites")
+        );
+        let mut request = saved.request.clone();
+        request.problem.datasets[0].absorbers_by_structure = vec![vec![1]];
+        assert_eq!(request.absorbers(), &[1]);
+        validate_progress(&saved.progress, &request).unwrap();
+        let mut progress = saved.progress.clone();
+        Arc::make_mut(&mut progress.best).structures[0]
+            .configuration
+            .atoms
+            .pop();
+        assert!(validate_progress(&progress, &request).is_err());
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn export_only_includes_calibration_for_the_saved_inputs() {
+        let saved = prepared_run();
+        let directory = tempfile::tempdir().unwrap();
+        let (_control, estimates) = diagnostics::spawn_calibration(
+            saved.request.clone(),
+            CalibrationSettings {
+                delta_e0: vec![-1., 0., 1.],
+                s02_bounds: [0.5, 1.2],
+            },
+        );
+        let mut preview = estimates
+            .recv_timeout(Duration::from_secs(60))
+            .unwrap()
+            .unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        assert!(path.join("calibration-preview.json").is_file());
+        let mut other = saved.request.clone();
+        other.source.fingerprint += 1;
+        preview.input = diagnostics::input_key(&other).unwrap();
+        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        assert!(!path.join("calibration-preview.json").exists());
+        let report = std::fs::read_to_string(path.join("REPORT.md")).unwrap();
+        assert!(!report.contains("calibration-preview.json"));
+        preview.applied_input = Some(diagnostics::input_key(&saved.request).unwrap());
+        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        assert!(path.join("calibration-preview.json").is_file());
+    }
+
     #[cfg(feature = "refeff-runner")]
     #[test]
     fn desktop_worker_prepares_pauses_resumes_and_cold_continues_exactly() {
@@ -2360,10 +2831,18 @@ pub(crate) mod tests {
         assert!(saved.progress.cache.reused_active + saved.progress.cache.exact > 0);
         drop(control);
         let mut continuation = saved.clone();
+        assert!(Arc::ptr_eq(&saved.checkpoint, &continuation.checkpoint));
+        let shape = serde_json::to_value(&saved.checkpoint).unwrap();
+        assert!(shape["initial"].is_object());
+        assert!(shape.get("evolution").is_none());
         continuation.request.settings.moves.steps = 8;
+        continuation.validate().unwrap();
+        let mut inconsistent = continuation.clone();
+        inconsistent.progress.limit = 8;
+        assert!(inconsistent.validate().unwrap_err().contains("limit"));
         let (control, events) = spawn(
-            continuation.request.clone(),
-            Some(continuation),
+            continuation.request,
+            Some(saved),
             directory.path().join("continued.json"),
             false,
         );
@@ -2401,19 +2880,39 @@ pub(crate) mod tests {
             restored.rmc.saved.as_ref().unwrap().progress.best.as_ref(),
             uninterrupted.best()
         );
-        let exported = export(directory.path(), restored.rmc.saved.as_ref().unwrap()).unwrap();
+        let exported = export(
+            directory.path(),
+            restored.rmc.saved.as_ref().unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        let trace = std::fs::read_to_string(exported.join("search-history.csv")).unwrap();
+        assert!(trace.starts_with("attempt,current_score,best_score"));
+        assert_eq!(trace.lines().count(), loaded.progress.history.len() + 1);
+        for (row, step) in trace.lines().skip(1).zip(&loaded.progress.history) {
+            let fields: Vec<_> = row.split(',').collect();
+            assert_eq!(fields.len(), 6);
+            assert_eq!(fields[0].parse::<usize>().unwrap(), step.step);
+            assert_eq!(fields[1].parse::<f64>().unwrap(), step.score);
+            assert_eq!(fields[2].parse::<f64>().unwrap(), step.best_score);
+            assert_eq!(fields[3].parse::<f64>().ok(), step.trial_score);
+        }
+        let report = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+        assert!(report.contains("Too little history"));
+        assert!(!report.contains("InsufficientHistory"));
+        let mut inconsistent = loaded.clone();
+        inconsistent.progress.history[0].score += 1.;
+        assert!(inconsistent.validate().unwrap_err().contains("history"));
         assert!(exported.join("best-configuration.json").is_file());
         assert!(exported.join("REPORT.md").is_file());
         assert!(exported.join("fit-r.csv").is_file());
         // Shape and provenance errors are rejected before display or resume.
         let good = restored.rmc.saved.as_ref().unwrap();
         let stopped_path = directory.path().join("cancelled-cold-resume.json");
-        let (control, events) = spawn(
-            good.request.clone(),
-            Some(good.clone()),
-            stopped_path.clone(),
-            true,
-        );
+        let mut pending = good.request.clone();
+        pending.set_limit(good.progress.completed + 18);
+        let (control, events) = spawn(pending, Some(good.clone()), stopped_path.clone(), true);
         control.stop();
         let mut retained_before_preparation = false;
         loop {
@@ -2431,8 +2930,8 @@ pub(crate) mod tests {
         }
         assert!(retained_before_preparation);
         assert_eq!(
-            serde_json::to_value(load_run(&stopped_path).unwrap().checkpoint).unwrap(),
-            serde_json::to_value(&good.checkpoint).unwrap(),
+            serde_json::to_value(load_run(&stopped_path).unwrap()).unwrap(),
+            serde_json::to_value(good).unwrap(),
         );
         drop(control);
         let original = serde_json::to_value(uninterrupted.checkpoint()).unwrap();
@@ -2460,6 +2959,9 @@ pub(crate) mod tests {
         let mut invalid_local = local.clone();
         invalid_local.calculator.push_str("-different");
         assert!(diagnostics::refinement_progress(good, &invalid_local).is_err());
+        let target = tempfile::tempdir().unwrap();
+        assert!(export(target.path(), good, Some(&invalid_local), None).is_err());
+        assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
         let mut invalid_local = local;
         invalid_local.session_settings.moves.seed += 1;
         assert!(diagnostics::refinement_progress(good, &invalid_local).is_err());

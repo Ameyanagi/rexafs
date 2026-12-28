@@ -12,7 +12,28 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// One immutable run is reviewed at a time. Keep its issue positions sorted
+/// so moving the cursor never needs to scan a long series again.
+struct FitReview {
+    id: crate::group_identity::GroupId,
+    status: String,
+    issues: Vec<usize>,
+}
+
+impl FitReview {
+    fn next_issue(&self, current: usize) -> Option<usize> {
+        let next = self.issues.partition_point(|&frame| frame <= current);
+        self.issues
+            .get(next)
+            .or(self.issues.first())
+            .copied()
+            .filter(|&i| i != current)
+    }
+}
+
 pub(crate) struct SeriesFitState {
+    review: Option<FitReview>,
+    completed: Option<usize>,
     pub view: bool,
     pub edit: bool,
     model: Option<usize>,
@@ -26,19 +47,35 @@ pub(crate) struct SeriesFitState {
     picker: Option<&'static str>,
     custom: bool,
     fields: Vec<Entity<TextInput>>,
-    cancel: Option<Arc<AtomicBool>>,
     message: String,
     plot_key: String,
     curve: Option<Entity<RuvizPlot>>,
     trend_plot: Option<Entity<RuvizPlot>>,
     readout: String,
     estimate: String,
-    progress: (usize, usize),
+    active_run: Option<(usize, Arc<AtomicBool>)>,
+    curve_key: String,
+    points_key: String,
+    points: Vec<(Option<f64>, Option<crate::fit_details::Estimate>)>,
     plot_generation: u64,
+}
+impl SeriesFitState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.active_run.is_some()
+    }
+
+    fn request_stop(&self) {
+        if let Some((_, stop)) = &self.active_run {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
 }
 impl Default for SeriesFitState {
     fn default() -> Self {
         Self {
+            review: None,
+            completed: None,
             view: false,
             edit: false,
             model: None,
@@ -52,23 +89,23 @@ impl Default for SeriesFitState {
             picker: None,
             custom: false,
             fields: Vec::new(),
-            cancel: None,
             message: String::new(),
             plot_key: String::new(),
             curve: None,
             trend_plot: None,
             readout: String::new(),
             estimate: String::new(),
-            progress: (0, 0),
+            active_run: None,
+            curve_key: String::new(),
+            points_key: String::new(),
+            points: Vec::new(),
             plot_generation: 0,
         }
     }
 }
 impl Drop for SeriesFitState {
     fn drop(&mut self) {
-        if let Some(stop) = &self.cancel {
-            stop.store(true, Ordering::Relaxed);
-        }
+        self.request_stop();
     }
 }
 
@@ -77,6 +114,7 @@ impl StudioApp {
         if !self.select_trend_series(cx) {
             return;
         }
+        self.series_fits.message.clear();
         self.series_fits.edit = true;
         self.series_fits.picker = None;
         if self.series_fits.model.is_none() {
@@ -172,10 +210,16 @@ impl StudioApp {
             .unwrap_or_else(|| "Choose saved fit".into());
         let details = selected
             .map(|h| {
+                let paths = h.paths.iter().filter(|p| p.enabled).count();
+                let variables = h.vars.iter().filter(|v| v.vary && v.expr.is_none()).count();
                 format!(
-                    "{} paths · {} variables · k {:.1}–{:.1} Å⁻¹ · R {:.1}–{:.1} Å",
-                    h.paths.iter().filter(|p| p.enabled).count(),
-                    h.vars.iter().filter(|v| v.vary && v.expr.is_none()).count(),
+                    "{paths} {} · {variables} {} · k {:.1}–{:.1} Å⁻¹ · R {:.1}–{:.1} Å",
+                    if paths == 1 { "path" } else { "paths" },
+                    if variables == 1 {
+                        "variable"
+                    } else {
+                        "variables"
+                    },
                     h.ranges.kmin,
                     h.ranges.kmax,
                     h.ranges.rmin,
@@ -191,7 +235,8 @@ impl StudioApp {
             .map(|(i, h)| (i, format!("{} · fit #{}", h.group, h.id)))
             .collect();
         let picker = self.fit_choice("series-fit-model", label, options, cx);
-        let busy = self.series_fits.cancel.is_some();
+        let busy = self.series_fits.is_active();
+        let ready = !busy && count > 0 && selected.is_some_and(|h| h.joint.is_none());
         div().flex_1().min_h_0().flex().flex_col()
             .child(div().p_2().flex().items_center().gap_3().border_b_1().border_color(t.border)
                 .child(button(&t, "fit-back", "← Series", false).on_click(cx.listener(|app,_,_,cx| {app.series_fits.edit=false; app.series_fits.view=true; app.open_series_overview(cx);})))
@@ -206,14 +251,16 @@ impl StudioApp {
                     .child(segment(&t,"fit-processing-current","Copy selected settings",self.series_fits.current_processing,false).on_click(cx.listener(|app,_,_,cx|{app.series_fits.current_processing=true;cx.notify();})))))
                 .child(div().text_color(t.text_muted).child("Fits every frame independently using the saved model and starting values. Parameters, path distances, and uncertainties are retained."))
                 .child(div().flex().gap_2()
-                    .child(button(&t,"series-fit-start", if busy {"Fitting…"}else{"Fit all frames"},true).on_click(cx.listener(|app,_,_,cx|app.start_series_fits(cx))))
+                    .child(button(&t,"series-fit-start", if busy {"Fitting…"}else{"Fit all frames"},true).disabled(!ready).when(!ready, |d| d.opacity(0.5)).on_click(cx.listener(|app,_,_,cx|app.start_series_fits(cx))))
                     .child(button(&t,"series-fit-model-edit","Review model…",false).on_click(cx.listener(|app,_,_,cx|{app.series_fits.edit=false;app.stage=crate::app::shell::Stage::Fit;app.workspace=crate::app::Workspace::Fit;cx.notify();}))))
+                .when(selected.is_none(), |d| d.child(div().text_color(t.text_muted)
+                    .child("Run a single-spectrum fit in Fit, then select it here as your model.")))
                 .child(self.series_fits.message.clone()))
             .into_any_element()
     }
 
     fn start_series_fits(&mut self, cx: &mut Context<Self>) {
-        if self.series_fits.cancel.is_some() {
+        if self.series_fits.is_active() {
             return;
         }
         let Some(series) = self
@@ -254,12 +301,9 @@ impl StudioApp {
                 input
             })
             .collect();
-        let run = SeriesFitRun::new(series, model, &inputs);
+        let run = Arc::new(SeriesFitRun::new(series, model, &inputs));
         let index = self.measurements.archive.fit_runs.len();
-        self.measurements
-            .archive
-            .fit_runs
-            .push(Arc::new(run.clone()));
+        self.measurements.archive.fit_runs.push(run.clone());
         self.series_fits.run = Some(index);
         self.series_fits.trend = 0;
         self.series_fits.view = true;
@@ -268,42 +312,48 @@ impl StudioApp {
         self.open_series_overview(cx);
         let project = self.project_generation;
         let stop = Arc::new(AtomicBool::new(false));
-        self.series_fits.cancel = Some(stop.clone());
-        self.series_fits.progress = (0, inputs.len());
-        self.series_fits.message = "Checking inputs and freezing FEFF paths…".into();
+        self.series_fits.completed = None;
+        self.series_fits.active_run = Some((index, stop.clone()));
+        self.series_fits.message.clear();
         cx.spawn(async move |this, cx| {
             let worker_stop = stop.clone();
             let initialized = cx
                 .background_spawn(async move {
                     let mut run = run;
                     let root = series_fits::root()?;
-                    run.freeze(&inputs, || worker_stop.load(Ordering::Relaxed))?;
-                    Ok::<_, String>((run, inputs, root))
+                    Arc::make_mut(&mut run)
+                        .freeze(&inputs, || worker_stop.load(Ordering::Relaxed))?;
+                    let prepared = series_fits::PreparedSeriesFit::new(&run.model, &root)?;
+                    let frames = inputs.into_iter().zip(run.rows.clone());
+                    Ok::<_, String>((run, frames, Arc::new(prepared)))
                 })
                 .await;
-            let (mut run, inputs, root) = match initialized {
+            let (run, mut frames, prepared) = match initialized {
                 Ok(v) => v,
                 Err(e) => {
                     this.update(cx, |app, cx| {
                         if app.project_generation != project {
                             return;
                         }
-                        app.series_fits.cancel = None;
-                        app.series_fits.message = e;
-                        Arc::make_mut(&mut app.measurements.archive.fit_runs[index]).finish(true);
+                        app.series_fits.active_run = None;
+                        let run = Arc::make_mut(&mut app.measurements.archive.fit_runs[index]);
+                        run.fail_setup(e);
+                        app.series_fits.message = run.status();
+                        app.series_fits.plot_key.clear();
                         cx.notify();
                     })
                     .ok();
                     return;
                 }
             };
-            let frozen = run.clone();
+            let total = frames.len();
             if this
                 .update(cx, |app, cx| {
                     if app.project_generation != project {
                         return false;
                     }
-                    app.measurements.archive.fit_runs[index] = Arc::new(frozen);
+                    app.measurements.archive.fit_runs[index] = run;
+                    app.series_fits.completed = Some(0);
                     cx.notify();
                     true
                 })
@@ -312,30 +362,36 @@ impl StudioApp {
             {
                 return;
             }
-            let shared_model = Arc::new(run.model.clone());
-            for (i, input) in inputs.into_iter().enumerate() {
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                let row = run.rows[i].clone();
-                let model = shared_model.clone();
-                let directory = root.clone();
-                let row = cx
-                    .background_spawn(async move {
-                        series_fits::calculate(&input, &row, &model, &directory)
-                    })
+            // Keep at most two fits in flight. Publish each pair together,
+            // including gaps, in the original series order.
+            let mut completed = 0;
+            let mut last_refresh = std::time::Instant::now();
+            while completed < total && !stop.load(Ordering::Relaxed) {
+                let batch: Vec<_> = frames.by_ref().take(2).collect();
+                let model = prepared.clone();
+                let rows = cx
+                    .background_spawn(async move { model.batch(&batch) })
                     .await;
-                run.rows[i] = row.clone();
                 if this
                     .update(cx, |app, cx| {
                         if app.project_generation != project {
                             return false;
                         }
-                        Arc::make_mut(&mut app.measurements.archive.fit_runs[index]).rows[i] = row;
-                        app.series_fits.progress = (i + 1, run.rows.len());
-                        app.series_fits.message = format!("Fitting {} / {}", i + 1, run.rows.len());
-                        app.series_fits.plot_key.clear();
-                        cx.notify();
+                        let run = Arc::make_mut(&mut app.measurements.archive.fit_runs[index]);
+                        for row in rows {
+                            run.rows[completed] = row;
+                            completed += 1;
+                        }
+                        // Fast failures and missing frames can arrive in bursts.
+                        // Always flush the final update when the run ends.
+                        if last_refresh.elapsed() >= std::time::Duration::from_millis(100) {
+                            last_refresh = std::time::Instant::now();
+                            app.series_fits.completed = Some(completed);
+                            if app.series_fits.run == Some(index) {
+                                app.series_fits.plot_key.clear();
+                            }
+                            cx.notify();
+                        }
                         true
                     })
                     .ok()
@@ -344,24 +400,14 @@ impl StudioApp {
                     return;
                 }
             }
-            run.finish(stop.load(Ordering::Relaxed));
             this.update(cx, |app, cx| {
                 if app.project_generation != project {
                     return;
                 }
-                let converged = run
-                    .rows
-                    .iter()
-                    .filter(|r| r.summary.as_ref().is_some_and(|s| s.converged))
-                    .count();
-                app.series_fits.message = format!(
-                    "{} / {} converged{}",
-                    converged,
-                    run.rows.len(),
-                    if run.cancelled { " · stopped" } else { "" }
-                );
-                app.measurements.archive.fit_runs[index] = Arc::new(run);
-                app.series_fits.cancel = None;
+                let run = Arc::make_mut(&mut app.measurements.archive.fit_runs[index]);
+                run.finish(stop.load(Ordering::Relaxed));
+                app.series_fits.message = run.status();
+                app.series_fits.active_run = None;
                 app.series_fits.plot_key.clear();
                 cx.notify();
             })
@@ -407,10 +453,46 @@ impl StudioApp {
                 .child(button(&t,"series-fit-configure","Set up fits…",true).on_click(cx.listener(|app,_,_,cx|app.begin_series_fit(cx))))
                 .into_any_element();
         };
-        self.refresh_series_fit(cx);
         let run = self.measurements.archive.fit_runs[index].clone();
         let selected = run.trends.get(self.series_fits.trend);
         let run_choice = self.fit_choice("series-fit-run", run.model.name.clone(), matching, cx);
+        if run.setup_error.is_some() {
+            let history = self
+                .fit_history
+                .iter()
+                .find(|h| format!("{} · fit #{}", h.group, h.id) == run.model.name)
+                .map(|h| h.id);
+            return div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(run_choice)
+                .child(run.status())
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(&t, "series-fit-review", "Review model…", true).on_click(
+                                cx.listener(move |app, _, _, cx| {
+                                    app.stage = crate::app::shell::Stage::Fit;
+                                    app.workspace = crate::app::Workspace::Fit;
+                                    if let Some(id) = history {
+                                        app.restore_fit_history(id, cx);
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            button(&t, "series-fit-retry", "Set up fits…", false)
+                                .on_click(cx.listener(|app, _, _, cx| app.begin_series_fit(cx))),
+                        ),
+                )
+                .into_any_element();
+        }
+        self.refresh_series_fit(cx);
         let trend_choice = self.fit_choice(
             "series-fit-trend",
             selected
@@ -423,6 +505,46 @@ impl StudioApp {
                 .collect(),
             cx,
         );
+        let running = self
+            .series_fits
+            .active_run
+            .as_ref()
+            .is_some_and(|(i, _)| *i == index);
+        let stopping = running
+            && self
+                .series_fits
+                .active_run
+                .as_ref()
+                .is_some_and(|(_, stop)| stop.load(Ordering::Relaxed));
+        let mut next_issue = None;
+        let status = if stopping {
+            "Stopping after the current fits…".into()
+        } else if running {
+            match self.series_fits.completed {
+                None => "Checking inputs and freezing FEFF paths…".into(),
+                Some(n) => format!("Fitting {n} / {}", run.rows.len()),
+            }
+        } else {
+            if self
+                .series_fits
+                .review
+                .as_ref()
+                .is_none_or(|r| r.id != run.id)
+            {
+                self.series_fits.review = Some(FitReview {
+                    id: run.id.clone(),
+                    status: run.status(),
+                    issues: run.issue_frames(),
+                });
+            }
+            let review = self.series_fits.review.as_ref().unwrap();
+            next_issue = review.next_issue(self.time_pos);
+            match review.issues.len() {
+                0 => review.status.clone(),
+                1 => format!("{} · 1 issue", review.status),
+                n => format!("{} · {n} issues", review.status),
+            }
+        };
         let mut body = div()
             .flex_1()
             .min_h_0()
@@ -434,40 +556,56 @@ impl StudioApp {
                     .px_3()
                     .py_2()
                     .flex()
-                    .items_start()
-                    .gap_3()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
                     .child(run_choice)
                     .child(div().flex_1())
-                    .child(div().text_color(t.text_muted).child(
-                        if self.series_fits.cancel.is_some() {
-                            self.series_fits.message.clone()
-                        } else {
-                            format!(
-                                "{} / {} converged{}",
-                                run.rows
-                                    .iter()
-                                    .filter(|r| r.summary.as_ref().is_some_and(|s| s.converged))
-                                    .count(),
-                                run.rows.len(),
-                                if run.cancelled { " · stopped" } else { "" }
+                    .child(div().text_color(t.text_muted).child(status))
+                    .when_some(next_issue, |d, frame| {
+                        d.child(
+                            button(
+                                &t,
+                                "series-fit-next-issue",
+                                format!("Next issue · frame {}", frame + 1),
+                                false,
                             )
-                        },
-                    ))
-                    .when(self.series_fits.cancel.is_some(), |d| {
+                            .on_click(
+                                cx.listener(move |app, _, _, cx| app.set_time_pos(frame, cx)),
+                            ),
+                        )
+                    })
+                    .when(running && !stopping, |d| {
                         d.child(
                             button(&t, "series-fit-stop", "Stop", false).on_click(cx.listener(
                                 |app, _, _, cx| {
-                                    if let Some(stop) = &app.series_fits.cancel {
-                                        stop.store(true, Ordering::Relaxed);
-                                    }
-                                    app.series_fits.message =
-                                        "Stopping after the current fit…".into();
+                                    app.series_fits.request_stop();
                                     cx.notify();
                                 },
                             )),
                         )
                     }),
             )
+            .when(running && !run.rows.is_empty(), |d| {
+                let fraction =
+                    self.series_fits.completed.unwrap_or(0) as f32 / run.rows.len() as f32;
+                d.child(
+                    div()
+                        .mx_3()
+                        .mb_1()
+                        .h(px(4.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(t.border)
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(fraction))
+                                .rounded_full()
+                                .bg(t.accent),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -493,17 +631,43 @@ impl StudioApp {
                                     })),
                             ),
                     )
-                    .child(
-                        div()
-                            .text_color(t.text_muted)
-                            .child(self.series_fits.readout.clone()),
-                    ),
+                    .w_full()
+                    .flex_shrink_0()
+                    .when(self.series_fits.curve.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.))
+                                .text_color(t.text_muted)
+                                .child(self.series_fits.readout.clone()),
+                        )
+                    }),
             )
             .child(
                 div()
                     .flex_1()
                     .min_h(px(130.))
-                    .when_some(self.series_fits.curve.clone(), |d, p| d.child(p)),
+                    .when_some(self.series_fits.curve.clone(), |d, p| d.child(p))
+                    .when(self.series_fits.curve.is_none(), |d| {
+                        d.flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .p_3()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .child(format!("Frame {}", self.time_pos + 1)),
+                            )
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .text_color(t.text_muted)
+                                    .child(self.series_fits.readout.clone()),
+                            )
+                    }),
             )
             .child(self.series_frame_navigation(cx))
             .child(
@@ -656,7 +820,7 @@ impl StudioApp {
                 panel = panel.child(row.frame.label.clone());
                 if let Some(summary) = &row.summary {
                     for (i, trend) in run.trends.iter().enumerate() {
-                        if let Some(estimate) = summary.estimate(trend) {
+                        if let Some(estimate) = row.estimate(trend) {
                             panel = panel
                                 .child(
                                     button(
@@ -703,7 +867,7 @@ impl StudioApp {
         let Some(index) = self.series_fits.run else {
             return;
         };
-        if self.series_fits.cancel.is_some() {
+        if self.series_fits.is_active() {
             self.series_fits.message =
                 "Wait for fitting to finish before adding an expression.".into();
             cx.notify();
@@ -760,9 +924,35 @@ impl StudioApp {
         }
         self.series_fits.plot_key = key;
         self.series_fits.plot_generation += 1;
-        self.series_fits.curve = None;
-        self.series_fits.trend_plot = None;
-        self.series_fits.readout = "Loading retained fit…".into();
+        let curve_key = format!(
+            "{:?}/{frame}/{:?}/{}/{:?}",
+            run.id,
+            run.rows
+                .get(frame)
+                .map(|row| (row.status, &row.artifact_digest)),
+            self.series_fits.r_space,
+            self.theme.mode
+        );
+        let load_curve = self.series_fits.curve_key != curve_key;
+        if load_curve {
+            self.series_fits.curve_key.clear();
+            self.series_fits.curve = None;
+            self.series_fits.readout = "Loading retained fit…".into();
+        }
+        let points_key = format!(
+            "{:?}/{}/{}/{}/{:?}",
+            run.id,
+            self.series_fits.trend,
+            self.series_fits.coordinate,
+            self.series_fits.errors,
+            self.theme.mode
+        );
+        if self.series_fits.points_key != points_key {
+            self.series_fits.points_key = points_key;
+            self.series_fits.points.clear();
+            self.series_fits.trend_plot = None;
+        }
+        let offset = self.series_fits.points.len();
         self.series_fits.estimate.clear();
         let request = self.series_fits.plot_generation;
         let generation = self.project_generation;
@@ -773,20 +963,28 @@ impl StudioApp {
         cx.spawn(async move |this, cx| {
             let (result, values) = cx
                 .background_spawn(async move {
-                    let result = run
-                        .rows
-                        .get(frame)
-                        .ok_or_else(|| "No frame".to_string())
-                        .and_then(|row| {
-                            series_fits::read(row).map(|r| r.result).map_err(|e| {
-                                row.reason
-                                    .clone()
-                                    .unwrap_or_else(|| format!("{:?}: {e}", row.status))
+                    let result = load_curve.then(|| {
+                        run.rows
+                            .get(frame)
+                            .ok_or_else(|| "No frame".to_string())
+                            .and_then(|row| {
+                                if row.status == crate::series_measurements::FrameStatus::Pending {
+                                    return Err("Waiting for the fit to finish…".into());
+                                }
+                                series_fits::read(row).map(|r| r.result).map_err(|e| {
+                                    row.reason
+                                        .clone()
+                                        .unwrap_or_else(|| format!("{:?}: {e}", row.status))
+                                })
                             })
-                        });
-                    let values: Vec<_> = run
-                        .rows
+                    });
+                    // Completions arrive in order. Leave pending rows for
+                    // the next refresh, preserving failures as gaps.
+                    let values: Vec<_> = run.rows[offset..]
                         .iter()
+                        .take_while(|r| {
+                            r.status != crate::series_measurements::FrameStatus::Pending
+                        })
                         .map(|r| {
                             let x = if coordinate {
                                 r.frame.coordinate.filter(|x| x.is_finite())
@@ -797,7 +995,7 @@ impl StudioApp {
                                 .summary
                                 .as_ref()
                                 .filter(|s| s.converged)
-                                .and_then(|s| trend.as_ref().and_then(|t| s.estimate(t)));
+                                .and_then(|_| trend.as_ref().and_then(|t| r.estimate(t)));
                             (x, estimate)
                         })
                         .collect();
@@ -812,11 +1010,12 @@ impl StudioApp {
                 }
                 let (run, trend, result) = result;
                 let theme = app.theme;
-                if let Some(row) = run.rows.get(frame) {
+                if let (Some(row), Some(result)) = (run.rows.get(frame), result.as_ref()) {
+                    app.series_fits.curve_key = curve_key;
                     app.series_fits.readout = format!(
                         "{} · {}",
                         row.frame.label,
-                        match &result {
+                        match result {
                             Ok(r) => format!(
                                 "{} · R-factor {:.5}{}",
                                 if row.summary.as_ref().is_some_and(|s| s.converged) {
@@ -835,127 +1034,47 @@ impl StudioApp {
                         }
                     );
                 }
-                if let Ok(r) = result {
-                    let (x, data, model, xlabel, ylabel) = if r_space {
-                        let n =
-                            r.r.iter()
-                                .take_while(|x| **x <= r.rmax.unwrap_or(3.) + 1.5)
-                                .count();
-                        (
-                            r.r.iter().take(n).copied().collect::<Vec<_>>(),
-                            (0..n)
-                                .map(|i| r.data_chir_re[i].hypot(r.data_chir_im[i]))
-                                .collect::<Vec<_>>(),
-                            r.model_chir_mag.iter().take(n).copied().collect::<Vec<_>>(),
-                            "R (Å)",
-                            crate::plotting::chir_label(r.kweight),
-                        )
-                    } else {
-                        let indices: Vec<_> =
-                            r.k.iter()
-                                .enumerate()
-                                .filter(|(_, k)| {
-                                    **k >= r.kmin.unwrap_or(0.)
-                                        && **k <= r.kmax.unwrap_or(f64::INFINITY)
-                                })
-                                .map(|(i, _)| i)
-                                .collect();
-                        (
-                            indices.iter().map(|&i| r.k[i]).collect(),
-                            indices
-                                .iter()
-                                .map(|&i| r.data_chi[i] * r.k[i].powf(r.kweight))
-                                .collect(),
-                            indices
-                                .iter()
-                                .map(|&i| r.model_chi[i] * r.k[i].powf(r.kweight))
-                                .collect(),
-                            "k (Å⁻¹)",
-                            crate::plotting::chik_label(r.kweight),
-                        )
-                    };
-                    let plot = ruviz::prelude::Plot::new()
-                        .size(10., 3.)
-                        .theme(theme.plot_theme())
-                        .line(&x, &data)
-                        .color(crate::plotting::trace_color(&theme, 0))
-                        .label("Data")
-                        .line(&x, &model)
-                        .color(crate::plotting::trace_color(&theme, 1))
-                        .label("Fit")
-                        .xlabel(xlabel)
-                        .ylabel(&ylabel)
-                        .legend_position(ruviz::prelude::LegendPosition::UpperRight);
+                if let Some(Ok(r)) = result {
+                    let (plot, caption) = crate::plotting::fit_comparison(&r, r_space, &theme);
+                    app.series_fits.readout = format!("{caption} · {}", app.series_fits.readout);
                     app.series_fits.curve = Some(
-                        plot_builder(plot)
+                        plot_builder(plot.size(10., 3.))
                             .range_key(format!("series-fit:{:?}:curve:{r_space}", run.id))
                             .interactive()
                             .build(cx),
                     );
                 }
                 if let Some(trend) = trend {
-                    let x: Vec<_> = values.iter().map(|(x, _)| x.unwrap_or(f64::NAN)).collect();
-                    let y: Vec<_> = values
-                        .iter()
-                        .map(|(_, e)| e.as_ref().map_or(f64::NAN, |e| e.value))
-                        .collect();
+                    let appended = !values.is_empty();
+                    app.series_fits.points.extend(values);
+                    let values = &app.series_fits.points;
                     app.series_fits.estimate = values
                         .get(frame)
                         .and_then(|(_, e)| e.as_ref())
                         .map(|e| e.label(5))
                         .unwrap_or_else(|| "Unavailable".into());
-                    if y.iter().any(|y| y.is_finite()) {
-                        let xlabel = if coordinate {
-                            format!(
-                                "{} ({})",
-                                run.series.coordinate.label, run.series.coordinate.unit
-                            )
-                        } else {
-                            "Frame".into()
-                        };
-                        let mut plot: ruviz::prelude::Plot = ruviz::prelude::Plot::new()
-                            .size(10., 3.)
-                            .theme(theme.plot_theme())
-                            .line(&x, &y)
-                            .color(crate::plotting::trace_color(&theme, 0))
-                            .xlabel(&xlabel)
-                            .ylabel(trend.label())
-                            .into();
-                        let valid: Vec<_> = values
-                            .iter()
-                            .filter_map(|(x, e)| Some(((*x)?, e.as_ref()?.value)))
-                            .collect();
-                        let xx: Vec<_> = valid.iter().map(|v| v.0).collect();
-                        let yy: Vec<_> = valid.iter().map(|v| v.1).collect();
-                        plot = plot
-                            .scatter(&xx, &yy)
-                            .color(crate::plotting::trace_color(&theme, 0))
-                            .into();
-                        if errors {
-                            let bars: Vec<_> = values
-                                .iter()
-                                .filter_map(|(x, e)| {
-                                    let e = e.as_ref()?;
-                                    Some((
-                                        (*x)?,
-                                        e.value,
-                                        e.stderr.filter(|v| v.is_finite() && *v > 0.)?,
-                                    ))
-                                })
-                                .collect();
-                            if !bars.is_empty() {
-                                let xx: Vec<_> = bars.iter().map(|v| v.0).collect();
-                                let yy: Vec<_> = bars.iter().map(|v| v.1).collect();
-                                let ee: Vec<_> = bars.iter().map(|v| v.2).collect();
-                                plot = plot
-                                    .error_bars(&xx, &yy, &ee)
-                                    .cap_size(5.)
-                                    .color(crate::plotting::trace_color(&theme, 0))
-                                    .into();
-                            }
-                        }
+                    if !appended && !load_curve {
+                        cx.notify();
+                        return;
+                    }
+                    let xlabel = if coordinate {
+                        format!(
+                            "{} ({})",
+                            run.series.coordinate.label, run.series.coordinate.unit
+                        )
+                    } else {
+                        "Frame".into()
+                    };
+                    if let Some(plot) = crate::plotting::parameter_trend(
+                        values,
+                        frame,
+                        &trend.label(),
+                        &xlabel,
+                        errors,
+                        &theme,
+                    ) {
                         app.series_fits.trend_plot = Some(
-                            plot_builder(plot)
+                            plot_builder(plot.size(10., 3.))
                                 .range_key(format!(
                                     "series-fit:{:?}:trend:{}:{}:{:?}:{coordinate}",
                                     run.id, trend.expression, trend.unit, trend.path
@@ -970,5 +1089,38 @@ impl StudioApp {
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_issue_advances_wraps_and_never_targets_the_current_frame() {
+        let mut review = FitReview {
+            id: crate::group_identity::GroupId::new_result(),
+            status: String::new(),
+            issues: vec![1, 5, 8],
+        };
+        assert_eq!(review.next_issue(0), Some(1));
+        assert_eq!(review.next_issue(1), Some(5));
+        assert_eq!(review.next_issue(8), Some(1));
+        review.issues.truncate(1);
+        assert_eq!(review.next_issue(1), None);
+        review.issues.clear();
+        assert_eq!(review.next_issue(3), None);
+    }
+
+    #[test]
+    fn stop_requests_cancellation_without_marking_worker_finished() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut state = SeriesFitState::default();
+        state.active_run = Some((1, stop.clone()));
+        state.request_stop();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(state.is_active());
+        state.active_run = None;
+        assert!(!state.is_active());
     }
 }

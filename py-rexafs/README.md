@@ -178,7 +178,7 @@ The published 0.2.5 wheels remain unchanged. The release workflow tests the same
 wheel on every supported interpreter with its minimum available NumPy wheel
 and the latest compatible NumPy. Free-threaded Python is not qualified.
 See the [release checks](../doc/releasing.md#github-is-the-release-build-authority)
-and [PyO3's stable ABI guide](https://pyo3.rs/v0.29.2/building-and-distribution.html#py_limited_apiabi3abi3t).
+and [PyO3's stable ABI guide](https://pyo3.rs/v0.30.1/building-and-distribution.html#py_limited_apiabi3abi3t).
 
 From the repository root, with the pinned Rust toolchain installed, use an
 isolated build environment. This development workflow uses `uv venv` and

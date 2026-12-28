@@ -181,6 +181,7 @@ fn project_roundtrip_preserves_ids_definitions_and_failed_rows() {
     assert_eq!(run.rows[1].status, FrameStatus::Unavailable);
     assert!(run.rows[1].result.is_none());
     let archive = SeriesArchive {
+        frozen_feff: Default::default(),
         fit_runs: Vec::new(),
         series: vec![series],
         runs: vec![Arc::new(run)],
@@ -721,5 +722,62 @@ fn old_scalar_values_and_definitions_still_deserialize() {
             .unwrap()
             .wavelet
             .is_none()
+    );
+}
+
+/// End-to-end storage qualification with distinct identities and retained
+/// results. Reuse one synthetic spectrum to isolate archive costs from raw I/O.
+#[test]
+#[ignore = "100,000-frame project storage qualification"]
+fn hundred_thousand_distinct_frames_save_and_reopen() {
+    let mut source = input("synthetic", 1.);
+    let group = Arc::make_mut(source.derived.as_mut().unwrap());
+    group.energy = (0..256).map(|i| i as f64).collect();
+    group.mu = vec![1.; 256];
+    let mut series = series(std::slice::from_ref(&source));
+    let mut run = SeriesRun::new(&series, definition(), std::slice::from_ref(&source));
+    run.freeze(std::slice::from_ref(&source), || false);
+    let mut row = run.rows.pop().unwrap();
+    series.frames.clear();
+    let start = std::time::Instant::now();
+    for sequence in 1..=100_000 {
+        source.group = GroupId::new_result();
+        Arc::make_mut(source.derived.as_mut().unwrap()).group_id = Some(source.group.clone());
+        row.frame.group = source.group.clone();
+        row.frame.id = GroupId::new_result();
+        row.frame.label = format!("frame {sequence}");
+        row.frame.sequence = sequence;
+        series.frames.push(row.frame.clone());
+        run.rows.push(calculate_row(&source, &row, &run.definition));
+    }
+    run.finish(false);
+    let compute = start.elapsed();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("retained.rxs");
+    let mut project = crate::project::ProjectFile::default();
+    project.series_measurements.series.push(series);
+    project.series_measurements.runs.push(Arc::new(run));
+    let start = std::time::Instant::now();
+    crate::project::save(&path, &project).unwrap();
+    let save = start.elapsed();
+    drop(project);
+    let start = std::time::Instant::now();
+    let reopened = crate::project::load(&path).unwrap();
+    let load = start.elapsed();
+    let run = &reopened.series_measurements.runs[0];
+    let series = &reopened.series_measurements.series[0];
+    assert!(run.complete);
+    assert_eq!(run.rows.len(), 100_000);
+    assert_eq!(series.frames.len(), run.rows.len());
+    for (row, frame) in run.rows.iter().zip(&series.frames) {
+        assert_eq!(row.frame.id, frame.id);
+        assert_eq!(row.frame.group, frame.group);
+        assert_eq!(row.status, FrameStatus::Succeeded);
+        assert_eq!(row.result.as_ref().unwrap().value, 1.);
+        assert!(Arc::ptr_eq(&row.settings, &run.rows[0].settings));
+    }
+    eprintln!(
+        "100000 distinct retained frames, 256 points/frame, serial; compute {compute:?}, save {save:?}, load {load:?}, {} bytes",
+        std::fs::metadata(&path).unwrap().len()
     );
 }

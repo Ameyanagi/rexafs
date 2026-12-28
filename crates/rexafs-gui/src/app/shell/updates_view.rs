@@ -43,6 +43,24 @@ impl UpdateState {
     }
 }
 
+/// Write and reload the copy that the updated app opens; returns the revision
+/// of the analysis it contains.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn save_recovery(
+    path: &std::path::Path,
+    mut project: crate::project::ProjectFile,
+) -> Result<u64, String> {
+    let revision = project.revision();
+    // Reopen exactly the accepted inputs, never files that appeared in a
+    // watched folder during the download.
+    project.source_dir = None;
+    crate::project::save_with_storage(path, &project, crate::project::DataStorage::Embedded)
+        .map_err(|e| format!("Could not save update recovery; rexafs will stay open: {e}"))?;
+    crate::project::load(path)
+        .map_err(|e| format!("Could not verify update recovery; rexafs will stay open: {e}"))?;
+    Ok(revision)
+}
+
 impl StudioApp {
     pub(crate) fn open_updates(&mut self, cx: &mut Context<Self>) {
         self.updates.open = true;
@@ -206,6 +224,25 @@ impl StudioApp {
         }
     }
 
+    /// Why restarting now would interrupt work, naming what has to finish.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn restart_blocked(&self, cx: &gpui::App) -> Option<String> {
+        let jobs = self.active_jobs();
+        if !jobs.is_empty() {
+            return Some(format!(
+                "Still running: {}. Wait for it to finish, or pause or cancel it, then update.",
+                super::unsaved::job_names(&jobs)
+            ));
+        }
+        if self.project_saving {
+            return Some("Finish or cancel the current save, then update.".into());
+        }
+        self.assistant
+            .as_ref()
+            .is_some_and(|view| !view.read(cx).can_restart_for_update())
+            .then(|| "Wait for the Assistant turn to finish, then update.".into())
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn update_and_restart(&mut self, cx: &mut Context<Self>) {
         if self.updates.installing || self.updates.downloading || self.updates.checking {
@@ -220,16 +257,8 @@ impl StudioApp {
         else {
             return;
         };
-        if self.running_job_count() > 0
-            || self.project_saving
-            || self.structure.search_running
-            || self.structure.fetch_running
-            || self
-                .assistant
-                .as_ref()
-                .is_some_and(|view| !view.read(cx).can_restart_for_update())
-        {
-            self.updates.error = Some("Wait for the current calculation, import or Assistant turn to finish, then update.".into());
+        if let Some(reason) = self.restart_blocked(cx) {
+            self.updates.error = Some(reason);
             cx.notify();
             return;
         }
@@ -238,11 +267,6 @@ impl StudioApp {
             cx.notify();
             return;
         }
-        let mut project = self.project_file();
-        // Restart reopens exactly the current accepted inputs; it must not
-        // discover new files that appeared in a watched folder during download.
-        project.source_dir = None;
-        let project_generation = self.project_generation;
         let cancel = Arc::new(AtomicBool::new(false));
         self.updates.cancel = Some(cancel.clone());
         self.updates.installing = true;
@@ -282,7 +306,9 @@ impl StudioApp {
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            let result = cx
+            let stop = cancel.clone();
+            let progress = progress_tx.clone();
+            let prepared = cx
                 .background_spawn(async move {
                     let check_cancel = || {
                         if cancel.load(Ordering::Relaxed) {
@@ -306,28 +332,44 @@ impl StudioApp {
                     let _ = progress_tx.send("Preparing update…".into());
                     let prepared = updates::install::prepare(&release, &archive, check_cancel)?;
                     check_cancel()?;
-                    let _ = progress_tx.send("Saving your analysis…".into());
-                    crate::project::save_with_storage(
-                        &prepared.recovery_path(),
-                        &project,
-                        crate::project::DataStorage::Embedded,
-                    )
-                    .map_err(|e| {
-                        format!("Could not save update recovery; rexafs will stay open: {e}")
-                    })?;
-                    crate::project::load(&prepared.recovery_path()).map_err(|e| {
-                        format!("Could not verify update recovery; rexafs will stay open: {e}")
-                    })?;
-                    check_cancel()?;
                     Ok::<_, String>(prepared)
                 })
                 .await;
-            match result {
+            // A download can take minutes. Capture the analysis only now, so
+            // that work completed meanwhile is part of the recovery copy.
+            let result = match prepared {
                 Ok(prepared) => {
+                    let captured = this
+                        .update(cx, |app, cx| match app.restart_blocked(cx) {
+                            Some(reason) => Err(reason),
+                            None => Ok(app.project_file()),
+                        })
+                        .unwrap_or_else(|error| Err(error.to_string()));
+                    match captured {
+                        Ok(project) => {
+                            cx.background_spawn(async move {
+                                let _ = progress.send("Saving your analysis…".into());
+                                let revision = save_recovery(&prepared.recovery_path(), project)?;
+                                if stop.load(Ordering::Relaxed) {
+                                    return Err(
+                                        "Update cancelled. Your app is unchanged.".to_owned()
+                                    );
+                                }
+                                Ok((prepared, revision))
+                            })
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok((prepared, revision)) => {
                     let proceed = this
                         .update(cx, |app, cx| {
-                            if app.project_generation != project_generation {
-                                app.finish_update_error("The analysis changed while preparing the update. Try again from the current project.".into(), cx);
+                            if let Some(reason) = app.stale_recovery(revision, cx) {
+                                app.finish_update_error(reason, cx);
                                 return false;
                             }
                             let proceed = app
@@ -355,7 +397,15 @@ impl StudioApp {
                     }
                     let armed = cx.background_spawn(async move { prepared.start() }).await;
                     let _ = this.update(cx, |app, cx| match armed {
-                        Ok(handoff) => { app.updates.handoff = Some(handoff); cx.quit(); },
+                        // The armed helper replaces the app only after it quits;
+                        // staying open leaves the installation unchanged.
+                        Ok(handoff) => match app.stale_recovery(revision, cx) {
+                            None => {
+                                app.updates.handoff = Some(handoff);
+                                cx.quit();
+                            }
+                            Some(reason) => app.finish_update_error(reason, cx),
+                        },
                         Err(error) => app.finish_update_error(error, cx),
                     });
                 }
@@ -366,6 +416,18 @@ impl StudioApp {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Why the recovery copy no longer covers the analysis. Hashing here blocks
+    /// the window briefly, which leaves no gap before the handoff.
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    fn stale_recovery(&self, revision: u64, cx: &gpui::App) -> Option<String> {
+        self.restart_blocked(cx).or_else(|| {
+            (self.project_file().revision() != revision).then(|| {
+                "The analysis changed while preparing the update. Update again to include it."
+                    .into()
+            })
+        })
     }
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -696,5 +758,29 @@ impl StudioApp {
                 .child(panel)
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_identifies_the_analysis_it_contains() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Update recovery.rxs");
+        let mut project = crate::project::ProjectFile::default();
+        project.params.rbkg = Some(1.2);
+        let revision = save_recovery(&path, project.clone()).unwrap();
+        assert_eq!(project.revision(), revision);
+        let reopened = crate::project::load(&path).unwrap();
+        assert_eq!(reopened.params.rbkg, Some(1.2));
+        // A frame that finishes after the copy makes it stale.
+        project.derived.push(Default::default());
+        assert_ne!(project.revision(), revision);
+        assert!(save_recovery(&folder.path().join("missing/copy.rxs"), project).is_err());
     }
 }

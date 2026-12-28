@@ -76,6 +76,10 @@ impl Default for MeasurementState {
     }
 }
 impl MeasurementState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.cancel.is_some() || self.recovery_busy
+    }
     pub fn acknowledge_saved(
         &mut self,
         ids: &std::collections::BTreeSet<crate::group_identity::GroupId>,

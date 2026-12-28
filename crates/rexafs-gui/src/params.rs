@@ -1970,6 +1970,15 @@ impl StreamingAverage {
         if self.count < 2 {
             return Err("need at least 2 spectra to merge".into());
         }
+        self.snapshot()
+    }
+
+    /// Copy the current equal-weight mean on the common energy range in eV.
+    /// Live can display the first contributor and continue adding scans.
+    pub(crate) fn snapshot(&self) -> Result<(Vec<f64>, Vec<f64>), String> {
+        if self.count == 1 {
+            return Ok((self.grid.clone(), self.sum.clone()));
+        }
         if self.hi <= self.lo {
             return Err("selected spectra have no overlapping energy range".into());
         }
@@ -1977,8 +1986,9 @@ impl StreamingAverage {
         let (lo, hi) = (self.lo, self.hi);
         let (grid, avg): (Vec<f64>, Vec<f64>) = self
             .grid
-            .into_iter()
-            .zip(self.sum)
+            .iter()
+            .copied()
+            .zip(self.sum.iter().copied())
             .filter(|&(g, _)| g >= lo && g <= hi)
             .map(|(g, s)| (g, s / n))
             .unzip();

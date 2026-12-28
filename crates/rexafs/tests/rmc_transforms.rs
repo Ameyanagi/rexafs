@@ -208,6 +208,31 @@ fn shared_transform_preserves_legacy_api_values_and_errors() {
 }
 
 #[test]
+fn fourier_padding_keeps_aligned_endpoints_on_trimmed_grids() {
+    for samples_per_unit in [20_usize, 40] {
+        let first = 5 * samples_per_unit / 2;
+        let last = 12 * samples_per_unit - 1;
+        let k: Vec<_> = (first..=last)
+            .map(|i| i as f64 / samples_per_unit as f64)
+            .collect();
+        let chi = vec![1.; k.len()];
+        for kstep in [None, Some(1. / samples_per_unit as f64)] {
+            let transform = rexafs::fitting::FeffFitTransform {
+                kmin: 3.,
+                kmax: 11.,
+                kstep,
+                ..Default::default()
+            };
+            let result = transform_spectrum_fourier(&k, &chi, 0, &transform).unwrap();
+            assert_eq!(result.chik.len(), last + 1);
+            assert_eq!(result.chik[first - 1], 0.);
+            assert_eq!(result.chik[first], 1.);
+            assert_eq!(result.chik[last], 1.);
+        }
+    }
+}
+
+#[test]
 fn displayed_fourier_residual_matches_rmc_on_offset_irregular_grid() {
     let k: Vec<_> = (0..181)
         .map(|i| 2.03 + 0.05 * i as f64 + 0.002 * (i as f64).sin())

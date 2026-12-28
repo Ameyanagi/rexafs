@@ -21,6 +21,17 @@ try {
   writeFileSync(join(consumer, "test.mjs"), `import init, { Spectrum } from "rexafs";
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
+import * as browser from "rexafs/browser";
+import * as node from "rexafs/node";
+await browser.default(readFileSync("node_modules/rexafs/dist/web/rexafs_wasm_bg.wasm"));
+for (const engine of [browser, node]) {
+  const wavelet = new engine.Wavelet([2, 12]);
+  wavelet.free();
+  const input = engine.read_measurement("energy (eV),mu\\n7100,1\\n7101,2\\n");
+  assert.deepEqual(input.preview().rowCounts, [2]);
+  assert.deepEqual([...input.arrays().mu], [1,2]);
+  input.free();
+}
 const rows=JSON.parse(readFileSync("input.json","utf8"));
 await init();
 const result=Spectrum.from_arrays(Float64Array.from(rows,r=>r[0]),Float64Array.from(rows,r=>Math.log(r[1]/r[2]))).fft();

@@ -137,7 +137,7 @@ impl StudioApp {
 
     pub(crate) fn invert_group_marks(&mut self, cx: &mut Context<Self>) {
         self.interaction_rows().invert_shown(&mut self.selection);
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         self.sync_param_fields(cx);
         cx.notify();
     }
@@ -268,7 +268,7 @@ impl StudioApp {
     pub(crate) fn clear_hidden_marks(&mut self, cx: &mut Context<Self>) {
         let rows = self.interaction_rows();
         self.selection.retain(|&g| !rows.hidden_by_filter(g));
-        self.ensure_compare_loaded(cx);
+        self.marks_changed(cx);
         self.sync_param_fields(cx);
         cx.notify();
     }

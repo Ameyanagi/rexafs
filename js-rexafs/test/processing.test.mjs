@@ -265,3 +265,20 @@ test("scalar measurements preserve inputs, validate units, and propagate supplie
   assert.deepEqual(browser.measure("mean", [-20, 30], {space: "flat"}), automatic);
   for (const value of [s, raw, explicit, browser]) value.free();
 });
+
+test("zero Kaiser taper preserves the signal and unsupported windows throw a recoverable error", () => {
+  const spectrum = new Spectrum(energy, mu);
+  const narrow = new XrayFFTF({ kmin: 15.5, kmax: 16, dk: 2 });
+  const rectangle = new XrayFFTF({ dk: 0 });
+  try {
+    assert.throws(() => spectrum.set_fft(narrow).fft(), error =>
+      !(error instanceof WebAssembly.RuntimeError) && /window|grid|taper/i.test(error.message));
+    spectrum.set_fft(rectangle).fft();
+    assert.ok(spectrum.kwin().every(v => v === 0 || v === 1));
+    assert.ok(spectrum.chir_mag().some(v => v > 0));
+  } finally {
+    spectrum.free();
+    narrow.free();
+    rectangle.free();
+  }
+});

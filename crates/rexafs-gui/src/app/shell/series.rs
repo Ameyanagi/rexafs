@@ -1012,14 +1012,15 @@ impl StudioApp {
 
     fn series_lcf_section(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let t = self.theme;
-        let standards = self.lcf_standards();
         let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        let names: String = if standards.is_empty() {
+        let names: String = if self.selection.is_empty() {
             "mark the standards in the Groups panel".into()
+        } else if self.selection.len() > 5 {
+            format!("{} marked groups", self.selection.len())
         } else {
-            standards
+            self.selection
                 .iter()
-                .map(|(n, _)| n.as_str())
+                .map(|&ix| self.entry_label(ix))
                 .collect::<Vec<_>>()
                 .join(" · ")
         };
@@ -1068,7 +1069,7 @@ impl StudioApp {
                         &t,
                         "lcf-run",
                         label,
-                        !self.lcf_running && standards.len() >= 2,
+                        !self.lcf_running && self.selection.len() >= 2,
                     )
                     .when(self.lcf_running, |d| {
                         d.border_color(t.error).text_color(t.error)

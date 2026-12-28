@@ -412,7 +412,11 @@ or **Vector image · SVG**. Plot images retain the current axis bounds.
 Comparison CSVs contain every displayed spectrum, with its complete label, axis
 labels and independent x/y coordinates. Different grids are not interpolated to
 a shared grid. Zoom does not trim the exported curves. A sampled preview exports
-its plotted subset; choose **Plot all** before exporting the full comparison.
+only its plotted subset. For a complete comparison, choose **Plot all**, wait for
+loading to finish and check that every requested spectrum appears on that plot.
+The unreleased source checkout applies [comparison limits](/docs/desktop/import/).
+If the plot reports missing curves, inspect the reported reasons and export
+smaller selections as needed.
 CSV uses a long table (`series_index`, `series`, `point`, `x_label`, `y_label`, `x`, `y`), with blank
 cells for missing values. Display offsets in waterfall and residual plots are
 retained. PCA and MCR diagnostic values retain true zeros rather than the small

@@ -1007,7 +1007,7 @@ impl StudioApp {
         let outcome: Result<String, String> = match tool {
             Tool::Lcf => {
                 if spectra.len() < 2 {
-                    Err("Mark at least two standards (other than the current group); their spectra load when marked".into())
+                    Err("Mark at least two standards other than the current group. Their spectra load when you run LCF.".into())
                 } else if self.tools.lcf_all_combinations {
                     rexafs::prelude::lcf_combinatorial(&unknown, &spectra, &cfg, 4)
                         .map_err(|e| e.to_string())

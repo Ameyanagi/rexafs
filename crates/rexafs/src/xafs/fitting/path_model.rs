@@ -43,10 +43,11 @@
 //!
 //! FEFF columns are interpolated with a not-a-knot cubic spline (linear for
 //! at most three samples). Outside tabulated k, the end polynomial pieces are
-//! extrapolated; the historical helper name containing `clamped` does not mean
-//! endpoint values are held. Prefer grids inside the available FEFF range.
+//! extrapolated. Prefer grids inside the available FEFF range. During a fit,
+//! rexafs prepares each enabled path's spline coefficients once. Each trial
+//! evaluates the four columns at the wave numbers set by its current energy shift.
 //! Small-denominator guards regularize near-zero q, mean free path, and distance.
-//! The first returned complex sample is replaced by `2·sample[1] - sample[2]`
+//! The first returned χ sample is replaced by `2·sample[1] - sample[2]`
 //! for every input grid. This is an implementation convention, not an extra
 //! physical scattering term. See [`super::types::FeffPathModel`] for parameter
 //! units and [Rehr and Albers (2000)](https://doi.org/10.1103/RevModPhys.72.621)
@@ -58,6 +59,7 @@ use std::path::Path;
 use nalgebra::DVector;
 use num_complex::Complex64;
 
+use crate::xafs::spline;
 use crate::xafs::xafsutils::constants::ETOK;
 
 use super::errors::FittingError;
@@ -112,8 +114,8 @@ pub fn path2chi(
 ) -> Result<DVector<f64>, FittingError> {
     let globals = vars.resolve_values()?;
     let params = resolve_params(path, &globals)?;
-    let (_cchi, chi) = calc_path_chi(path, &params, k)?;
-    Ok(chi)
+    validate_grid(k)?;
+    PathSplines::new(path)?.calc_path_chi(&params, k)
 }
 
 /// Sum enabled paths on the supplied k grid and retain each contribution.
@@ -123,41 +125,11 @@ pub fn ff2chi(
     vars: &FitVariables,
     k: &DVector<f64>,
 ) -> Result<FF2ChiOutput, FittingError> {
-    if paths.is_empty() {
-        return Err(FittingError::EmptyPaths);
-    }
-
-    let globals = vars.resolve_values()?;
-    let mut total = DVector::zeros(k.len());
-    let mut path_chi = Vec::with_capacity(paths.len());
-
-    for path in paths.iter().filter(|path| path.use_path) {
-        let params = resolve_params(path, &globals)?;
-        let (_cchi, chi) = calc_path_chi(path, &params, k)?;
-        total += &chi;
-        path_chi.push((path.label.clone(), chi));
-    }
-
-    if path_chi.is_empty() {
-        return Err(FittingError::EmptyPaths);
-    }
-
-    Ok(FF2ChiOutput {
-        chi: total,
-        path_chi,
-    })
+    validate_grid(k)?;
+    PreparedPaths::new(paths)?.evaluate(paths, vars, k, true)
 }
 
-pub(crate) fn calc_path_chi(
-    path: &FeffPathModel,
-    params: &PathParams,
-    k: &DVector<f64>,
-) -> Result<(Vec<Complex64>, DVector<f64>), FittingError> {
-    if path.feff.reff < 0.05 {
-        return Err(FittingError::InvalidFeffData {
-            reason: format!("path '{}' has invalid reff {}", path.label, path.feff.reff),
-        });
-    }
+fn validate_grid(k: &DVector<f64>) -> Result<(), FittingError> {
     if k.len() < 3 {
         return Err(FittingError::InvalidDataset {
             reason: "k grid must contain at least 3 points".to_string(),
@@ -169,58 +141,152 @@ pub(crate) fn calc_path_chi(
         });
     }
 
-    let reff = path.feff.reff;
-    let q = k.map(|kv| {
-        let mut energy = kv * kv - params.e0 * ETOK;
-        // Preserve sign when clamping near zero so q continuity matches FEFF/Larch behavior.
-        let sign = if energy < 0.0 { -1.0 } else { 1.0 };
-        if energy.abs() < 1.5 * SMALL_ENERGY {
-            energy = sign * SMALL_ENERGY;
+    Ok(())
+}
+
+/// Spline tables in enabled path order, scoped to one immutable input model.
+pub(super) struct PreparedPaths(Vec<PathSplines>);
+
+impl PreparedPaths {
+    pub(super) fn new(paths: &[FeffPathModel]) -> Result<Self, FittingError> {
+        let tables = paths
+            .iter()
+            .filter(|p| p.use_path)
+            .map(PathSplines::new)
+            .collect::<Result<Vec<_>, _>>()?;
+        if tables.is_empty() {
+            return Err(FittingError::EmptyPaths);
         }
-        energy.signum() * energy.abs().sqrt()
-    });
-
-    let pha = interp_cubic_spline_clamped(&path.feff.k, &path.feff.pha, &q)?;
-    let amp = interp_cubic_spline_clamped(&path.feff.k, &path.feff.amp, &q)?;
-    let rep = interp_cubic_spline_clamped(&path.feff.k, &path.feff.rep, &q)?;
-    let lam = interp_cubic_spline_clamped(&path.feff.k, &path.feff.lam, &q)?;
-
-    let mut cchi: Vec<Complex64> = Vec::with_capacity(k.len());
-    for i in 0..k.len() {
-        // Avoid blow-ups when spline interpolation makes lambda very small.
-        let denom_lam = if lam[i].abs() < SMALL_ENERGY {
-            SMALL_ENERGY.copysign(lam[i])
-        } else {
-            lam[i]
-        };
-        let pp =
-            Complex64::new(rep[i], 1.0 / denom_lam).powi(2) + Complex64::new(0.0, params.ei * ETOK);
-        let p = pp.sqrt();
-
-        let sigma_term = params.sigma2 - pp * (params.fourth / 3.0);
-        let delta_term = params.deltar - 2.0 * params.sigma2 / reff - 2.0 * pp * params.third / 3.0;
-        let phase_inner = Complex64::new(2.0 * q[i] * reff + pha[i], 0.0) + 2.0 * p * delta_term;
-
-        let exponent = Complex64::new(-2.0 * reff * p.im, 0.0) - 2.0 * pp * sigma_term
-            + Complex64::new(0.0, 1.0) * phase_inner;
-
-        let denom_q = if q[i].abs() < SMALL_ENERGY {
-            SMALL_ENERGY.copysign(q[i])
-        } else {
-            q[i]
-        };
-        let denom_r = (reff + params.deltar).powi(2).max(SMALL_ENERGY);
-
-        let scale = params.degen * params.s02 * amp[i] / (denom_q * denom_r);
-        cchi.push(scale * exponent.exp());
+        Ok(Self(tables))
     }
 
-    if cchi.len() >= 3 {
-        cchi[0] = 2.0 * cchi[1] - cchi[2];
+    /// The solver only retains labeled contributions for the reported solution.
+    pub(super) fn evaluate(
+        &self,
+        paths: &[FeffPathModel],
+        vars: &FitVariables,
+        k: &DVector<f64>,
+        retain_paths: bool,
+    ) -> Result<FF2ChiOutput, FittingError> {
+        let globals = vars.resolve_values()?;
+        let mut total = DVector::zeros(k.len());
+        let mut path_chi = Vec::new();
+        for (path, table) in paths.iter().filter(|p| p.use_path).zip(&self.0) {
+            let params = resolve_params(path, &globals)?;
+            let chi = table.calc_path_chi(&params, k)?;
+            total += &chi;
+            if retain_paths {
+                path_chi.push((path.label.clone(), chi));
+            }
+        }
+        Ok(FF2ChiOutput {
+            chi: total,
+            path_chi,
+        })
+    }
+}
+
+struct PathSplines {
+    reff: f64,
+    degree: usize,
+    knots: Vec<f64>,
+    coefficients: [Vec<f64>; 4],
+}
+
+impl PathSplines {
+    fn new(path: &FeffPathModel) -> Result<Self, FittingError> {
+        let feff = &path.feff;
+        if feff.reff < 0.05 {
+            return Err(FittingError::InvalidFeffData {
+                reason: format!("path '{}' has invalid reff {}", path.label, feff.reff),
+            });
+        }
+        let degree = if feff.k.len() > 3 { 3 } else { 1 };
+        let interpolate = |name: &str, column: &DVector<f64>| {
+            spline::interpolate(feff.k.as_slice(), column.as_slice(), degree).map_err(|reason| {
+                FittingError::InvalidFeffData {
+                    reason: format!("path '{}' column {name}: {reason}", path.label),
+                }
+            })
+        };
+        let (knots, pha) = interpolate("pha", &feff.pha)?;
+        Ok(Self {
+            reff: feff.reff,
+            degree,
+            knots,
+            coefficients: [
+                pha,
+                interpolate("amp", &feff.amp)?.1,
+                interpolate("rep", &feff.rep)?.1,
+                interpolate("lam", &feff.lam)?.1,
+            ],
+        })
     }
 
-    let chi = DVector::from_iterator(cchi.len(), cchi.iter().map(|value| value.im));
-    Ok((cchi, chi))
+    fn calc_path_chi(
+        &self,
+        params: &PathParams,
+        k: &DVector<f64>,
+    ) -> Result<DVector<f64>, FittingError> {
+        let reff = self.reff;
+        let mut chi = DVector::zeros(k.len());
+        for (i, &kv) in k.iter().enumerate() {
+            let mut energy = kv * kv - params.e0 * ETOK;
+            // Preserve sign when clamping near zero so q continuity matches FEFF/Larch behavior.
+            let sign = if energy < 0.0 { -1.0 } else { 1.0 };
+            if energy.abs() < 1.5 * SMALL_ENERGY {
+                energy = sign * SMALL_ENERGY;
+            }
+            let q = energy.signum() * energy.abs().sqrt();
+            if !q.is_finite() {
+                return Err(FittingError::InvalidDataset {
+                    reason: format!(
+                        "interpolation target grid contains non-finite value at index {i}"
+                    ),
+                });
+            }
+            // The four FEFF columns share a k grid, so the same basis weights
+            // interpolate all four at the current shifted wave number.
+            let (start, weights) = spline::basis(&self.knots, self.degree, q, false);
+            let [pha, amp, rep, lam] = self.coefficients.each_ref().map(|column| {
+                weights[..=self.degree]
+                    .iter()
+                    .zip(&column[start..])
+                    .map(|(w, c)| w * c)
+                    .sum::<f64>()
+            });
+            // Avoid blow-ups when spline interpolation makes lambda very small.
+            let denom_lam = if lam.abs() < SMALL_ENERGY {
+                SMALL_ENERGY.copysign(lam)
+            } else {
+                lam
+            };
+            let pp = Complex64::new(rep, 1.0 / denom_lam).powi(2)
+                + Complex64::new(0.0, params.ei * ETOK);
+            let p = pp.sqrt();
+
+            let sigma_term = params.sigma2 - pp * (params.fourth / 3.0);
+            let delta_term =
+                params.deltar - 2.0 * params.sigma2 / reff - 2.0 * pp * params.third / 3.0;
+            let phase_inner = Complex64::new(2.0 * q * reff + pha, 0.0) + 2.0 * p * delta_term;
+
+            let exponent = Complex64::new(-2.0 * reff * p.im, 0.0) - 2.0 * pp * sigma_term
+                + Complex64::new(0.0, 1.0) * phase_inner;
+
+            let denom_q = if q.abs() < SMALL_ENERGY {
+                SMALL_ENERGY.copysign(q)
+            } else {
+                q
+            };
+            let denom_r = (reff + params.deltar).powi(2).max(SMALL_ENERGY);
+
+            let scale = params.degen * params.s02 * amp / (denom_q * denom_r);
+            chi[i] = scale * exponent.exp().im;
+        }
+
+        chi[0] = 2.0 * chi[1] - chi[2];
+        Ok(chi)
+    }
 }
 
 pub(crate) fn resolve_params(
@@ -241,47 +307,6 @@ pub(crate) fn resolve_params(
         third: resolve_path_param(&path.third, 0.0, globals, &locals)?,
         fourth: resolve_path_param(&path.fourth, 0.0, globals, &locals)?,
     })
-}
-
-fn interp_cubic_spline_clamped(
-    xin: &DVector<f64>,
-    yin: &DVector<f64>,
-    xout: &DVector<f64>,
-) -> Result<DVector<f64>, FittingError> {
-    if xin.len() != yin.len() || xin.len() < 2 {
-        return Err(FittingError::InvalidFeffData {
-            reason: "interpolation requires at least 2 FEFF grid points".to_string(),
-        });
-    }
-    if let Some(index) = xin.iter().position(|value| !value.is_finite()) {
-        return Err(FittingError::InvalidFeffData {
-            reason: format!("FEFF k grid contains non-finite value at index {index}"),
-        });
-    }
-    if let Some(index) = yin.iter().position(|value| !value.is_finite()) {
-        return Err(FittingError::InvalidFeffData {
-            reason: format!("FEFF data contains non-finite value at index {index}"),
-        });
-    }
-    if let Some(index) = xout.iter().position(|value| !value.is_finite()) {
-        return Err(FittingError::InvalidDataset {
-            reason: format!("interpolation target grid contains non-finite value at index {index}"),
-        });
-    }
-
-    for i in 1..xin.len() {
-        if xin[i] < xin[i - 1] {
-            return Err(FittingError::InvalidFeffData {
-                reason: "FEFF k grid must be monotonic for interpolation".to_string(),
-            });
-        }
-    }
-
-    let order = if xin.len() > 3 { 3 } else { 1 };
-    let (knots, coefs) = crate::xafs::spline::interpolate(xin.as_slice(), yin.as_slice(), order)
-        .map_err(|reason| FittingError::InvalidFeffData { reason })?;
-    let values = crate::xafs::spline::evaluate(&knots, &coefs, order, xout.as_slice(), false);
-    Ok(DVector::from_vec(values))
 }
 
 #[cfg(test)]
@@ -432,23 +457,29 @@ mod tests {
     }
 
     #[test]
-    fn test_interp_cubic_spline_clamped_rejects_non_finite_target_grid() {
-        let xin = DVector::from_vec(vec![1.0, 2.0, 3.0]);
-        let yin = DVector::from_vec(vec![10.0, 20.0, 30.0]);
-        let xout = DVector::from_vec(vec![1.5, f64::NAN]);
-
-        let err = interp_cubic_spline_clamped(&xin, &yin, &xout).unwrap_err();
+    fn path_interpolation_rejects_non_finite_shifted_wave_numbers() {
+        let path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap();
+        let k = DVector::from_vec(vec![0.0, 1.0, f64::MAX]);
+        let err = path2chi(&path, &FitVariables::new(), &k).unwrap_err();
         assert!(matches!(err, FittingError::InvalidDataset { .. }));
     }
 
     #[test]
-    fn test_interp_cubic_spline_clamped_rejects_non_finite_source_grid() {
-        let xin = DVector::from_vec(vec![1.0, f64::INFINITY, 3.0]);
-        let yin = DVector::from_vec(vec![10.0, 20.0, 30.0]);
-        let xout = DVector::from_vec(vec![1.5, 2.5]);
-
-        let err = interp_cubic_spline_clamped(&xin, &yin, &xout).unwrap_err();
-        assert!(matches!(err, FittingError::InvalidFeffData { .. }));
+    fn path_interpolation_rejects_non_finite_source_grid() {
+        let mut path = feffpath(
+            format!("{TOP_DIR}/tests/testfiles/feffcu01.dat"),
+            FeffFlavor::Feff85L,
+        )
+        .unwrap();
+        path.feff.k[1] = f64::INFINITY;
+        assert!(matches!(
+            PathSplines::new(&path),
+            Err(FittingError::InvalidFeffData { .. })
+        ));
     }
 
     /// Larch `_calc_chi` evaluated directly (no spline) from pre-interpolated FEFF arrays.
@@ -498,7 +529,8 @@ mod tests {
             third: 0.0,
             fourth: 0.0,
         };
-        let (_, chi_base) = calc_path_chi(&path, &base, &k).unwrap();
+        let splines = PathSplines::new(&path).unwrap();
+        let chi_base = splines.calc_path_chi(&base, &k).unwrap();
 
         for (label, params) in [
             (
@@ -517,7 +549,7 @@ mod tests {
             ),
             ("ei", PathParams { ei: 1.5, ..base }),
         ] {
-            let (_, chi) = calc_path_chi(&path, &params, &k).unwrap();
+            let chi = splines.calc_path_chi(&params, &k).unwrap();
             let mut max_change = 0.0_f64;
             let mut max_err = 0.0_f64;
             for i in 1..k.len() {

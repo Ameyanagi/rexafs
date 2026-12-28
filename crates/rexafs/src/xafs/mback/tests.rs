@@ -38,6 +38,14 @@ fn synthetic_scale_background_and_input_scaling_are_recovered() {
         panic!("MBACK missing")
     };
     assert_eq!(saved.options.reference.as_ref(), Some(&result.reference));
+    let mut receiver = crate::Spectrum::from_arrays(&energy, &mu).unwrap();
+    receiver.set_normalization_method(saved.clone()).unwrap();
+    let Some(crate::NormalizationMethod::MBack(imported)) = receiver.normalization else {
+        panic!("MBACK settings missing")
+    };
+    assert_eq!(imported.options, saved.options);
+    assert!(imported.result.is_none() && imported.edge_step.is_none());
+    assert!(imported.norm.is_none() && imported.flat.is_none());
     spectrum.invalidate_derived();
     let Some(crate::NormalizationMethod::MBack(saved)) = spectrum.normalization else {
         panic!("MBACK missing")

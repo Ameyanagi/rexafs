@@ -184,7 +184,7 @@ pub(crate) fn cubic_resample(x: &[f64], y: &[f64], query: &[f64]) -> Result<Vec<
 /// Callers must supply finite, nondecreasing knots and a finite query. Panics when
 /// `degree > 5`, there are fewer than `2 * (degree + 1)` knots, or clamping sees an
 /// invalid base interval. This low-level helper does not validate the full geometry.
-fn basis(knots: &[f64], degree: usize, x: f64, clamp: bool) -> (usize, [f64; 6]) {
+pub(super) fn basis(knots: &[f64], degree: usize, x: f64, clamp: bool) -> (usize, [f64; 6]) {
     assert!(degree <= 5 && knots.len() >= 2 * (degree + 1));
     let count = knots.len() - degree - 1;
     let x = if clamp {

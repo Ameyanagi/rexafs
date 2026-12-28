@@ -1,5 +1,7 @@
-//! Labeled numeric parameter field. Empty / "auto" commits as `None`
-//! (= auto-determined by the core); a number commits as `Some(v)`.
+//! Labeled numeric parameter field. Empty input or "auto" commits as `None`.
+//! The caller supplies an automatic value or requests a required number.
+//! A number commits as `Some(v)`.
+//! Accepts full-width keyboard input and the minus sign used in plot labels.
 //! Integer-kind fields round (and clamp) on commit so the display always
 //! matches the value the pipeline uses. Rejected input remains editable with
 //! an inline explanation; the last committed calculation value is unchanged.
@@ -24,6 +26,22 @@ pub enum FieldKind {
 /// value (rounded/clamped for integer kinds), `Err(())` = rejected.
 fn parse_commit(text: &str, kind: FieldKind) -> Result<Option<f64>, ()> {
     let text = text.trim();
+    // Japanese input methods can emit full-width ASCII. Convert only its
+    // width and the mathematical minus sign, leaving the numeric grammar intact.
+    let normalized;
+    let text = if text.is_ascii() {
+        text
+    } else {
+        normalized = text
+            .chars()
+            .map(|c| match c {
+                '！'..='～' => char::from(b'!' + (c as u32 - '！' as u32) as u8),
+                '−' => '-',
+                _ => c,
+            })
+            .collect::<String>();
+        normalized.as_str()
+    };
     if text.is_empty() || text.eq_ignore_ascii_case("auto") {
         return Ok(None);
     }
@@ -139,10 +157,15 @@ fn parse_displayed(
     }
 }
 
+fn offers_auto(hint: &str) -> bool {
+    hint.get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("auto"))
+}
+
 /// Keep the editing affordance short; the resolved automatic value is rendered
 /// separately so it remains readable even in narrow inspectors.
 fn compact_placeholder(hint: &str) -> SharedString {
-    if hint.to_ascii_lowercase().starts_with("auto") {
+    if offers_auto(hint) {
         "Auto".into()
     } else {
         hint.to_string().into()
@@ -207,14 +230,18 @@ impl NumericField {
                     }
                 }
                 Err(()) => {
+                    let expected = if offers_auto(&this.automatic_hint) {
+                        "a number or Auto"
+                    } else {
+                        "a number"
+                    };
                     let message: SharedString = format!(
-                        "Invalid value for {}: '{}' — expected a number or 'auto'",
+                        "Invalid value for {}: '{}' — expected {expected}",
                         this.label,
                         text.trim()
                     )
                     .into();
-                    this.error =
-                        Some("Enter a number or auto. The previous value is still in use.".into());
+                    this.error = Some(format!("Enter {expected}.").into());
                     input.update(cx, |i, cx| i.set_error(true, cx));
                     cx.notify();
                     cx.emit(FieldEvent::Invalid(message));
@@ -289,11 +316,9 @@ impl NumericField {
         let text = &self.automatic_hint;
         let open = text.find('(')?;
         let close = text[open..].find(')')? + open;
-        text[open + 1..close]
-            .replace('−', "-")
-            .trim()
-            .parse::<f64>()
+        parse_commit(&text[open + 1..close], FieldKind::Float)
             .ok()
+            .flatten()
     }
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
@@ -365,7 +390,7 @@ impl Render for NumericField {
         let overridden = self.value.is_some();
         // `↺ auto` only makes sense for fields that have an automatic value
         // (an "auto (…)" placeholder); plain numeric fields have none.
-        let has_auto = self.automatic_hint.to_ascii_lowercase().starts_with("auto");
+        let has_auto = offers_auto(&self.automatic_hint);
         let can_reset = overridden && has_auto;
         let stepper = |id: &'static str, glyph: &'static str, dir: i32| {
             div()
@@ -492,7 +517,10 @@ impl Render for NumericField {
                             div().text_size(px(11.)).text_color(t.text_muted).child(
                                 format!(
                                     "Automatic: {detail} {}",
-                                    if detail.parse::<f64>().is_ok() {
+                                    if matches!(
+                                        parse_commit(&detail, FieldKind::Float),
+                                        Ok(Some(_))
+                                    ) {
                                         self.unit.as_ref()
                                     } else {
                                         ""
@@ -518,23 +546,30 @@ impl Render for NumericField {
                         accesskit::Role::Button,
                     )
                 };
-                d.child(div().text_size(px(11.)).text_color(t.error).child(error))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_3()
-                            .child(action("restore-value", "Restore previous value").on_click(
-                                cx.listener(|this, _, _, cx| this.set_value(this.value, cx)),
-                            ))
-                            .when(has_auto, |d| {
-                                d.child(action("use-auto", "Use Auto").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.set_value(None, cx);
-                                        cx.emit(FieldEvent::Changed(None));
-                                    },
-                                )))
+                d.child(
+                    crate::accessibility::readout("number-error", error)
+                        .text_size(px(11.))
+                        .text_color(t.error),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(action("restore-value", "Restore previous value").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.set_value(this.value, cx);
+                                cx.emit(FieldPreview);
                             }),
-                    )
+                        ))
+                        .when(has_auto, |d| {
+                            d.child(action("use-auto", "Use Auto").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.set_value(None, cx);
+                                    cx.emit(FieldEvent::Changed(None));
+                                },
+                            )))
+                        }),
+                )
             })
     }
 }
@@ -545,6 +580,9 @@ mod tests {
 
     #[test]
     fn automatic_hints_keep_resolved_values_outside_the_input() {
+        assert!(super::offers_auto("AUTO"));
+        assert!(!super::offers_auto("required"));
+        assert!(!super::offers_auto("数値"));
         for (hint, detail) in [
             ("auto (8977.5)", "8977.5"),
             ("Auto (8957.49)", "8957.49"),
@@ -621,6 +659,26 @@ mod tests {
         assert_eq!(parse_commit("  auto ", FieldKind::Float), Ok(None));
         assert_eq!(parse_commit("2.7", FieldKind::Float), Ok(Some(2.7)));
         assert_eq!(parse_commit(" -1.5 ", FieldKind::Float), Ok(Some(-1.5)));
+    }
+
+    #[test]
+    fn full_width_input_uses_the_same_number_rules_for_commit_and_submit() {
+        let cache = FieldKind::Integer { min: Some(1) };
+        assert_eq!(parse_commit("　２７　", cache), Ok(Some(27.0)));
+        assert_eq!(
+            super::parse_displayed("２７", Some(20.), cache, None),
+            Ok(Some(27.))
+        );
+        assert_eq!(parse_commit("Ａｕｔｏ", cache), Ok(None));
+        assert_eq!(
+            parse_commit("－１．５Ｅ＋２", FieldKind::Float),
+            Ok(Some(-150.))
+        );
+        assert_eq!(parse_commit("−0.５", FieldKind::Float), Ok(Some(-0.5)));
+        for invalid in ["やん２０", "１，０００", "ＮａＮ", "９Ｅ９９９", "２７ MiB"]
+        {
+            assert_eq!(parse_commit(invalid, cache), Err(()), "{invalid}");
+        }
     }
 
     #[test]

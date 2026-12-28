@@ -83,6 +83,13 @@ This includes calculations with a single absorbing site. The two levels do not
 multiply the thread count. Electronic preparation remains serial across contexts;
 identical electronic inputs can still share preparation.
 
+The unreleased [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) groups
+sites that need new scattering work. Sites with a reusable spectrum for the
+same input geometry can travel with that group. Spare workers can evaluate
+independent paths at a busy site. The thread limit and summation order stay
+fixed. The [prepared-path guide](rmc-acceleration.md#determinism-and-resources)
+explains when two paths can share an exact result.
+
 ```rust
 use rexafs::rmc::AccelerationSettings;
 let acceleration = AccelerationSettings {
@@ -112,10 +119,12 @@ Implementation: [bounded pool and path evaluation](../crates/rexafs/src/xafs/rmc
 ## Default calculator and experimental adaptive mode
 
 Use `PreparedRefeffCalculator` with `AccelerationSettings::default()` for the
-recommended **exact caching** mode. Unchanged paths are reused and changed paths
-are recalculated with typed ReFEFF kernels at fixed reference electronic
-potentials. The default cache budget is 256 MiB; adaptive training and moment
-approximations are disabled. Omitted JSON settings use these same defaults. The unreleased desktop applies
+recommended **exact caching** mode. A changed path can reuse an exact result
+when its [scattering inputs match](rmc-acceleration.md#determinism-and-resources).
+The calculator uses typed ReFEFF kernels at fixed reference electronic
+potentials for the remaining paths. The default cache budget is 256 MiB.
+Adaptive training and moment approximations are disabled. Omitted JSON
+settings use these same defaults. The unreleased desktop applies
 an [automatic runtime memory policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
 after construction; this is separate from experimental approximate basis training.
 
@@ -330,8 +339,11 @@ multiplies the mean squared transformed residual. `Objective::K` gives
 `Objective::R(transform)` and `Q(transform)` use the existing
 [rexafs fitting transforms](../crates/rexafs/src/xafs/fitting/transform.rs).
 Residuals are linearly interpolated to a uniform grid starting at zero and set
-to zero outside measured support. `kstep` sets that grid; its default is the
-first measured spacing. Requested k fit bounds must lie inside measured support.
+to zero outside measured support. The optional `kstep` sets the grid spacing in
+Å⁻¹. On a uniform input, the [objective](../crates/rexafs/src/xafs/rmc/objective.rs)
+divides the measured span by the number of intervals to reduce roundoff.
+Irregular inputs default to the first measured spacing. Requested k fit bounds
+must lie inside measured support.
 The transform's kweight/kweights and fitspace fields do not supply additional
 weighting: the dataset and enum variant determine those choices.
 
@@ -410,6 +422,16 @@ this is not a cross-platform bitwise reproducibility promise. ReFEFF identity
 fingerprints default settings and pinned references; the checkpoint stores each
 dataset's overrides. Custom calculators must include all scientific settings in
 `identity()` and be deterministic.
+
+In the unreleased Rust API, [`RmcCheckpoint`](../crates/rexafs/src/xafs/rmc/session.rs)
+and [`EvolutionCheckpoint`](../crates/rexafs/src/xafs/rmc/evolution.rs) expose
+`problem()`, `settings()`, `calculator_identity()`, `completed()`, `best()` and
+`history()` without cloning the saved arrays. The RMC count is in attempts and
+`initial()` gives the starting state. The evolutionary count is in generations,
+`settings()` describes the population, `session_settings()` describes local
+moves and `local_completed()` counts those attempts. Evolutionary `best()`
+returns `None` for an empty population. These accessors inspect stored values.
+Use the session's validated resume operation before continuing a calculation.
 
 A failed step commits neither its RNG draws nor proposed coordinates. `best()`
 and `current()` remain available; save the checkpoint after catching the error,

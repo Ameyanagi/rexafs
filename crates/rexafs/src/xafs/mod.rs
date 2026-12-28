@@ -40,6 +40,7 @@ pub mod errors;
 mod fft_grid;
 pub mod fitting;
 pub mod fluorescence;
+mod fourier_window;
 mod inverse_fft;
 pub mod io;
 /// Historical Levenberg–Marquardt solver settings.
@@ -96,6 +97,16 @@ pub use errors::{
     AnalysisError, BackgroundError, DataError, FFTError, IOError, MathError, NormalizationError,
 };
 pub use fitting::errors::FittingError;
+
+/// Origin of a completed polynomial normalization's absorption jump (unreleased).
+/// This travels with the method when settings are copied to another spectrum.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum EdgeStepSource {
+    /// The fitted jump in absorption units. A later edit to `edge_step` takes precedence.
+    Automatic(f64),
+    /// The user supplied the jump in absorption units.
+    Explicit,
+}
 
 /// Top-level error type that aggregates domain-specific errors.
 /// Match variants for programmatic handling and use Display for a user-facing

@@ -5,7 +5,7 @@ mod adaptive_control;
 #[path = "prepared_monitor.rs"]
 mod prepared_monitor;
 use super::geometry::distance;
-use super::prepared::PathTable;
+use super::prepared::{CurveIndex, PathTable};
 use super::*;
 use ::refeff::CancellationToken;
 use adaptive_basis::AdaptiveContext;
@@ -14,16 +14,19 @@ pub use adaptive_control::*;
 pub use prepared_monitor::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+const MAX_WORKERS: usize = 64;
 
 /// Path treatment for the prepared calculator (since 0.2.10). Both modes use
 /// fixed reference electronic potentials and an explicit geometric catalogue.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum ScatteringBasis {
-    /// Recommended default: reuse unchanged cached paths and reevaluate changed
-    /// paths with typed ReFEFF GENFMT. Electronic potentials remain fixed.
+    /// Recommended default. Reuse unchanged paths and calculate missing curves
+    /// with typed ReFEFF GENFMT at fixed electronic potentials. In the development
+    /// build a changed path can also share a curve with identical scattering inputs.
     #[default]
     Exact,
     /// Experimental, explicit opt-in: freeze representative amplitude/phase tables
@@ -57,15 +60,14 @@ pub struct AccelerationSettings {
     /// experimental approximation and require explicit opt-in.
     pub basis: ScatteringBasis,
     /// Total CPU thread budget for absorber calculations; default 1, range 1..=64.
-    /// Independent absorber requests run first. With [`Self::parallel_paths`],
-    /// spare threads also evaluate paths within a smaller absorber batch. Both
-    /// levels share this one pool; their thread counts do not multiply.
+    /// With [`Self::parallel_paths`], workers can also share the paths of a
+    /// busy absorber. Both levels share one pool and the same thread budget.
     pub workers: usize,
-    /// Since 0.2.11: use spare workers for paths when a batch has fewer absorbers
-    /// than workers. Default false retains historical scheduling. Recommended
-    /// with multiple workers, especially for a single absorbing site. Path sums
-    /// retain catalogue order, including cached/rejected trials. Electronic
-    /// preparation remains serial; this does not create backend thread pools.
+    /// Since 0.2.11, allow spare workers to evaluate independent paths.
+    /// The development build also shares this work when a full batch contains
+    /// a mix of cached and changed sites. Recommended with multiple workers.
+    /// The default is false. Path sums retain catalogue order, including after
+    /// rejected trials. Electronic preparation remains serial.
     pub parallel_paths: bool,
     /// Maximum prepared structure/absorber/edge/settings contexts; default 128.
     /// A 256-site single-element cell averaged over every site needs at least
@@ -90,6 +92,9 @@ pub struct AccelerationSettings {
     /// Approximate numerical payload budget for last-geometry path spectra;
     /// default 256 MiB. Oversized results are evaluated but not cached. This
     /// excludes immutable phase tensors, catalogues, and transient batch results.
+    /// With one snapshot per context, repeated multi-site sweeps that exceed
+    /// the limit keep recently used sites. In the development build even a site
+    /// without a retained snapshot can reuse exact curves held by other sites.
     /// This constructor value retains historical identity hashing. Since 0.2.12:
     /// use [`PreparedRefeffCalculator::monitor`] for identity-preserving runtime
     /// resizing instead of changing the constructor when resuming a checkpoint.
@@ -150,7 +155,9 @@ pub struct PreparedRefeffStats {
     pub exact_paths: u64,
     /// Candidate paths evaluated using frozen amplitude/phase tables.
     pub basis_paths: u64,
-    /// Paths reused because none of their atoms moved and the k grid matched.
+    /// Paths reused from a matching-grid snapshot or from an exact curve
+    /// with identical electronic, geometric and sampling inputs. A curve can
+    /// be shared within one site, between sites or across a cache miss.
     pub reused_paths: u64,
     /// Total catalogue entries visited, including inactive envelope paths.
     #[serde(default)]
@@ -172,9 +179,11 @@ pub struct PreparedRefeffStats {
     pub requests: u64,
     /// Wall time preparing contexts, catalogues and reference representatives.
     pub setup_seconds: f64,
-    /// Wall time evaluating batches, excluding preparation.
+    /// Wall time planning and evaluating worker groups, excluding context
+    /// preparation and committing completed results to the cache.
     pub evaluation_seconds: f64,
-    /// Retained last-geometry numerical payload estimate, in bytes.
+    /// Retained numerical payload estimate, in bytes. Count each sampled
+    /// array once per snapshot, even if several paths share it.
     pub cached_bytes: usize,
     /// Since 0.2.12: current runtime cache-payload limit, in bytes.
     #[serde(default)]
@@ -256,24 +265,60 @@ struct CachedPath {
     chi: Option<Arc<Vec<f64>>>,
     basis: Option<usize>,
 }
-struct Snapshot {
-    configuration: Configuration,
-    k: Vec<f64>,
+struct CachedScattering {
     paths: Vec<Option<CachedPath>>,
+    // A moment expansion sums groups, whereas a path report needs individual
+    // curves. Only retain an ordered direct sum for a direct calculation.
+    sum: Option<Vec<f64>>,
+    active: u64,
+    sampled_bytes: usize,
+}
+#[derive(Clone)]
+struct Snapshot {
+    configuration: Arc<Configuration>,
+    k: Arc<[f64]>,
+    scattering: Arc<CachedScattering>,
     tick: u64,
 }
 impl Snapshot {
     fn bytes(&self) -> usize {
-        self.paths
-            .iter()
-            .filter_map(Option::as_ref)
-            .map(|p| p.chi.as_ref().map_or(0, |chi| chi.len() * 8))
-            .sum::<usize>()
-            + self.paths.len() * std::mem::size_of::<Option<CachedPath>>()
+        let cache = &self.scattering;
+        cache.sampled_bytes
+            + cache.sum.as_ref().map_or(0, |chi| chi.len() * 8)
+            + cache.paths.len() * std::mem::size_of::<Option<CachedPath>>()
             + self.configuration.atoms.len() * std::mem::size_of::<Atom>()
             + self.k.len() * 8
     }
 }
+// A direct sum only needs a new geometry reference. It can travel with a
+// worker group without allocating another transient set of path curves.
+struct SiteUpdate {
+    configuration: Arc<Configuration>,
+    previous: Option<Snapshot>,
+    moved: Arc<[usize]>,
+}
+
+impl SiteUpdate {
+    fn reusable_sum(
+        &self,
+        site: &PreparedAbsorber,
+        request: CalculationRequest<'_>,
+        settings: &AccelerationSettings,
+    ) -> Option<(&Snapshot, &[f64])> {
+        if request.paths
+            || settings.moments.is_some()
+            || self
+                .moved
+                .iter()
+                .any(|&atom| !site.catalogue.by_atom[atom].is_empty())
+        {
+            return None;
+        }
+        let previous = self.previous.as_ref()?;
+        Some((previous, previous.scattering.sum.as_deref()?))
+    }
+}
+
 struct Work {
     snapshot: Snapshot,
     spectrum: CalculatedSpectrum,
@@ -305,8 +350,9 @@ pub struct PreparedRefeffCalculator {
     shared_contexts: HashMap<String, (Arc<PathCatalogue>, Arc<PreparedRefeffContext>)>,
     electronic_inputs: HashMap<String, Arc<PreparedRefeffContext>>,
     snapshots: HashMap<String, Vec<Snapshot>>,
+    partial_curves: Option<CurveIndex>,
     /// Last grid and payload per context, even after its snapshot is evicted.
-    snapshot_demand: HashMap<String, (Vec<f64>, usize)>,
+    snapshot_demand: HashMap<String, (Arc<[f64]>, usize)>,
     stats: PreparedRefeffStats,
     tick: u64,
     cancellation: CancellationToken,
@@ -332,7 +378,7 @@ impl PreparedRefeffCalculator {
             moments.validate()?;
         }
         require(
-            (1..=64).contains(&settings.workers)
+            (1..=MAX_WORKERS).contains(&settings.workers)
                 && settings.max_contexts > 0
                 && settings.max_total_paths > 0
                 && (1..=1024).contains(&settings.snapshots_per_context),
@@ -414,6 +460,7 @@ impl PreparedRefeffCalculator {
             shared_contexts: HashMap::new(),
             electronic_inputs: HashMap::new(),
             snapshots: HashMap::new(),
+            partial_curves: None,
             snapshot_demand: HashMap::new(),
             stats: Default::default(),
             tick: 0,
@@ -613,10 +660,13 @@ impl PreparedRefeffCalculator {
         Ok(())
     }
     fn closest_snapshot(&self, key: &str, request: CalculationRequest<'_>) -> Option<&Snapshot> {
-        self.snapshots
-            .get(key)?
+        let entries = self.snapshots.get(key)?;
+        if let [only] = entries.as_slice() {
+            return (only.k.as_ref() == request.k).then_some(only);
+        }
+        entries
             .iter()
-            .filter(|p| p.k == request.k)
+            .filter(|p| p.k.as_ref() == request.k)
             .min_by_key(|p| {
                 (
                     p.configuration
@@ -689,8 +739,8 @@ impl PreparedRefeffCalculator {
         settings.moments = None;
         self.with_shared_contexts(settings)
     }
-    /// Shared cancellation handle, checked between explicit paths, including cache
-    /// hits, and during electronic setup. A single typed path kernel is not
+    /// Shared cancellation handle, checked for each absorber, before evaluating
+    /// changed paths and during setup. A single typed path kernel is not
     /// interruptible. After cancellation, resume with a new identical calculator.
     /// Per-absorber timeouts from RefeffOptions also cover preparation and updates.
     pub fn cancellation_token(&self) -> CancellationToken {
@@ -711,8 +761,8 @@ impl PreparedRefeffCalculator {
         self.monitor.publish(self.stats());
         self.monitor.clone()
     }
-    fn evict_oldest(&mut self) -> bool {
-        let Some((key, i)) = self
+    fn evict_oldest(&mut self, protect_recent: u64) -> bool {
+        let Some((key, i, tick)) = self
             .snapshots
             .iter()
             .flat_map(|(key, entries)| {
@@ -722,10 +772,13 @@ impl PreparedRefeffCalculator {
                     .map(move |(i, p)| (key, i, p.tick))
             })
             .min_by_key(|(_, _, tick)| *tick)
-            .map(|(key, i, _)| (key.clone(), i))
         else {
             return false;
         };
+        if self.tick - tick < protect_recent {
+            return false;
+        }
+        let key = key.clone();
         self.stats.cached_bytes -= self.snapshots.get_mut(&key).unwrap().remove(i).bytes();
         self.stats.cached_snapshots -= 1;
         self.stats.budget_evictions += 1;
@@ -747,6 +800,7 @@ impl PreparedRefeffCalculator {
     /// Drop last-geometry caches, preserving fixed contexts and representatives.
     pub fn clear_cache(&mut self) {
         self.snapshots.clear();
+        self.partial_curves = None;
         self.stats.cached_bytes = 0;
         self.stats.cached_snapshots = 0;
         self.monitor.publish(self.stats());
@@ -820,11 +874,14 @@ impl PreparedRefeffCalculator {
             + Duration::from_secs_f64(request.options.unwrap_or(&self.options).timeout_seconds);
         let work = self.contexts[&key].evaluate(
             request,
-            None,
-            &ScatteringBasis::Exact,
+            &SiteUpdate {
+                configuration: Arc::new(request.configuration.clone()),
+                previous: None,
+                moved: Arc::default(),
+            },
+            &AccelerationSettings::default(),
             None,
             Some((&self.cancellation, deadline)),
-            false,
             &self.monitor,
         )?;
         let reference = work.spectrum.chi;
@@ -910,56 +967,71 @@ impl PreparedAbsorber {
     fn evaluate(
         &self,
         request: CalculationRequest<'_>,
-        previous: Option<&Snapshot>,
-        basis: &ScatteringBasis,
-        moments: Option<&MomentSettings>,
+        update: &SiteUpdate,
+        settings: &AccelerationSettings,
+        curves: Option<&CurveIndex>,
         control: Option<(&CancellationToken, Instant)>,
-        parallel_paths: bool,
         monitor: &PreparedRefeffMonitor,
     ) -> Result<Work, RmcError> {
         check_control(control)?;
-        let moments = moments.filter(|_| !request.paths);
-        self.catalogue.validate(request.configuration)?;
+        let basis = &settings.basis;
+        let parallel_paths = settings.parallel_paths && settings.workers > 1;
+        let moments = settings.moments.as_ref().filter(|_| !request.paths);
+        let previous = update.previous.as_ref();
         let count = self.catalogue.paths().len();
-        let previous = previous.filter(|p| p.k == request.k);
-        let mut changed = vec![true; count];
+        let identical_geometry = previous.is_some() && update.moved.is_empty();
+        if let Some((p, sum)) = update.reusable_sum(self, request, settings) {
+            monitor.paths(count as u64);
+            return Ok(Work {
+                snapshot: Snapshot {
+                    configuration: Arc::clone(&update.configuration),
+                    k: Arc::clone(&p.k),
+                    scattering: Arc::clone(&p.scattering),
+                    tick: 0,
+                },
+                spectrum: CalculatedSpectrum {
+                    chi: sum.to_vec(),
+                    paths: Vec::new(),
+                },
+                exact: 0,
+                basis: 0,
+                reused: count as u64,
+                reused_active: p.scattering.active,
+                outside_radius: 0,
+                identical_geometry,
+            });
+        }
+        let mut changed = vec![previous.is_none(); count];
         if let Some(p) = previous {
-            let atoms: Vec<_> = request
-                .configuration
-                .atoms
-                .iter()
-                .zip(&p.configuration.atoms)
-                .enumerate()
-                .filter_map(|(i, (a, b))| (a.position != b.position).then_some(i))
-                .collect();
-            changed.fill(false);
-            for i in self.catalogue.affected_paths(&atoms)? {
-                changed[i] = true;
+            for &atom in update.moved.iter() {
+                for &i in &self.catalogue.by_atom[atom] {
+                    changed[i] = true;
+                }
             }
-            if moments.is_none() {
-                for (i, path) in p.paths.iter().enumerate() {
+            if moments.is_none() && p.scattering.sum.is_none() {
+                for (i, path) in p.scattering.paths.iter().enumerate() {
                     if path.as_ref().is_some_and(|p| p.chi.is_none()) {
                         changed[i] = true;
                     }
                 }
             }
         }
-        let mut paths = previous.map_or_else(|| vec![None; count], |p| p.paths.clone());
+        let mut paths = previous.map_or_else(|| vec![None; count], |p| p.scattering.paths.clone());
         let update_path = |(i, cached): (usize, &mut Option<CachedPath>)| {
-            check_control(control)?;
-            monitor.path();
             if !changed[i] {
                 return Ok([0, 0, 1, u64::from(cached.is_some()), 0]);
             }
+            check_control(control)?;
             let path = &self.catalogue.paths()[i];
             let length = path.half_length(request.configuration)?;
             if length > self.catalogue.settings().radius {
+                monitor.paths(1);
                 *cached = None;
                 return Ok([0, 0, 0, 0, 1]);
             }
             let (table, selected_group) = self.table(i, request, basis)?;
             let fast = u64::from(table.is_some());
-            let (chi, group) = if let Some(table) = table {
+            let (chi, group, reused) = if let Some(table) = table {
                 (
                     if moments.is_none() {
                         Some(Arc::new(table.sample(request.k, length)?))
@@ -967,22 +1039,27 @@ impl PreparedAbsorber {
                         None
                     },
                     selected_group,
+                    false,
                 )
             } else {
-                (
-                    Some(Arc::new(
-                        self.context
-                            .scattering(path, request.configuration)?
-                            .sample(request.k)?,
-                    )),
-                    None,
-                )
+                let (chi, reused) = self.context.sample_catalogue_path(
+                    path,
+                    request.configuration,
+                    length,
+                    request.k,
+                    curves,
+                )?;
+                (Some(chi), None, reused)
             };
             *cached = Some(CachedPath {
                 length,
                 chi,
                 basis: group,
             });
+            if reused {
+                return Ok([0, 0, 1, 1, 0]);
+            }
+            monitor.paths(1);
             Ok::<_, RmcError>([1 - fast, fast, 0, 0, 0])
         };
         let add_counts =
@@ -992,6 +1069,7 @@ impl PreparedAbsorber {
         let [exact, fast, reused, reused_active, outside_radius] = if parallel_paths {
             paths
                 .par_iter_mut()
+                .with_min_len(4)
                 .enumerate()
                 .map(update_path)
                 .try_reduce(|| [0; 5], add_counts)?
@@ -1002,12 +1080,20 @@ impl PreparedAbsorber {
                 .map(update_path)
                 .try_fold([0; 5], |counts, result| add_counts(counts, result?))?
         };
+        monitor.paths(reused);
         // Fixed index order ensures cache history/parallel scheduling cannot change reductions.
+        // Curves in this snapshot are all on request.k. Count each actual
+        // allocation once here. Each snapshot still pays for its full share
+        // so evicting one site never undercounts the remaining sites.
+        let mut sampled = HashSet::new();
         let mut chi = vec![0.; request.k.len()];
         let mut contributions = Vec::new();
         let mut groups: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
         for (i, p) in paths.iter().enumerate() {
             if let Some(p) = p {
+                if let Some(curve) = &p.chi {
+                    sampled.insert(Arc::as_ptr(curve));
+                }
                 if let (Some(_), Some(group)) = (moments, p.basis) {
                     groups.entry(group).or_default().push(p.length);
                     continue;
@@ -1041,9 +1127,17 @@ impl PreparedAbsorber {
         check_control(control)?;
         Ok(Work {
             snapshot: Snapshot {
-                configuration: request.configuration.clone(),
-                k: request.k.to_vec(),
-                paths,
+                configuration: Arc::clone(&update.configuration),
+                k: previous.map_or_else(
+                    || curves.map_or_else(|| Arc::from(request.k), |index| Arc::clone(&index.k)),
+                    |p| Arc::clone(&p.k),
+                ),
+                scattering: Arc::new(CachedScattering {
+                    paths,
+                    sum: moments.is_none().then(|| chi.clone()),
+                    active: exact + fast + reused_active,
+                    sampled_bytes: sampled.len() * std::mem::size_of_val(request.k),
+                }),
                 tick: 0,
             },
             spectrum: CalculatedSpectrum {
@@ -1055,7 +1149,7 @@ impl PreparedAbsorber {
             reused,
             reused_active,
             outside_radius,
-            identical_geometry: previous.is_some_and(|p| p.configuration == *request.configuration),
+            identical_geometry,
         })
     }
 }
@@ -1095,39 +1189,91 @@ impl ExafsCalculator for PreparedRefeffCalculator {
         &mut self,
         requests: &[CalculationRequest<'_>],
     ) -> Result<Vec<CalculatedSpectrum>, RmcError> {
-        // Bound simultaneous transient results by processing at most one request per worker.
         let mut spectra = Vec::with_capacity(requests.len());
-        for chunk in requests.chunks(self.settings.workers) {
+        // Different electronic contexts always have different keys. Even a
+        // single absorber can have multiple identical GENFMT inputs.
+        let prior = self.partial_curves.take();
+        let curves = (self.settings.basis == ScatteringBasis::Exact
+            && !requests.is_empty()
+            && requests.iter().all(|r| std::ptr::eq(r.k, requests[0].k)))
+        .then(|| CurveIndex::for_grid(requests[0].k, prior));
+        let mut current: Option<(usize, &Configuration, Arc<Configuration>)> = None;
+        let mut changes: Option<(Arc<Configuration>, Arc<[usize]>)> = None;
+        while spectra.len() < requests.len() {
             let budget = self.monitor.cache_bytes();
-            while self.stats.cached_bytes > budget && self.evict_oldest() {}
-            let mut keys = Vec::new();
-            for &request in chunk {
-                let key = self.key(request)?;
-                self.ensure(&key, request)?;
-                keys.push(key);
-            }
-            let cache_status: Vec<_> = chunk
-                .iter()
-                .zip(&keys)
-                .map(|(&r, key)| {
-                    (
-                        self.closest_snapshot(key, r).is_some(),
-                        self.snapshot_demand.get(key).is_some_and(|(k, _)| k == r.k),
-                    )
-                })
-                .collect();
-            self.monitor.stage(PreparedStage::Scattering, None);
+            while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
-            let work: Vec<Work> = self.pool.install(|| {
-                chunk
+            let setup_before = self.stats.setup_seconds;
+            let mut group = Vec::with_capacity(self.settings.workers);
+            let mut busy = 0;
+            // Even a sweep of pure hits must return to the cancellation and
+            // budget checks within one maximum-sized worker group.
+            for &r in requests[spectra.len()..].iter().take(MAX_WORKERS) {
+                let key = self.key(r)?;
+                self.ensure(&key, r)?;
+                let site = &self.contexts[&key];
+                // Absorbers of a structure use one reference and displacement
+                // envelope. Validate and own each consecutive input only once.
+                let new_geometry = current.as_ref().is_none_or(|(structure, c, _)| {
+                    *structure != r.structure || !std::ptr::eq(*c, r.configuration)
+                });
+                if new_geometry {
+                    site.catalogue.validate(r.configuration)?;
+                    current = Some((
+                        r.structure,
+                        r.configuration,
+                        Arc::new(r.configuration.clone()),
+                    ));
+                    changes = None;
+                }
+                let configuration = Arc::clone(&current.as_ref().unwrap().2);
+                let previous = self.closest_snapshot(&key, r);
+                // The selected snapshot can describe a rejected trial or a
+                // different member of a population. Only share a comparison
+                // when both the old and new configurations are the same.
+                let moved = if let Some(p) = previous {
+                    if changes
+                        .as_ref()
+                        .is_none_or(|(old, _)| !Arc::ptr_eq(old, &p.configuration))
+                    {
+                        let atoms = configuration
+                            .atoms
+                            .iter()
+                            .zip(&p.configuration.atoms)
+                            .enumerate()
+                            .filter_map(|(i, (a, b))| (a.position != b.position).then_some(i))
+                            .collect();
+                        changes = Some((Arc::clone(&p.configuration), atoms));
+                    }
+                    Arc::clone(&changes.as_ref().unwrap().1)
+                } else {
+                    Arc::default()
+                };
+                let update = SiteUpdate {
+                    configuration,
+                    previous: previous.cloned(),
+                    moved,
+                };
+                // Charge a slot for a new geometry even on a hit. Alternating
+                // population members must not collect a long list of copies.
+                busy += usize::from(
+                    new_geometry || update.reusable_sum(site, r, &self.settings).is_none(),
+                );
+                group.push((key, r, update));
+                if busy == self.settings.workers {
+                    break;
+                }
+            }
+            self.monitor.stage(PreparedStage::Scattering, None);
+            let work = self.pool.install(|| {
+                group
                     .par_iter()
-                    .zip(&keys)
-                    .map(|(&r, key)| {
-                        self.contexts[key].evaluate(
-                            r,
-                            self.closest_snapshot(key, r),
-                            &self.settings.basis,
-                            self.settings.moments.as_ref(),
+                    .map(|(key, r, update)| {
+                        let result = self.contexts[key].evaluate(
+                            *r,
+                            update,
+                            &self.settings,
+                            curves.as_ref(),
                             Some((
                                 &self.cancellation,
                                 Instant::now()
@@ -1135,17 +1281,23 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                                         r.options.unwrap_or(&self.options).timeout_seconds,
                                     ),
                             )),
-                            self.settings.parallel_paths && chunk.len() < self.settings.workers,
                             &self.monitor,
-                        )
+                        )?;
+                        let repeat_miss = update.previous.is_none()
+                            && self
+                                .snapshot_demand
+                                .get(key)
+                                .is_some_and(|(k, _)| k.as_ref() == r.k);
+                        Ok((result, update.previous.is_some(), repeat_miss))
                     })
                     .collect::<Result<Vec<_>, _>>()
             })?;
-            self.stats.evaluation_seconds += start.elapsed().as_secs_f64();
-            for ((key, mut result), (hit, repeat)) in keys.into_iter().zip(work).zip(cache_status) {
+            let setup = self.stats.setup_seconds - setup_before;
+            self.stats.evaluation_seconds += start.elapsed().as_secs_f64() - setup;
+            for ((key, _, _), (mut result, hit, repeat_miss)) in group.into_iter().zip(work) {
                 if hit {
                     self.stats.snapshot_hits += 1;
-                } else if repeat {
+                } else if repeat_miss {
                     self.stats.repeat_misses += 1;
                 } else {
                     self.stats.cold_misses += 1;
@@ -1154,7 +1306,7 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                 self.stats.exact_paths += result.exact;
                 self.stats.basis_paths += result.basis;
                 self.stats.reused_paths += result.reused;
-                self.stats.visited_paths += result.snapshot.paths.len() as u64;
+                self.stats.visited_paths += result.snapshot.scattering.paths.len() as u64;
                 self.stats.reused_active_paths += result.reused_active;
                 self.stats.outside_radius_paths += result.outside_radius;
                 self.stats.identical_geometry_hits += u64::from(result.identical_geometry);
@@ -1162,20 +1314,24 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                 self.tick += 1;
                 result.snapshot.tick = self.tick;
                 let bytes = result.snapshot.bytes();
-                self.snapshot_demand
-                    .insert(key.clone(), (result.snapshot.k.clone(), bytes));
-                self.stats.minimum_cache_bytes = self
+                let prior = self
                     .snapshot_demand
-                    .values()
-                    .fold(0usize, |sum, (_, bytes)| sum.saturating_add(*bytes));
+                    .insert(key.clone(), (Arc::clone(&result.snapshot.k), bytes));
+                if let Some((_, previous_bytes)) = prior {
+                    self.stats.minimum_cache_bytes -= previous_bytes;
+                }
+                self.stats.minimum_cache_bytes += bytes;
                 // Replace duplicates rather than letting repeated parent evaluation
                 // consume population slots. Eviction affects work only, never χ.
                 if let Some(entries) = self.snapshots.get_mut(&key) {
-                    if let Some(i) = entries.iter().position(|p| {
-                        p.k == result.snapshot.k && p.configuration == result.snapshot.configuration
-                    }) {
-                        self.stats.cached_bytes -= entries.remove(i).bytes();
-                        self.stats.cached_snapshots -= 1;
+                    if self.settings.snapshots_per_context > 1 {
+                        if let Some(i) = entries.iter().position(|p| {
+                            p.k == result.snapshot.k
+                                && p.configuration == result.snapshot.configuration
+                        }) {
+                            self.stats.cached_bytes -= entries.remove(i).bytes();
+                            self.stats.cached_snapshots -= 1;
+                        }
                     }
                     if entries.len() >= self.settings.snapshots_per_context {
                         let i = entries
@@ -1189,19 +1345,32 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                     }
                 }
                 if bytes <= budget {
-                    while self.stats.cached_bytes.saturating_add(bytes) > budget {
-                        if !self.evict_oldest() {
-                            break;
-                        }
+                    // A cyclic scan just over capacity otherwise evicts the very
+                    // next site on every miss. Protect one sweep of recent work
+                    // on repeat misses only. New contexts can still displace it.
+                    let protect = if repeat_miss && self.settings.snapshots_per_context == 1 {
+                        requests.len() as u64
+                    } else {
+                        0
+                    };
+                    while self.stats.cached_bytes > budget - bytes && self.evict_oldest(protect) {}
+                    if self.stats.cached_bytes <= budget - bytes {
+                        self.stats.cached_bytes += bytes;
+                        self.stats.cached_snapshots += 1;
+                        self.snapshots.entry(key).or_default().push(result.snapshot);
                     }
-                    self.stats.cached_bytes += bytes;
-                    self.stats.cached_snapshots += 1;
-                    self.snapshots.entry(key).or_default().push(result.snapshot);
                 } else {
                     self.stats.oversized_snapshots += 1;
                 }
                 self.monitor.publish(self.stats());
             }
+        }
+        // If one sweep does not fit, repeat misses can still find curves
+        // owned by the remaining snapshots on the next pass.
+        if self.stats.cached_snapshots > 0
+            && self.stats.minimum_cache_bytes > self.monitor.cache_bytes()
+        {
+            self.partial_curves = curves;
         }
         self.monitor.stage(PreparedStage::Idle, None);
         Ok(spectra)

@@ -668,29 +668,55 @@ impl StudioApp {
             })),
         );
         if v.scope == PlotScope::Marked {
+            use crate::app::comparison::{FULL_LIMIT, Mode, PLOT_MIB, PREVIEW};
+            let count = self.compare_count();
+            let preview = self.compare_mode.preview(count);
             cluster = cluster
                 .child(
-                    chip(&t, "plot-preview", "Preview 12", self.view.sample_overlay).on_click(
+                    chip(&t, "plot-preview", format!("Preview {PREVIEW}"), preview).on_click(
                         cx.listener(|app, _, _, cx| {
-                            app.view.sample_overlay = true;
-                            app.ensure_compare_loaded(cx);
+                            app.compare_mode = Mode::Preview;
                             app.stage_view_changed(cx);
                         }),
                     ),
                 )
-                .child(
-                    chip(
-                        &t,
-                        "plot-all",
-                        format!("Plot all {}", self.compare_count()),
-                        !self.view.sample_overlay,
+                .when(count <= FULL_LIMIT, |d| {
+                    d.child(
+                        chip(
+                            &t,
+                            "plot-all",
+                            format!("Plot all {count} · {PLOT_MIB} MiB limit"),
+                            !preview,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.compare_mode = Mode::Full;
+                            app.stage_view_changed(cx);
+                        })),
                     )
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.view.sample_overlay = false;
-                        app.ensure_compare_loaded(cx);
-                        app.stage_view_changed(cx);
-                    })),
-                )
+                })
+                .when(count > FULL_LIMIT, |d| {
+                    d.child(format!("Full comparison limit · {FULL_LIMIT} spectra"))
+                })
+                .when(self.comparison.budget_hit, |d| {
+                    d.child(div().text_color(t.warn).child(format!(
+                        "Partial plot · {PLOT_MIB} MiB overlay limit reached"
+                    )))
+                })
+                .when(self.comparison.running, |d| {
+                    let (done, total) = self.comparison.progress();
+                    d.child(
+                        chip(
+                            &t,
+                            "plot-cancel",
+                            format!("Cancel loading · {done}/{total}"),
+                            false,
+                        )
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.stage_view.scope = PlotScope::Current;
+                            app.stage_view_changed(cx);
+                        })),
+                    )
+                })
                 .child(
                     chip(&t, "plot-gradient", "Gradient", self.view.gradient).on_click(
                         cx.listener(|app, _, _, cx| {

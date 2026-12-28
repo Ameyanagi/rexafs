@@ -9,7 +9,7 @@ use serde::{
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Default)]
-pub(super) struct SettingsPool(BTreeMap<Vec<u8>, Vec<Arc<PipelineParams>>>);
+pub(crate) struct SettingsPool(BTreeMap<Vec<u8>, Vec<Arc<PipelineParams>>>);
 
 impl SettingsPool {
     pub fn intern(&mut self, settings: &PipelineParams) -> Arc<PipelineParams> {
@@ -36,34 +36,40 @@ struct StoredRow<'a> {
     preparation: &'a serde_json::Value,
 }
 
-pub fn serialize<S: Serializer>(rows: &[MetricRow], serializer: S) -> Result<S::Ok, S::Error> {
+/// Number equal processing settings once per run. Shared rows skip re-encoding.
+pub(crate) fn settings_dictionary<'a, E: serde::ser::Error>(
+    rows: impl ExactSizeIterator<Item = &'a Arc<PipelineParams>>,
+) -> Result<(Vec<&'a Arc<PipelineParams>>, Vec<usize>), E> {
     let mut settings = Vec::new();
     let mut pointers = HashMap::new();
     let mut content: BTreeMap<Vec<u8>, Vec<usize>> = BTreeMap::new();
     let mut indices = Vec::with_capacity(rows.len());
     for row in rows {
-        let pointer = Arc::as_ptr(&row.settings);
+        let pointer = Arc::as_ptr(row);
         let index = if let Some(&index) = pointers.get(&pointer) {
             index
         } else {
-            let key = serde_json::to_vec(&row.settings).map_err(serde::ser::Error::custom)?;
+            let key = serde_json::to_vec(row).map_err(E::custom)?;
             let candidates = content.entry(key).or_default();
-            let index = if let Some(&index) = candidates
-                .iter()
-                .find(|&&index| settings[index] == &row.settings)
-            {
-                index
-            } else {
-                settings.push(&row.settings);
-                let index = settings.len() - 1;
-                candidates.push(index);
-                index
-            };
+            let index =
+                if let Some(&index) = candidates.iter().find(|&&index| settings[index] == row) {
+                    index
+                } else {
+                    settings.push(row);
+                    let index = settings.len() - 1;
+                    candidates.push(index);
+                    index
+                };
             pointers.insert(pointer, index);
             index
         };
         indices.push(index);
     }
+    Ok((settings, indices))
+}
+
+pub fn serialize<S: Serializer>(rows: &[MetricRow], serializer: S) -> Result<S::Ok, S::Error> {
+    let (settings, indices) = settings_dictionary::<S::Error>(rows.iter().map(|r| &r.settings))?;
     struct Rows<'a>(&'a [MetricRow], &'a [usize]);
     impl Serialize for Rows<'_> {
         fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {

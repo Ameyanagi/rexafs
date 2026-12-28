@@ -97,6 +97,10 @@ impl StudioApp {
             return;
         }
         self.close_help(cx);
+        self.request_leave(super::unsaved::Leave::CopperExample, cx);
+    }
+
+    pub(super) fn load_copper_series(&mut self, approved: Option<u64>, cx: &mut Context<Self>) {
         self.pending_routed_import.clear();
         self.project_load_generation += 1;
         let generation = self.project_load_generation;
@@ -109,13 +113,16 @@ impl StudioApp {
                     (project, next, registry)
                 })
             }).await;
+            let changed = result.is_ok() && super::unsaved::changed_since(&this, approved, cx).await;
             this.update(cx, |app, cx| {
                 if app.project_load_generation != generation { return; }
+                if changed {
+                    app.request_leave(super::unsaved::Leave::CopperExample, cx);
+                    return;
+                }
                 match result {
                     Ok((project, next, registry)) => {
                         app.apply_project(project, next, registry, cx);
-                        // The bundled example can be reopened at any time.
-                        app.mark_project_clean();
                         app.status = "Synthetic raw-μ copper series · 50 frames + 3 references · labels show raw mixing weights".into();
                     }
                     Err(error) => app.status = format!("Example could not open: {error}").into(),

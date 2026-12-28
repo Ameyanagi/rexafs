@@ -30,12 +30,14 @@ uses 256 MiB and shows that fallback. See the authoritative
 [Windows counters](https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/ns-sysinfoapi-memorystatusex),
 and [Apple counters](https://github.com/apple-oss-distributions/xnu/blob/main/osfmk/mach/vm_statistics.h).
 
-Enter a fixed MiB limit to override Auto, or clear it to restore Auto. The choice
-applies to a new run or a cold checkpoint resume; a live paused worker keeps its
-current policy. The limit bounds retained scattering snapshots only. Electronic
-tables, path catalogues, temporary worker results, structural history and the rest
-of the application use additional memory. Reducing the limit cannot instantly
-release an in-progress batch or those other allocations.
+Enter a fixed MiB limit to override Auto, or clear it to restore Auto. The same
+field appears in **Results** when starting from a saved checkpoint. The choice
+applies when building the calculator for a new run or a saved run. A live
+paused worker keeps its current policy. The limit bounds retained scattering
+snapshots only. Electronic tables, path catalogues, temporary worker results,
+structural history and the rest of the application use additional memory.
+Reducing the limit cannot instantly release an in-progress batch or those
+other allocations.
 
 The run bar reports path enumeration, electronic preparation and scattering before
 the first completed move. Stop is checked during catalogue enumeration as well as
@@ -46,6 +48,20 @@ payload for one snapshot per absorber. A capacity warning appears when that
 estimate exceeds the limit. Recent repeated misses also produce a warning; it
 clears after 30 seconds without another miss or after a budget increase. A
 population search can benefit from additional snapshots beyond this minimum.
+
+In the unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs),
+the usual one-snapshot setting protects recently visited sites on a repeated
+miss for up to one sweep of the current batch. If the new snapshot cannot fit
+without displacing those sites, the calculator returns its result without
+caching it. This avoids repeatedly evicting the next site in a cyclic scan.
+New contexts can still displace old ones. Increasing the budget lets previously
+skipped sites enter the cache. A zero budget clears retained snapshots.
+Population searches configured with multiple snapshots per context keep their
+existing replacement policy. A repeated site miss can still use individual
+curves held by other sites if the [exact calculation inputs match](rmc-acceleration.md#determinism-and-resources).
+The cache counts each sampled array once in each snapshot that uses it.
+The [paired Cu measurements](validation/2026-12-28-rmc/README.md)
+report both the charged payload and the process memory measured by macOS.
 
 A cold resume preserves its last saved result before rebuilding the calculator.
 Stopping preparation leaves that checkpoint available and reports an intentional

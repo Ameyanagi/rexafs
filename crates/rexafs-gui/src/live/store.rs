@@ -114,16 +114,23 @@ impl LiveStore {
             std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
                 .map_err(error)?;
         }
-        let store = Self::connect(directory, config)?;
+        let mut store = Self::connect(directory, config)?;
         store.connection.execute_batch("CREATE TABLE records (key TEXT PRIMARY KEY, source TEXT NOT NULL, revision TEXT NOT NULL, payload TEXT NOT NULL); CREATE TABLE baseline (source TEXT PRIMARY KEY, revision TEXT NOT NULL);").map_err(error)?;
-        for (path, revision) in baseline {
-            store
-                .connection
-                .execute(
-                    "INSERT INTO baseline VALUES (?1, ?2)",
-                    params![serde_json::to_string(&path).map_err(error)?, revision],
-                )
-                .map_err(error)?;
+        if !baseline.is_empty() {
+            let tx = store.connection.transaction().map_err(error)?;
+            {
+                let mut stmt = tx
+                    .prepare("INSERT INTO baseline VALUES (?1, ?2)")
+                    .map_err(error)?;
+                for (path, revision) in baseline {
+                    stmt.execute(params![
+                        serde_json::to_string(&path).map_err(error)?,
+                        revision
+                    ])
+                    .map_err(error)?;
+                }
+            }
+            tx.commit().map_err(error)?;
         }
         publish(
             &store.directory.join("session.json"),
@@ -199,6 +206,24 @@ impl LiveStore {
             .query_map([], |row| row.get::<_, String>(0))
             .map_err(error)?
             .map(|row| serde_json::from_str(&row.map_err(error)?).map_err(error))
+            .collect()
+    }
+    /// Read committed records strictly after `after_rowid` in ledger order.
+    /// Passing `0` replays the full ledger for recovery.
+    pub fn records_after(&self, after_rowid: i64) -> Result<Vec<(i64, LiveRecord)>, String> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT rowid, payload FROM records WHERE rowid > ?1 ORDER BY rowid")
+            .map_err(error)?;
+        statement
+            .query_map([after_rowid], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(error)?
+            .map(|row| {
+                let (rowid, payload) = row.map_err(error)?;
+                Ok((rowid, serde_json::from_str(&payload).map_err(error)?))
+            })
             .collect()
     }
     pub fn latest(&self) -> Result<BTreeMap<PathBuf, String>, String> {

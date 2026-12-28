@@ -54,7 +54,7 @@ Reproduce from the repository root:
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-pack --locked --version 0.15.0
+cargo install wasm-pack --locked --version 0.15.2
 npm --prefix js-rexafs ci
 npm --prefix js-rexafs run build
 npm --prefix js-rexafs test

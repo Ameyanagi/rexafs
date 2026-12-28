@@ -35,7 +35,8 @@ impl<'de> Deserialize<'de> for Checkpoint {
         let raw = Box::<serde_json::value::RawValue>::deserialize(deserializer)?;
         #[derive(Deserialize)]
         struct Tag {
-            evolution: Option<Box<serde_json::value::RawValue>>,
+            // Detect the wrapper without allocating another copy of the population.
+            evolution: Option<serde::de::IgnoredAny>,
         }
         let tag: Tag = serde_json::from_str(raw.get()).map_err(D::Error::custom)?;
         if tag.evolution.is_some() {
@@ -53,15 +54,6 @@ impl<'de> Deserialize<'de> for Checkpoint {
                 .map(Self::Rmc)
                 .map_err(D::Error::custom)
         }
-    }
-}
-impl Checkpoint {
-    pub fn numerical_value(&self) -> Result<serde_json::Value, String> {
-        match self {
-            Self::Rmc(cp) => serde_json::to_value(cp),
-            Self::Evolution { evolution } => serde_json::to_value(evolution),
-        }
-        .map_err(|e| e.to_string())
     }
 }
 #[cfg(feature = "refeff-runner")]
@@ -97,11 +89,13 @@ impl Session {
         })
     }
     pub fn resume(
-        saved: &SavedRun,
+        saved: SavedRun,
         calculator: &mut PreparedRefeffCalculator,
     ) -> Result<Self, RmcError> {
-        Ok(match &saved.checkpoint {
-            Checkpoint::Rmc(cp) => Self::Rmc(RmcSession::resume(cp.clone(), calculator)?),
+        // A live session needs mutable state. Move a uniquely owned snapshot
+        // and copy only when another owner retains the recovery checkpoint.
+        Ok(match Arc::unwrap_or_clone(saved.checkpoint) {
+            Checkpoint::Rmc(cp) => Self::Rmc(RmcSession::resume(cp, calculator)?),
             Checkpoint::Evolution { evolution } => {
                 let baseline =
                     RmcSession::new(&saved.request.problem, &saved.request.settings, calculator)?;
@@ -111,8 +105,8 @@ impl Session {
                     ));
                 }
                 Self::Evolution {
-                    session: EvolutionSession::resume(evolution.clone(), calculator)?,
-                    initial: saved.progress.initial.clone(),
+                    session: EvolutionSession::resume(evolution, calculator)?,
+                    initial: saved.progress.initial,
                 }
             }
         })

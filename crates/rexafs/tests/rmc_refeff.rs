@@ -299,6 +299,26 @@ fn electronic_reuse_preserves_distinct_sites_paths_and_changed_geometries() {
     for i in (0..requests.len()).rev() {
         assert_eq!(cold.calculate_request(requests[i]).unwrap(), after[i]);
     }
+    // Independent requests can also share equivalent paths within a site.
+    // Both schedules still have to account for every directed contribution.
+    assert!(shared.stats().exact_paths < cold.stats().exact_paths);
+    let active: u64 = after.iter().map(|s| s.paths.len() as u64).sum();
+    for stats in [shared.stats(), cold.stats()] {
+        assert_eq!(stats.exact_paths + stats.reused_active_paths, active);
+    }
+    let shifted = [3.1, 5.1, 8.1, 12.1];
+    let mixed = [
+        request(0),
+        CalculationRequest {
+            k: &shifted,
+            ..request(3)
+        },
+    ];
+    shared.clear_cache();
+    let mixed_result = shared.calculate_batch(&mixed).unwrap();
+    for (input, output) in mixed.into_iter().zip(mixed_result) {
+        assert_eq!(output, cold.calculate_request(input).unwrap());
+    }
     let mut changed = c.clone();
     changed.atoms[4].position[0] += 0.025;
     let moved = CalculationRequest {
@@ -329,6 +349,132 @@ fn electronic_reuse_preserves_distinct_sites_paths_and_changed_geometries() {
     assert_eq!(shared.stats().electronic_preparations, 3);
     shared.cancellation_token().cancel();
     assert!(shared.calculate_request(request(3)).is_err());
+}
+
+#[test]
+fn cache_counts_shared_samples_once_within_an_absorber() {
+    let mut c = dimer();
+    for position in [[-2.5, 0., 0.], [0., 2.5, 0.], [0., -2.5, 0.]] {
+        c.atoms.push(Atom {
+            atomic_number: 29,
+            position,
+        });
+    }
+    let mut calculator = PreparedRefeffCalculator::new(
+        RefeffOptions {
+            cluster_radius: 4.,
+            path_radius: 3.,
+            max_legs: 2,
+            path_criteria: [0.; 2],
+            ..Default::default()
+        },
+        vec![c.clone()],
+        AccelerationSettings {
+            catalogue: PathCatalogueSettings {
+                radius: 3.,
+                max_legs: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let k = [3., 5., 7., 9.];
+    let short = calculator.calculate(&c, 0, Edge::K, &k[..3]).unwrap();
+    let before = calculator.stats();
+    assert!(before.reused_active_paths > 0);
+    assert_eq!(before.exact_paths + before.reused_active_paths, 4);
+    let long = calculator.calculate(&c, 0, Edge::K, &k).unwrap();
+    assert_eq!(short, long[..3]);
+    // Each additional k point needs one value for the grid, one for the
+    // ordered sum and one per distinct curve. All four paths still contribute.
+    let after = calculator.stats();
+    assert_eq!(
+        after.cached_bytes - before.cached_bytes,
+        (2 + before.exact_paths as usize) * std::mem::size_of::<f64>()
+    );
+    assert_eq!(after.minimum_cache_bytes, after.cached_bytes);
+}
+
+#[test]
+fn common_curves_survive_a_site_miss_only_on_the_matching_grid() {
+    let mut c = dimer();
+    c.atoms.extend(dimer().atoms.into_iter().map(|mut a| {
+        a.position[0] += 20.;
+        a
+    }));
+    let mut calculator = PreparedRefeffCalculator::new(
+        RefeffOptions {
+            cluster_radius: 4.,
+            path_radius: 3.,
+            max_legs: 2,
+            path_criteria: [0.; 2],
+            ..Default::default()
+        },
+        vec![c.clone()],
+        AccelerationSettings {
+            catalogue: PathCatalogueSettings {
+                radius: 3.,
+                max_legs: 2,
+                ..Default::default()
+            },
+            reuse_electronic_inputs: true,
+            workers: 2,
+            parallel_paths: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let monitor = calculator.monitor();
+    let k = [3., 5., 9.];
+    let requests = [0, 2].map(|absorber| CalculationRequest {
+        structure: 0,
+        configuration: &c,
+        absorber,
+        edge: Edge::K,
+        k: &k,
+        options: None,
+        paths: false,
+    });
+    let expected = calculator.calculate_batch(&requests).unwrap();
+    assert_eq!(calculator.stats().exact_paths, 1);
+    assert_eq!(calculator.stats().reused_active_paths, 1);
+
+    // The first site has a reusable sum. The next request uses a different
+    // input, and returning to the parent compares two different snapshots.
+    let mut trial = c.clone();
+    trial.atoms[3].position[0] += 0.025;
+    let mut mixed = requests;
+    mixed[1].configuration = &trial;
+    let moved = calculator.calculate_batch(&mixed).unwrap();
+    assert_eq!(moved[0], expected[0]);
+    assert_ne!(moved[1], expected[1]);
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+
+    // Both sites use the same curve but the payload is charged per site.
+    monitor.set_cache_bytes(calculator.stats().minimum_cache_bytes / 2);
+    calculator.clear_cache();
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+    assert_eq!(calculator.stats().cached_snapshots, 1);
+    let before = calculator.stats();
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+    assert_eq!(calculator.stats().exact_paths, before.exact_paths);
+    assert_eq!(calculator.stats().repeat_misses, before.repeat_misses + 1);
+
+    // Equal grid lengths do not imply equal samples. Compare with a cold
+    // calculation of each site after dropping all snapshots and the index.
+    let shifted = [3.1, 5.1, 9.1];
+    let inputs = requests.map(|r| CalculationRequest { k: &shifted, ..r });
+    let resampled = calculator.calculate_batch(&inputs).unwrap();
+    assert_ne!(resampled, expected);
+    assert_eq!(calculator.stats().exact_paths, before.exact_paths + 1);
+    calculator.clear_cache();
+    monitor.set_cache_bytes(0);
+    for (input, spectrum) in inputs.into_iter().zip(resampled) {
+        assert_eq!(calculator.calculate_request(input).unwrap(), spectrum);
+    }
+    assert_eq!(calculator.stats().cached_snapshots, 0);
+    assert_eq!(calculator.stats().exact_paths, before.exact_paths + 3);
 }
 
 #[test]

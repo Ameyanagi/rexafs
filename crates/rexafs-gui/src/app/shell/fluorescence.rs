@@ -34,6 +34,10 @@ pub(crate) struct FluorescenceState {
     message: String,
 }
 impl FluorescenceState {
+    /// True while a worker can still change or hold this state.
+    pub(crate) fn is_active(&self) -> bool {
+        self.busy
+    }
     pub fn close(&mut self) {
         self.open = false;
         self.invalidate();

@@ -12,7 +12,7 @@ fn invalid(e: impl std::fmt::Display) -> PyErr {
 /// gives positive eV bounds; amplitude=(low, high) gives finite f2-unit bounds.
 /// family=False selects one exact line such as Ka1; True selects a within-shell
 /// family such as Ka. This is not an over-absorption correction. Settings are copied.
-#[pyclass(name = "MbackErfc", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "MbackErfc", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyMbackErfc {
     inner: MbackErfc,
@@ -43,7 +43,7 @@ impl PyMbackErfc {
 /// into a Spectrum; normalize() invalidates its dependent background/FFT results.
 /// Invalid ranges, unsupported data, nonidentifiability and nonpositive scale/step
 /// raise ValueError. No experimental uncertainty is inferred from fit weights.
-#[pyclass(name = "MBack", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "MBack", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyMBack {
     pub inner: MBack,
@@ -112,7 +112,7 @@ impl PyMBack {
 /// objective uses balanced pre/post sample counts, not inverse measurement
 /// variances. Inspect warnings/condition and resolved ranges. No covariance or
 /// experimental confidence interval is implied. to_json retains all provenance.
-#[pyclass(name = "MbackResult", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "MbackResult", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyMbackResult {
     pub inner: MbackResult,

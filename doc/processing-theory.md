@@ -180,6 +180,16 @@ fitted scale, strict fit regions and retained reference identity. Its matched
 scattering curve `fpp` is distinct from its dimensionless `norm` and `flat`.
 Conventional polynomial normalization remains the default.
 
+In the unreleased Rust API, the
+[spectrum setters](../crates/rexafs/src/xafs/xasspectrum.rs) discard calculated
+curves and coefficients when you reuse a normalization or background method.
+The next processing call computes the receiving spectrum's results. An explicit
+polynomial edge step carries over. An automatically fitted step is estimated
+again. Older populated methods have no record of that distinction, so reusing
+one also requests a new estimate. Supply a fresh `PrePostEdge` with `edge_step`
+set to fix the jump. Resolved settings such as $E_0$ and fitting intervals
+carry over unless you request automatic selection again.
+
 ## 3. Convert energy to wave number and remove the smooth background
 
 For energies above the edge, the nonrelativistic photoelectron relation is
@@ -310,8 +320,21 @@ by sharp truncation. Window parameters are shape-dependent: `dk` describes taper
 geometry but also controls Kaiser–Bessel shape; Gaussian `dk` controls its width,
 and fractional Hanning uses fractional taper parameters. Equal `dk` does not
 make different window families equivalent. See the
-[window implementation](../crates/rexafs/src/xafs/xafsutils.rs) and
+[window implementation](../crates/rexafs/src/xafs/fourier_window.rs) and
 [Larch's window reference](https://xraypy.github.io/xraylarch/xafs_fourier.html#ftwindow-generating-fourier-transform-windows).
+
+In the unreleased implementation, a zero Kaiser–Bessel width selects a hard
+edge. Samples within the specified interval, including its endpoints, receive
+weight one. Samples outside receive zero. This rexafs convention applies to
+`dk` in Å⁻¹ and the inverse width `dr` in Å. Omit the second width or set it
+to zero as well. A hard edge can increase ringing. The default forward width
+of 1 Å⁻¹ keeps the smooth Kaiser–Bessel profile.
+
+Window indices count from the first grid coordinate. The outer ends of the
+tapers can be clipped to the available grid. If a required inner endpoint
+falls beyond the grid, move the window limits inward or reduce the width.
+For example, on a k grid spanning 0 to 12 Å⁻¹, a 4 Å⁻¹ taper centered at
+11 Å⁻¹ would have to reach 13 Å⁻¹ before the lower taper finished.
 
 `XrayFFTF` defaults to `nfft=2048` and automatic `kstep`, which uses the first
 input spacing. The usual `kstep=0.05` Å⁻¹ comes from AUTOBK's default output

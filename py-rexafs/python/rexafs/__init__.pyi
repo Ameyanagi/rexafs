@@ -514,6 +514,8 @@ class XrayFFTF:
     but makes a subsequent inverse fail with RuntimeError."""
     dk: float | None
     """Low-k window taper parameter. Default: 1.0. None also resolves to 1.0.
+    In the unreleased checkout, zero dk with KaiserBessel selects a
+    rectangular window including both limits. Omit dk2 or set it to zero.
 
     For Hanning-like windows it describes a width in inverse angstroms.
     KaiserBessel also uses this numeric value to set the Bessel-function shape,
@@ -656,6 +658,8 @@ class XrayFFTR:
     returned samples and does not change the R-space filter."""
     dr: float | None
     """Low-R window taper parameter. Default: 1.0. None also resolves to 1.0.
+    In the unreleased checkout, zero dr with KaiserBessel selects a
+    rectangular window including both limits. Omit dr2 or set it to zero.
 
     For width-based windows the unit is angstroms. KaiserBessel also uses this
     numeric value as its Bessel-function shape parameter. A wider taper smooths

@@ -6,6 +6,11 @@ use num_complex::Complex64;
 /// Comparison of noise-scaled, k-weighted residuals. Fourier transforms use the
 /// existing rexafs EXAFS conventions; these scores are numerical objectives,
 /// not likelihoods with independent transformed observations. See `doc/rmc.md`.
+///
+/// R and Q interpolate onto a zero-origin grid in Å⁻¹. With `kstep=None`,
+/// the unreleased implementation uses the mean interval of a uniform grid
+/// to avoid cancellation at a nonzero origin. Irregular grids retain the
+/// first measured interval unless the caller supplies an explicit spacing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub enum Objective {
     /// Mean squared residual on the measured k grid (default).
@@ -68,7 +73,21 @@ impl Objective {
             Self::R(t) | Self::Q(t) => {
                 crate::xafs::fitting::transform::validate_transform(t)
                     .map_err(|e| RmcError::Invalid(e.to_string()))?;
-                let step = t.kstep.unwrap_or(k[1] - k[0]);
+                // Measure roundoff in fractions of one sample. Subtracting
+                // two nearby k values can move the end of a long grid just
+                // below an integer index and shorten the Fourier taper.
+                const GRID_TOLERANCE: f64 = 1e-9;
+                let last = k[k.len() - 1];
+                let step = t.kstep.unwrap_or_else(|| {
+                    let mean = (last - k[0]) / (k.len() - 1) as f64;
+                    if k.windows(2)
+                        .all(|w| (w[1] - w[0] - mean).abs() <= GRID_TOLERANCE * mean)
+                    {
+                        mean
+                    } else {
+                        k[1] - k[0]
+                    }
+                });
                 require(
                     [t.kmin, t.kmax, t.dk, t.rmin, t.rmax, t.dr, step]
                         .iter()
@@ -79,7 +98,7 @@ impl Objective {
                         && t.dr >= 0.
                         && step > 0.
                         && t.kmin >= k[0]
-                        && t.kmax <= k[k.len() - 1]
+                        && t.kmax <= last
                         && t.rmin >= 0.
                         && t.rmax <= 10.
                         && t.rmax < std::f64::consts::PI / (2. * step)
@@ -87,23 +106,25 @@ impl Objective {
                         && t.nfft.is_power_of_two(),
                     "invalid Fourier support, window, FFT size or sampling",
                 )?;
-                let extent = k[k.len() - 1] / step;
+                let extent = last / step;
                 require(
                     extent.is_finite() && extent < (t.nfft / 2) as f64,
                     "Fourier grid exceeds nfft/2",
                 )?;
-                let count = extent.floor() as usize + 1;
+                let count = (extent + GRID_TOLERANCE).floor() as usize + 1;
                 require(
                     count >= 2 && count <= t.nfft / 2,
                     "Fourier k grid needs 2..=nfft/2 points; increase nfft or kstep",
                 )?;
                 let grid = DVector::from_iterator(count, (0..count).map(|i| i as f64 * step));
+                let tolerance = GRID_TOLERANCE * step;
                 let mapping = grid
                     .iter()
                     .map(|&x| {
-                        if x < k[0] || x > k[k.len() - 1] {
+                        if x < k[0] - tolerance || x > last + tolerance {
                             None
                         } else {
+                            let x = x.clamp(k[0], last);
                             let h = k.partition_point(|&v| v < x).clamp(1, k.len() - 1);
                             Some((h - 1, (x - k[h - 1]) / (k[h] - k[h - 1])))
                         }

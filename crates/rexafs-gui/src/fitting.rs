@@ -729,19 +729,109 @@ pub(crate) fn run_spectrum_fit(
     vars: &[FitVarSpec],
     ranges: &FitRanges,
 ) -> Result<FeffFitResult, String> {
+    let (k, chi) = fit_data(spectrum, ranges)?;
+    PreparedFit::new(paths, vars)?.run_fit(k, chi, ranges)
+}
+
+fn fit_data(
+    spectrum: &XASSpectrum,
+    ranges: &FitRanges,
+) -> Result<(DVector<f64>, DVector<f64>), String> {
     let rbkg = spectrum_rbkg(spectrum).ok_or("Prepare the spectrum with AUTOBK before fitting.")?;
     ranges.validate_background(rbkg)?;
     let k = spectrum.k().ok_or("Spectrum has no k grid.")?;
     let chi = spectrum.chi().ok_or("Spectrum has no χ(k).")?;
-    run_fit(
+    Ok((
         DVector::from_column_slice(k),
         DVector::from_column_slice(chi),
-        paths,
-        vars,
-        ranges,
-    )
+    ))
 }
 
+/// Immutable starting model. Each fit receives a fresh copy of the builder
+/// so the solver cannot carry fitted values from one frame to the next.
+#[derive(Clone)]
+pub(crate) struct PreparedFit {
+    fit: FeffFit,
+    paths: Vec<FeffPathModel>,
+    pub geometry: Vec<PathGeometry>,
+}
+
+impl PreparedFit {
+    pub fn new(paths: &[FitPathSpec], vars: &[FitVarSpec]) -> Result<Self, String> {
+        let mut fit = FeffFit::new();
+        let mut geometry = Vec::new();
+        let mut models = Vec::new();
+        for p in paths.iter().filter(|p| p.enabled) {
+            let model = path_model(p)?;
+            geometry.push(PathGeometry::from(&model));
+            models.push(model);
+        }
+        if geometry.is_empty() {
+            return Err("no enabled paths".into());
+        }
+        for v in vars {
+            fit = match &v.expr {
+                Some(expr) => fit.var_expr(&v.name, expr),
+                None if v.vary => fit.set_init(&v.name, v.value),
+                None => fit.fix(&v.name, v.value),
+            };
+            if v.expr.is_none() && (v.min.is_some() || v.max.is_some()) {
+                let min = v.min.unwrap_or(f64::NEG_INFINITY);
+                let max = v.max.unwrap_or(f64::INFINITY);
+                if min > max {
+                    return Err(format!(
+                        "invalid bounds for '{}': min {min} exceeds max {max}",
+                        v.name
+                    ));
+                }
+                fit = fit.set_bounds(&v.name, min, max);
+            }
+        }
+        Ok(Self {
+            fit,
+            paths: models,
+            geometry,
+        })
+    }
+
+    pub fn run(&self, spectrum: &XASSpectrum, ranges: &FitRanges) -> Result<FeffFitResult, String> {
+        let (k, chi) = fit_data(spectrum, ranges)?;
+        self.clone().run_fit(k, chi, ranges)
+    }
+
+    fn run_fit(
+        self,
+        k: DVector<f64>,
+        chi: DVector<f64>,
+        ranges: &FitRanges,
+    ) -> Result<FeffFitResult, String> {
+        if !ranges.valid() {
+            return Err("Set finite, nonnegative fit ranges and window parameters.".into());
+        }
+        let mut dataset = FeffFitDataset {
+            k,
+            chi,
+            paths: self.paths,
+            transform: ranges.transform(),
+            ..Default::default()
+        };
+        if ranges.noise {
+            let noise = rexafs::xafs::fitting::transform::estimate_noise(
+                &dataset.k,
+                &dataset.chi,
+                &dataset.transform,
+            )
+            .map_err(|e| format!("noise estimate: {e}"))?;
+            dataset.epsilon_ks = noise.epsilon_k;
+        }
+        self.fit
+            .add_dataset(dataset)
+            .fit()
+            .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
 fn run_fit(
     k: DVector<f64>,
     chi: DVector<f64>,
@@ -749,44 +839,24 @@ fn run_fit(
     vars: &[FitVarSpec],
     ranges: &FitRanges,
 ) -> Result<FeffFitResult, String> {
-    if !ranges.valid() {
-        return Err("Set finite, nonnegative fit ranges and window parameters.".into());
-    }
-    let mut dataset = FeffFitDataset::new().data(&k, &chi);
-    dataset.transform = ranges.transform();
-    if ranges.noise {
-        let noise = rexafs::xafs::fitting::transform::estimate_noise(&k, &chi, &ranges.transform())
-            .map_err(|e| format!("noise estimate: {e}"))?;
-        dataset.epsilon_ks = noise.epsilon_k;
-    }
-    let mut any = false;
-    for p in paths.iter().filter(|p| p.enabled) {
-        dataset.paths.push(path_model(p)?);
-        any = true;
-    }
-    if !any {
-        return Err("no enabled paths".into());
-    }
-    let mut fit = FeffFit::new().add_dataset(dataset);
-    for v in vars {
-        fit = match &v.expr {
-            Some(expr) => fit.var_expr(&v.name, expr),
-            None if v.vary => fit.set_init(&v.name, v.value),
-            None => fit.fix(&v.name, v.value),
-        };
-        if v.expr.is_none() && (v.min.is_some() || v.max.is_some()) {
-            let min = v.min.unwrap_or(f64::NEG_INFINITY);
-            let max = v.max.unwrap_or(f64::INFINITY);
-            if min > max {
-                return Err(format!(
-                    "invalid bounds for '{}': min {min} exceeds max {max}",
-                    v.name
-                ));
-            }
-            fit = fit.set_bounds(&v.name, min, max);
+    PreparedFit::new(paths, vars)?.run_fit(k, chi, ranges)
+}
+
+/// Frozen path information for the fit inspector, including the atom sequence.
+#[derive(Clone)]
+pub(crate) struct PathGeometry {
+    pub meta: PathMeta,
+    pub scatterers: Option<String>,
+}
+
+impl From<&FeffPathModel> for PathGeometry {
+    fn from(model: &FeffPathModel) -> Self {
+        Self {
+            meta: PathMeta::from(model),
+            scatterers: (!model.feff.geometry_atoms.is_empty())
+                .then(|| rexafs::xafs::structure::path_label(&model.feff)),
         }
     }
-    fit.fit().map_err(|e| e.to_string())
 }
 
 /// Athena-style path metadata for the selector list.
@@ -799,11 +869,17 @@ pub struct PathMeta {
 
 pub fn path_meta(file: &std::path::Path) -> Option<PathMeta> {
     let model = feffpath(file.to_string_lossy().as_ref(), FeffFlavor::Feff85L).ok()?;
-    Some(PathMeta {
-        reff: model.feff.reff,
-        degen: model.feff.degen,
-        nleg: model.feff.nleg,
-    })
+    Some(PathMeta::from(&model))
+}
+
+impl From<&FeffPathModel> for PathMeta {
+    fn from(model: &FeffPathModel) -> Self {
+        Self {
+            reff: model.feff.reff,
+            degen: model.feff.degen,
+            nleg: model.feff.nleg,
+        }
+    }
 }
 
 /// Pair each path of a calculation whose files are missing with the new
@@ -1261,6 +1337,23 @@ mod tests {
         assert!(report.final_cost < report.initial_cost);
         assert!(result.r_factor < 1e-6, "R = {}", result.r_factor);
         assert!((result.variables.get("e0").unwrap().value - 3.2).abs() < 0.01);
+
+        let fine = DVector::from_iterator(601, (0..601).map(|i| i as f64 * 0.025));
+        let chi = path2chi(&truth, &FitVariables::new(), &fine).unwrap();
+        let ranges = FitRanges {
+            noise: true,
+            ..Default::default()
+        }
+        .resolved(Some(2.));
+        let noise =
+            rexafs::xafs::fitting::estimate_noise(&fine, &chi, &ranges.transform()).unwrap();
+        let fit = run_fit(fine, chi, &specs, &vars, &ranges).unwrap();
+        assert_eq!(fit.q[1], 0.025);
+        assert_eq!(fit.r[1], std::f64::consts::PI / (2048. * 0.025));
+        assert_eq!(fit.kweight_results[0].epsilon_k, noise.epsilon_k[0]);
+        assert!(
+            (fit.kweight_results[0].epsilon_r / noise.epsilon_r[0] - 0.5_f64.sqrt()).abs() < 1e-12
+        );
     }
 
     #[test]

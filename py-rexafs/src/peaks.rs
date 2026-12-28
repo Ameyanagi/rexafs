@@ -18,7 +18,7 @@ fn invalid(error: impl std::fmt::Display) -> PyErr {
 /// positive. Use flat(), raw_mu(), absolute() or reference(eV) explicitly.
 /// No smoothing, component-count selection or chemical assignment is performed.
 /// Inspect termination and warnings; covariance is conditional on this model.
-#[pyclass(name = "PeakFit", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "PeakFit", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyPeakFit {
     pub inner: PeakFit,
@@ -250,12 +250,7 @@ impl PyPeakFit {
 }
 
 /// One batch outcome in input order (since 0.2.10); exactly one of result/error is present.
-#[pyclass(
-    name = "PeakFitOutcome",
-    module = "rexafs",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "PeakFitOutcome", module = "rexafs", frozen)]
 pub struct PyPeakOutcome {
     /// Zero-based input index, retained even on failure.
     #[pyo3(get)]
@@ -272,7 +267,7 @@ pub struct PyPeakOutcome {
 /// alter the fit. Energy/centers are absolute eV; model parameter values retain the
 /// selected coordinate origin. Inspect termination and uncertainty_unavailable;
 /// local standard errors are conditional, not model-selection confidence intervals.
-#[pyclass(name = "PeakFitResult", module = "rexafs", frozen, skip_from_py_object)]
+#[pyclass(name = "PeakFitResult", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyPeakFitResult {
     pub inner: PeakFitResult,
@@ -442,12 +437,7 @@ impl PyPeakFitResult {
 
 /// One peak/step/baseline contribution with an independent NumPy curve copy (since 0.2.10).
 /// Centers and FWHM use absolute eV and eV respectively; areas use signal units times eV.
-#[pyclass(
-    name = "PeakContribution",
-    module = "rexafs",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "PeakContribution", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyPeakContribution {
     inner: PeakContribution,

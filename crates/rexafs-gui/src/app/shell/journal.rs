@@ -10,6 +10,7 @@ use crate::app::{ParamKey, StudioApp};
 use crate::group_identity::{GroupId, GroupRegistry, GroupState};
 use crate::params::{DerivedSpectrum, PipelineParams, Quantity};
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 /// Inverse of a recorded change.
 #[allow(clippy::large_enum_variant)]
@@ -157,7 +158,21 @@ impl RemovalSnapshot {
         state: &mut GroupState,
     ) {
         for (index, group) in &self.derived {
-            derived.insert((*index).min(derived.len()), group.clone());
+            // A durable identity names one group. If a newer revision was
+            // published while this one was removed, keep the newer data under
+            // the removed group's number and processing settings.
+            let mut group = group.clone();
+            if group.group_id.is_some()
+                && let Some(newer) = derived.iter().position(|d| d.group_id == group.group_id)
+            {
+                let newer = derived.remove(newer);
+                group = DerivedSpectrum {
+                    id: group.id,
+                    params: group.params,
+                    ..newer
+                };
+            }
+            derived.insert((*index).min(derived.len()), group);
         }
         state.excluded.retain(|id| !self.ids.contains(id));
         state.labels.extend(self.state.labels.clone());
@@ -175,6 +190,21 @@ impl RemovalSnapshot {
 }
 
 impl UndoOp {
+    /// Keep a removed group's data current without changing how it was processed.
+    fn update_removed(&mut self, newer: &DerivedSpectrum) {
+        if let Self::GroupRemove { snapshot, .. } = self {
+            for (_, group) in &mut snapshot.derived {
+                if group.group_id == newer.group_id && group.source != newer.source {
+                    *group = DerivedSpectrum {
+                        id: group.id,
+                        params: group.params.take(),
+                        ..newer.clone()
+                    };
+                }
+            }
+        }
+    }
+
     fn apply_metadata(&self, state: &mut crate::group_identity::GroupState, forward: bool) {
         fn set<T: Clone>(
             map: &mut std::collections::BTreeMap<GroupId, T>,
@@ -247,9 +277,14 @@ pub struct JournalState {
     pub redo: Vec<UndoOp>,
     pub open: bool,
     pub(crate) receipt_revision: u64,
+    /// Time of the last parameter edit while it is still the newest event.
+    /// Only a further edit in the same interaction may merge into its entry.
+    last_edit: Option<Instant>,
 }
 
 const JOURNAL_CAPACITY: usize = 500;
+/// Stepper clicks further apart than this are separate edits.
+const EDIT_BURST: Duration = Duration::from_secs(1);
 
 impl JournalState {
     fn changed(&mut self) {
@@ -257,7 +292,34 @@ impl JournalState {
         self.receipt_revision = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The next edit starts a new entry, even for the same parameter.
+    pub(crate) fn end_interaction(&mut self) {
+        self.last_edit = None;
+    }
+
+    /// Keep a published revision of a removed group out of the project. Its
+    /// undo and redo steps receive the newer data. Returns false when the group
+    /// was not removed and should be published normally.
+    pub(crate) fn hold_removed(
+        &mut self,
+        registry: &GroupRegistry,
+        newer: &DerivedSpectrum,
+    ) -> bool {
+        if !newer
+            .group_id
+            .as_ref()
+            .is_some_and(|id| registry.is_excluded(id))
+        {
+            return false;
+        }
+        for op in self.undo.iter_mut().chain(&mut self.redo) {
+            op.update_removed(newer);
+        }
+        true
+    }
+
     pub(crate) fn take_history(&mut self, redo: bool) -> Option<UndoOp> {
+        self.end_interaction();
         let op = if redo {
             self.redo.pop()
         } else {
@@ -294,6 +356,7 @@ impl JournalState {
     /// Append a journal line, optionally with its inverse.
     pub(crate) fn record(&mut self, text: impl Into<String>, op: Option<UndoOp>) {
         self.changed();
+        self.end_interaction();
         let text = text.into();
         self.entries.push(JournalEntry { text });
         if self.entries.len() > JOURNAL_CAPACITY {
@@ -305,8 +368,9 @@ impl JournalState {
         }
     }
 
-    /// Record a parameter edit. Consecutive edits of the same parameter on
-    /// the same target (a drag, a stepper burst) collapse into one step.
+    /// Record a parameter edit. Adjacent edits of the same parameter on the
+    /// same target within one interaction (a drag, a stepper burst) collapse
+    /// into one step. Fits, imports, undo and redo in between keep them apart.
     pub(crate) fn record_param_edit(
         &mut self,
         target: Option<GroupId>,
@@ -318,12 +382,14 @@ impl JournalState {
         if before == after {
             return;
         }
-        if let Some(UndoOp::Param {
-            target: t,
-            key: k,
-            after: a,
-            ..
-        }) = self.undo.last_mut()
+        let continues = self.last_edit.is_some();
+        if continues
+            && let Some(UndoOp::Param {
+                target: t,
+                key: k,
+                after: a,
+                ..
+            }) = self.undo.last_mut()
             && *t == target
             && key.is_some()
             && *k == key
@@ -334,6 +400,7 @@ impl JournalState {
             }
             self.redo.clear();
             self.changed();
+            self.last_edit = Some(Instant::now());
             return;
         }
         self.record(
@@ -345,6 +412,7 @@ impl JournalState {
                 after,
             }),
         );
+        self.last_edit = Some(Instant::now());
     }
 }
 
@@ -364,6 +432,15 @@ impl StudioApp {
         let id = target.and_then(|ix| self.group_id(ix));
         if target.is_some() && id.is_none() {
             return;
+        }
+        // A held drag may pause for any time; its release ends the interaction.
+        if self.handles.dragging.is_none()
+            && self
+                .journal
+                .last_edit
+                .is_some_and(|at| at.elapsed() > EDIT_BURST)
+        {
+            self.journal.end_interaction();
         }
         self.journal.record_param_edit(id, key, before, after, text);
     }
@@ -474,9 +551,10 @@ impl StudioApp {
             self.invalidate_index_bindings(crate::app::IndexChange::DerivedOnly);
         } else {
             self.generation += 1;
-            self.compare_gen += 1;
+            self.comparison.reset();
+            self.composer_gen += 1;
+            self.composer_running = false;
             self.load_running = false;
-            self.compare_running = false;
         }
         let interrupted = crate::app::CatalogBindings {
             generations: [
@@ -586,7 +664,6 @@ impl StudioApp {
             self.import_preview = None;
         }
         self.group_state.current = self.current_group_index().and_then(|g| self.group_id(g));
-        self.ensure_compare_loaded(cx);
         self.invalidate_explore_plots(cx);
         self.sync_param_fields(cx);
         if self.workspace == crate::app::Workspace::Operando {
@@ -691,6 +768,7 @@ impl StudioApp {
         self.journal.entries.push(JournalEntry {
             text: "undo".into(),
         });
+        self.check_unsaved(cx);
         self.status = "undone".into();
         cx.notify();
     }
@@ -753,6 +831,7 @@ impl StudioApp {
         self.journal.entries.push(JournalEntry {
             text: "redo".into(),
         });
+        self.check_unsaved(cx);
         self.status = "redone".into();
         cx.notify();
     }
@@ -1602,5 +1681,170 @@ mod tests {
             journal.record_param_edit(target.clone(), None, after, before, "New mapping".into());
             assert!(journal.redo.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    fn texts(journal: &JournalState) -> Vec<&str> {
+        journal.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    fn rbkg(value: f64) -> PipelineParams {
+        PipelineParams {
+            rbkg: Some(value),
+            ..Default::default()
+        }
+    }
+
+    fn edit(journal: &mut JournalState, target: Option<&GroupId>, before: f64, after: f64) {
+        journal.record_param_edit(
+            target.cloned(),
+            Some(ParamKey::Rbkg),
+            rbkg(before),
+            rbkg(after),
+            format!("rbkg {after}"),
+        );
+    }
+
+    #[test]
+    fn edits_merge_only_within_one_interaction() {
+        let mut journal = JournalState::default();
+        edit(&mut journal, None, 1.0, 1.1);
+        edit(&mut journal, None, 1.1, 1.2);
+        assert_eq!(texts(&journal), ["rbkg 1.2"]);
+        // A fit has no inverse but still separates the edits around it.
+        journal.record("fit", None);
+        edit(&mut journal, None, 1.2, 1.3);
+        assert_eq!(texts(&journal), ["rbkg 1.2", "fit", "rbkg 1.3"]);
+        // Releasing a handle starts a new step for the same parameter.
+        journal.end_interaction();
+        edit(&mut journal, None, 1.3, 1.4);
+        assert_eq!(journal.undo.len(), 3);
+        // Undo and redo leave the same operation on top of the stack.
+        let op = journal.take_history(false).unwrap();
+        journal.redo.push(op);
+        let op = journal.take_history(true).unwrap();
+        journal.undo.push(op);
+        edit(&mut journal, None, 1.4, 1.5);
+        assert_eq!(journal.undo.len(), 4);
+        // So does an edit of another target.
+        let id = GroupId::new_result();
+        edit(&mut journal, Some(&id), 1.0, 2.0);
+        edit(&mut journal, None, 1.5, 1.6);
+        assert_eq!(journal.undo.len(), 6);
+    }
+
+    #[test]
+    fn a_continuous_drag_undoes_in_one_step() {
+        let mut journal = JournalState::default();
+        for step in 0..50 {
+            let value = 1. + f64::from(step) / 100.;
+            edit(&mut journal, None, value, value + 0.01);
+        }
+        assert_eq!(texts(&journal), ["rbkg 1.5"]);
+        let (_, before) = journal.undo[0].param_snapshot(false).unwrap();
+        assert_eq!(before.rbkg, Some(1.));
+    }
+
+    fn average(id: &GroupId, number: u64, revision: &str) -> DerivedSpectrum {
+        DerivedSpectrum {
+            id: number,
+            group_id: Some(id.clone()),
+            label: "Live average".into(),
+            source: Some(format!("/data/{revision}.csv").into()),
+            ..Default::default()
+        }
+    }
+
+    fn remove(
+        id: &GroupId,
+        registry: &GroupRegistry,
+        derived: &mut Vec<DerivedSpectrum>,
+        state: &mut GroupState,
+    ) -> UndoOp {
+        UndoOp::GroupRemove {
+            snapshot: RemovalSnapshot::take(
+                BTreeSet::from([id.clone()]),
+                registry,
+                derived,
+                state,
+                crate::app::group_rows::InteractionIds::capture([None; 3], |_| None),
+            ),
+            restore_on_redo: false,
+        }
+    }
+
+    fn save_and_reopen(derived: Vec<DerivedSpectrum>) -> crate::project::ProjectFile {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("live.rxs");
+        let project = crate::project::ProjectFile {
+            derived,
+            ..Default::default()
+        };
+        crate::project::save_with_storage(&path, &project, crate::project::DataStorage::Paths)
+            .unwrap();
+        crate::project::load_with_cache_root(&path, || Ok(folder.path().join("cache"))).unwrap()
+    }
+
+    #[test]
+    fn removed_live_average_returns_once_with_newest_data_and_original_settings() {
+        let registry = GroupRegistry::default();
+        let mut state = GroupState::default();
+        let mut journal = JournalState::default();
+        let id = GroupId::new_result();
+        let other = GroupId::new_result();
+        let mut removed = average(&id, 1, "revision-1");
+        removed.params = Some(rbkg(1.7));
+        let mut derived = vec![removed, average(&other, 2, "other-1")];
+        registry.replace_derived(&derived);
+        let op = remove(&id, &registry, &mut derived, &mut state);
+        journal.record("remove", Some(op));
+
+        // Two more scans arrive; the average stays removed.
+        for revision in ["revision-2", "revision-3"] {
+            assert!(journal.hold_removed(&registry, &average(&id, 0, revision)));
+        }
+        assert!(!journal.hold_removed(&registry, &average(&other, 0, "other-2")));
+        assert_eq!(derived.len(), 1);
+
+        let Some(UndoOp::GroupRemove { snapshot, .. }) = journal.take_history(false) else {
+            panic!("removal must be undoable");
+        };
+        snapshot.restore(&registry, &mut derived, &mut state);
+        assert!(!registry.is_excluded(&id));
+        assert!(!journal.hold_removed(&registry, &average(&id, 0, "revision-4")));
+        let reopened = save_and_reopen(derived);
+        assert_eq!(reopened.derived.len(), 2);
+        let group = &reopened.derived[0];
+        assert_eq!((group.id, group.group_id.as_ref()), (1, Some(&id)));
+        assert!(group.source.as_ref().unwrap().ends_with("revision-3.csv"));
+        assert_eq!(group.params.as_ref().unwrap().rbkg, Some(1.7));
+    }
+
+    #[test]
+    fn restoring_over_a_published_replacement_keeps_one_identity() {
+        let registry = GroupRegistry::default();
+        let mut state = GroupState::default();
+        let id = GroupId::new_result();
+        let mut original = average(&id, 1, "revision-1");
+        original.params = Some(rbkg(1.7));
+        let mut derived = vec![original];
+        registry.replace_derived(&derived);
+        let UndoOp::GroupRemove { snapshot, .. } = remove(&id, &registry, &mut derived, &mut state)
+        else {
+            unreachable!()
+        };
+        derived.push(average(&id, 2, "revision-2"));
+        registry.replace_derived(&derived);
+        snapshot.restore(&registry, &mut derived, &mut state);
+        let reopened = save_and_reopen(derived);
+        assert_eq!(reopened.derived.len(), 1);
+        let group = &reopened.derived[0];
+        assert_eq!(group.id, 1);
+        assert!(group.source.as_ref().unwrap().ends_with("revision-2.csv"));
+        assert_eq!(group.params.as_ref().unwrap().rbkg, Some(1.7));
     }
 }

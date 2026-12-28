@@ -460,7 +460,6 @@ impl StudioApp {
         self.param_menu = None;
         self.param_context_menu = None;
         self.sync_param_fields(cx);
-        self.ensure_compare_loaded(cx);
         self.schedule_recompute(cx);
         self.invalidate_explore_plots(cx);
         cx.notify();

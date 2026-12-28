@@ -41,31 +41,31 @@ approx = "0.5.1"
 data_reader = "0.5.0"
 errorfunctions = "0.2.0"
 ndarray = { version = "0.17.2", features = ["approx", "serde"] }
-itertools = "0.15.0"
-lazy_static = "1.5.0"
-apex-solver = { version = "1.4.0", default-features = false }
+itertools = "0.16.0"
+lazy_static = "1.5.1"
+apex-solver = { version = "1.7.0", default-features = false }
 levenberg-marquardt = "0.15.0"
 # Latest compatible line for levenberg-marquardt 0.15's public matrix types.
 nalgebra = { version = "0.34.2", features = ["serde-serialize"] }
-# apex-solver 1.5 still exposes nalgebra 0.33 at its solver boundary.
-nalgebra-apex = { package = "nalgebra", version = "0.33.3" }
+# apex-solver 1.7 exposes nalgebra 0.35 at its solver boundary.
+nalgebra-apex = { package = "nalgebra", version = "0.35.0" }
 num-complex = { version = "0.4.6", features = ["serde"] }
 polyfit-rs = "0.2.2"
 rayon = "1.12.0"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 bson = { version = "3.1.0", features = ["serde"] }
 version = "3.0.0"
-flate2 = "1.1.10"
-pest = "2.9.1"
-pest_derive = "2.9.1"
-thiserror = "2.0.20"
+flate2 = "1.1.11"
+pest = "2.9.7"
+pest_derive = "2.9.7"
+thiserror = "2.0.24"
 ruviz = { version = "0.15.2", default-features = false }
-# GUI stack. `gpui = "0.2.2"` (latest on crates.io) is redirected by the
+# GUI stack. `gpui = "0.2.2"` is redirected by the
 # [patch.crates-io] below to the git-pinned gpui (zed rev 3060e417...) that
 # gpui_platform also resolves to, so the whole workspace shares exactly one gpui.
 gpui = "0.2.2"
-# 0.14.2 keeps plot menus above host overlays and exposes their open state.
+# 0.16 requires GPUI 0.3 and Rust 1.100.
 ruviz-gpui = { version = "0.15.2", features = ["gpu", "3d"] }
 refeff = { version = "0.4.0", default-features = false, features = ["exafs"] }
 feff10 = { version = "0.2.4", features = ["prebuilt"] }
@@ -73,6 +73,10 @@ feff10 = { version = "0.2.4", features = ["prebuilt"] }
 rexafs = { version = "0.2.17", path = "crates/rexafs" }
 
 [patch.crates-io]
+# The vendored parser uses quick-xml 0.43. See vendor/citationberg/SECURITY-PROVENANCE.md.
+citationberg = { path = "vendor/citationberg" }
+# D-Bus header compatibility for the 5.x Linux stack. See vendor/zbus/SECURITY-PROVENANCE.md.
+zbus = { path = "vendor/zbus" }
 gpui = { git = "https://github.com/zed-industries/zed", rev = "3060e4170ea5ef0e6886b9ac1853aaead9ddd59f" }
 
 # Keep the Apache-licensed sum_tree on the same GPUI revision, replacing its

@@ -1,5 +1,5 @@
 //! Archived physical path values and first-order covariance propagation.
-use crate::fitting::FitPathSpec;
+use crate::fitting::{FitPathSpec, PathGeometry};
 use rexafs::xafs::fitting::{
     FeffFitResult, FeffFlavor, FitVariables, FittingError, expression::eval_expression_with,
     feffpath,
@@ -168,13 +168,22 @@ fn optional(
 }
 
 pub(crate) fn snapshot(paths: &[FitPathSpec], result: &FeffFitResult) -> Vec<PathFitDetails> {
+    snapshot_with_geometry(
+        paths.iter().filter(|p| p.enabled).map(|p| {
+            let model = feffpath(&p.file.to_string_lossy(), FeffFlavor::Feff85L).ok();
+            (p, model.as_ref().map(PathGeometry::from))
+        }),
+        result,
+    )
+}
+
+pub(crate) fn snapshot_with_geometry<'a>(
+    paths: impl Iterator<Item = (&'a FitPathSpec, Option<PathGeometry>)>,
+    result: &FeffFitResult,
+) -> Vec<PathFitDetails> {
     paths
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| {
-            let feff = feffpath(&p.file.to_string_lossy(), FeffFlavor::Feff85L)
-                .ok()
-                .map(|p| p.feff);
+        .map(|(p, geometry)| {
+            let feff = geometry.as_ref().map(|g| g.meta);
             let reff = feff.as_ref().map(|f| f.reff);
             let degen = feff.as_ref().map(|f| f.degen);
             let deltar = estimate(&p.deltar, reff, degen, result);
@@ -185,10 +194,7 @@ pub(crate) fn snapshot(paths: &[FitPathSpec], result: &FeffFitResult) -> Vec<Pat
             PathFitDetails {
                 file: p.file.clone(),
                 label: p.label.clone(),
-                scatterers: feff
-                    .as_ref()
-                    .filter(|f| !f.geometry_atoms.is_empty())
-                    .map(rexafs::xafs::structure::path_label),
+                scatterers: geometry.and_then(|g| g.scatterers),
                 reff,
                 nleg: feff.as_ref().map(|f| f.nleg),
                 degeneracy: degen,

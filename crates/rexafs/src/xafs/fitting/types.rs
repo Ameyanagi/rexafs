@@ -796,13 +796,15 @@ pub struct FeffFitTransform {
     pub window: FTWindow,
     /// FFT length; default 2048, minimum 16. Use at least the input sample count.
     pub nfft: usize,
-    /// k spacing in Å⁻¹; default Some(0.05). `None` infers transform spacing
-    /// from the first two k samples, but noise conversion still assumes 0.05.
-    /// Set it explicitly when using a different grid to keep scaling consistent.
+    /// Uniform k spacing in Å⁻¹. The unreleased default, `None`, infers each
+    /// dataset's spacing for Fourier coordinates, masks and noise scaling.
+    /// An explicit value must agree with the prepared grid within one part
+    /// per million. The fit never resamples the data.
     pub kstep: Option<f64>,
     /// Lower R bound in Å; default 1.0.
     pub rmin: f64,
-    /// Upper R bound in Å; default 3.0 and must exceed rmin.
+    /// Upper R bound in Å. The default is 3.0. It must exceed rmin and lie
+    /// within the FFT grid. All selected bins contribute, including those above 10 Å.
     pub rmax: f64,
     /// Low-R window parameter in Å for Hanning; default 0.0 (hard boundary).
     pub dr: f64,
@@ -827,7 +829,7 @@ impl Default for FeffFitTransform {
             dk2: None,
             window: FTWindow::KaiserBessel,
             nfft: 2048,
-            kstep: Some(0.05),
+            kstep: None,
             rmin: 1.0,
             rmax: 3.0,
             dr: 0.0,
@@ -859,7 +861,8 @@ impl FeffFitTransform {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FeffFitDataset {
-    /// Owned uniform k grid in Å⁻¹, conventionally starting at zero.
+    /// Owned nonnegative, uniformly increasing k grid in Å⁻¹. The first
+    /// coordinate determines the Fourier phase and may be greater than zero.
     pub k: DVector<f64>,
     /// Owned dimensionless background-subtracted χ(k), matching k in length.
     pub chi: DVector<f64>,
@@ -1261,7 +1264,10 @@ pub struct FitSolverReport {
 pub struct FeffFitResult {
     /// Absent in results saved before optimizer diagnostics were recorded.
     pub solver_report: Option<FitSolverReport>,
-    /// Fitted independent and expression-derived values, with available errors.
+    /// Fitted values, including fixed parameters and evaluated expressions.
+    /// In the unreleased implementation, an expression retains its formula and
+    /// stores its final value. Its standard error is absent because the solver
+    /// estimates covariance only for independent variables.
     pub variables: FitVariables,
     /// Ordering of varying parameters used for covariance/correlation matrix rows and columns.
     pub varying_names: Vec<String>,

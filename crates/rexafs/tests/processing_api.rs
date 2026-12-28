@@ -396,3 +396,105 @@ fn inverse_configuration_clears_cached_outputs_and_preserves_forward_results() {
     assert!(spectrum.chiq().is_none());
     assert_eq!(spectrum.chir_mag().unwrap(), forward);
 }
+
+#[test]
+fn processed_methods_never_supply_another_spectrums_arrays() {
+    let mut donor = sample();
+    donor.ifft().unwrap();
+    let mut short = Spectrum::from_arrays(&[1., 2., 3.], &[0., 1., 1.]).unwrap();
+    let mut receiver = sample();
+    *receiver.mu.as_mut().unwrap() *= 2.;
+    receiver.mu.as_mut().unwrap()[540] += 0.02;
+    let mut expected = receiver.clone();
+    expected.fft().unwrap();
+    assert_ne!(expected.chi(), donor.chi());
+    receiver.ifft().unwrap();
+
+    for target in [&mut short, &mut receiver] {
+        target
+            .set_normalization_method(donor.normalization.clone())
+            .unwrap();
+        target
+            .set_background_method(donor.background.clone())
+            .unwrap();
+        assert!(target.norm().is_none() && target.flat().is_none());
+        assert!(target.pre_edge().is_none() && target.post_edge().is_none());
+        let Some(NormalizationMethod::PrePostEdge(p)) = &target.normalization else {
+            unreachable!()
+        };
+        assert!(p.edge_step.is_none());
+        assert!(p.pre_coefficients.is_none() && p.norm_coefficients.is_none());
+        let Some(BackgroundMethod::AUTOBK(b)) = &target.background else {
+            unreachable!()
+        };
+        assert!(b.bkg.is_none() && b.chie.is_none());
+        assert!(target.k().is_none() && target.chi().is_none());
+        assert!(target.chir().is_none() && target.chiq().is_none());
+    }
+    assert!(short.fft().is_err());
+    assert!(short.chir().is_none());
+
+    receiver.fft().unwrap();
+    assert_eq!(receiver.norm(), expected.norm());
+    assert_eq!(receiver.chi(), expected.chi());
+    assert_eq!(receiver.chir_mag(), expected.chir_mag());
+}
+
+#[test]
+fn reusing_normalization_preserves_explicit_steps_and_discards_legacy_results() {
+    for step in [None, Some(2.5)] {
+        let mut donor = sample();
+        donor
+            .set_normalization_method(PrePostEdge {
+                edge_step: step,
+                ..PrePostEdge::new()
+            })
+            .unwrap()
+            .normalize()
+            .unwrap();
+        let mut snapshot = serde_json::to_value(&donor.normalization).unwrap();
+        let mut receiver = sample();
+        receiver
+            .set_normalization_method(
+                serde_json::from_value::<NormalizationMethod>(snapshot.clone()).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            receiver.normalization.as_ref().unwrap().get_edge_step(),
+            step
+        );
+        receiver.normalize().unwrap();
+        assert_eq!(receiver.norm(), donor.norm());
+
+        snapshot["PrePostEdge"]
+            .as_object_mut()
+            .unwrap()
+            .remove("edge_step_source");
+        receiver
+            .set_normalization_method(
+                serde_json::from_value::<NormalizationMethod>(snapshot).unwrap(),
+            )
+            .unwrap();
+        assert!(receiver
+            .normalization
+            .as_ref()
+            .unwrap()
+            .get_edge_step()
+            .is_none());
+        assert!(receiver.norm().is_none());
+
+        let Some(NormalizationMethod::PrePostEdge(mut settings)) = donor.normalization else {
+            unreachable!()
+        };
+        settings.edge_step = Some(4.25);
+        receiver
+            .set_normalization_method(settings)
+            .unwrap()
+            .normalize()
+            .unwrap();
+        assert_eq!(
+            receiver.normalization.as_ref().unwrap().get_edge_step(),
+            Some(4.25)
+        );
+    }
+}

@@ -35,12 +35,7 @@ pub(crate) fn mode(value: &str) -> PyResult<rexafs::AbsorptionMode> {
 /// retains original inputs, internal fit, atomic data and numerical diagnostics.
 /// This fluo_elam_v1 model is not qualified for EXAFS or finite-thickness samples.
 /// See https://xraypy.github.io/xraylarch/xafs_preedge.html#over-absorption-corrections.
-#[pyclass(
-    name = "FluorescenceCorrection",
-    module = "rexafs",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "FluorescenceCorrection", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyFluorescenceCorrection {
     pub inner: rexafs::FluorescenceCorrection,
@@ -118,12 +113,7 @@ impl PyFluorescenceCorrection {
 /// after editing or normalizing a corrected Spectrum. This record describes the
 /// calculation-time arrays; later spectrum edits never rewrite it. No experimental
 /// uncertainty is claimed. Inspect warnings and maximum_amplification before use.
-#[pyclass(
-    name = "FluorescenceCorrectionResult",
-    module = "rexafs",
-    frozen,
-    skip_from_py_object
-)]
+#[pyclass(name = "FluorescenceCorrectionResult", module = "rexafs", frozen)]
 #[derive(Clone)]
 pub struct PyFluorescenceCorrectionResult {
     pub inner: rexafs::FluorescenceCorrectionResult,

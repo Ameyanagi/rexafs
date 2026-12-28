@@ -237,8 +237,7 @@
   {
     "url": "https://github.com/xraypy/xraylarch/blob/860d8a690c81eefb0e61dee4ca3703ef4b67e93d/larch/xafs/xafsft.py#L41",
     "sources": [
-      "crates/rexafs/src/xafs/xafsutils.rs",
-      "crates/rexafs/src/xafs/xafsutils_ndarray.rs"
+      "crates/rexafs/src/xafs/fourier_window.rs"
     ]
   },
   {
@@ -424,8 +423,7 @@
   {
     "url": "https://xraypy.github.io/xraylarch/xafs_fourier.html#ftwindow-generating-fourier-transform-windows",
     "sources": [
-      "crates/rexafs/src/xafs/xafsutils.rs",
-      "crates/rexafs/src/xafs/xafsutils_ndarray.rs"
+      "crates/rexafs/src/xafs/fourier_window.rs"
     ]
   },
   {
