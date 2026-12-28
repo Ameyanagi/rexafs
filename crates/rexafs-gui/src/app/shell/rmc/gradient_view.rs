@@ -404,17 +404,15 @@ impl StudioApp {
                 );
             }
             if let Some(r) = view.residual {
-                let residual = |label, start: f64, power: Option<f64>| {
-                    describe(&t, metric(
-                        &t,
-                        label,
-                        power.map_or_else(|| "Unavailable".into(), |f| format!("{:.2}%", 100. * f)),
-                        format!("{start:.2}–{:.2} Å", r.rmax),
-                    ), "Squared complex error divided by measured power over the labeled range, before the R taper. Smaller is better.").min_w(px(145.))
-                };
-                row = row.child(residual("Fit range residual", r.rmin, r.full));
+                row = row.child(
+                    residual_metric(&t, "Fit range residual", r.rmin, r.rmax, r.full)
+                        .min_w(px(145.)),
+                );
                 if r.has_outer() {
-                    row = row.child(residual("Outer 1 Å residual", r.rmax - 1., r.outer));
+                    row = row.child(
+                        residual_metric(&t, "Outer 1 Å residual", r.rmax - 1., r.rmax, r.outer)
+                            .min_w(px(145.)),
+                    );
                 }
             }
             out = out.child(row);

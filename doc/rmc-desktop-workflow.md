@@ -181,8 +181,13 @@ magnitude plot hides. See the [copper example](validation/2026-12-28-path-gradie
 run, if any. After a fit finishes, use **Results → Gradient progress** to
 review it, even after opening its checkpoint. With multiple starts, the
 saved plot shows the selected start and any extra passes. If none improved
-the starting score it shows the first start. The live plot covers all starts. To continue, choose **Fit plots → Start RMC**.
-After Monte Carlo moves begin, use **Convergence** to follow the chain.
+the starting score it shows the first start. The live plot covers all starts.
+
+A finished gradient fit is a complete result. **Fit plots** shows the
+fit-range residual and **Run details** indicates that RMC has not started.
+The exported report separates gradient work from Monte Carlo attempts.
+For optional sampling, choose **Fit plots → Start RMC**. After moves
+begin, use **Convergence** to follow the chain.
 See the [desktop copper example](validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å).
 
 ### Inspecting the outer part of the fit

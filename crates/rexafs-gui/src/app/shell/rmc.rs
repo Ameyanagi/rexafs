@@ -455,11 +455,15 @@ impl RmcState {
     /// The returned line replaces whatever the footer showed before the run,
     /// which is often an unrelated path-fit R-factor. A worker error is set
     /// after this call, so it is not lost.
-    fn end_run(&mut self, phase: String) -> String {
+    fn end_run(&mut self, phase: String, gradient_only: bool) -> String {
         self.control = None;
         self.error = None;
         let unit = self.request.as_ref().map_or("attempts", |r| r.unit());
-        let status = run_end_status(&phase, self.live.as_ref().map(|p| p.completed), unit);
+        let status = if gradient_only {
+            "Gradient fit complete · checkpoint saved".into()
+        } else {
+            run_end_status(&phase, self.live.as_ref().map(|p| p.completed), unit)
+        };
         self.phase = RunPhase::Ended(phase);
         status
     }
@@ -973,7 +977,10 @@ impl StudioApp {
                                         app.status = "RMC optimization running".into();
                                     }
                                     if finished {
-                                        app.status = app.rmc.end_run(saved.status.clone()).into();
+                                        app.status = app
+                                            .rmc
+                                            .end_run(saved.status.clone(), saved.gradient_only())
+                                            .into();
                                         if app.fit_mode == FitMode::Rmc {
                                             app.stage_view.fit_step = FitStep::Results;
                                         }
@@ -2638,11 +2645,7 @@ impl StudioApp {
             .and_then(engine::SavedRun::incompatible_refeff)
             .map(str::to_owned);
         let showing_saved = saved.is_some();
-        let show_gradient_history = saved.is_some_and(|run| {
-            run.progress.completed == 0
-                && run.request.evolution.is_none()
-                && run.gradient_report().is_some()
-        });
+        let gradient_only = saved.is_some_and(engine::SavedRun::gradient_only);
         let can_calculate = cfg!(feature = "refeff-runner");
         let can_resume = showing_saved && can_calculate && other_version.is_none();
         if showing_saved && can_calculate {
@@ -2752,7 +2755,7 @@ impl StudioApp {
         ] {
             if i != self.rmc.plot_tab
                 && ((i == 2 && p.completed == 0)
-                    || (i == 7 && !show_gradient_history)
+                    || (i == 7 && !gradient_only)
                     || (i == 4 && !self.rmc.refining && self.rmc.project.refinement.is_none())
                     || (i == 5 && p.structural.is_none() && p.structural_error.is_none()))
             {
@@ -2929,11 +2932,15 @@ impl StudioApp {
                 .child(
                     readout(
                         "rmc-saved-state",
-                        format!(
-                            "{} · {} completed {unit}",
-                            self.rmc.phase.label(),
-                            count(p.completed)
-                        ),
+                        if gradient_only {
+                            "Gradient fit complete · RMC is optional".to_owned()
+                        } else {
+                            format!(
+                                "{} · {} completed {unit}",
+                                self.rmc.phase.label(),
+                                count(p.completed)
+                            )
+                        },
                     )
                     .flex_1()
                     .min_w(px(155.)),
@@ -2977,7 +2984,7 @@ impl StudioApp {
                     "rmc-resume-saved",
                     if complete {
                         "Continue optimization →"
-                    } else if p.completed == 0 && gradient.is_some() && !evolutionary {
+                    } else if gradient_only {
                         "Start RMC →"
                     } else if p.completed == 0 {
                         "Start optimization →"
@@ -3064,27 +3071,40 @@ impl StudioApp {
                         improvement,
                         "Not a goodness-of-fit percentage".into(),
                     ))
-                    .child(metric(
-                        &t,
-                        "Convergence",
-                        trend.into(),
-                        if evolutionary {
-                            "Generations do not use the RMC plateau diagnostic".into()
+                    .child(if gradient_only {
+                        if let Some(r) = self.rmc.range_residual {
+                            residual_metric(&t, "Fit range residual", r.rmin, r.rmax, r.full)
                         } else {
-                            match p.trend.status {
-                                ResidualTrendStatus::InsufficientHistory => format!(
-                                    "Need at least {} attempts",
-                                    count(p.trend.settings.minimum_attempts)
-                                ),
-                                ResidualTrendStatus::StillChanging => {
-                                    "Continue and monitor the trend".into()
+                            metric(
+                                &t,
+                                "Gradient fit",
+                                "Complete".into(),
+                                "See Gradient progress".into(),
+                            )
+                        }
+                    } else {
+                        metric(
+                            &t,
+                            "Convergence",
+                            trend.into(),
+                            if evolutionary {
+                                "Generations do not use the RMC plateau diagnostic".into()
+                            } else {
+                                match p.trend.status {
+                                    ResidualTrendStatus::InsufficientHistory => format!(
+                                        "Need at least {} attempts",
+                                        count(p.trend.settings.minimum_attempts)
+                                    ),
+                                    ResidualTrendStatus::StillChanging => {
+                                        "Continue and monitor the trend".into()
+                                    }
+                                    ResidualTrendStatus::ResidualPlateau => {
+                                        "Numerical plateau; inspect the fit".into()
+                                    }
                                 }
-                                ResidualTrendStatus::ResidualPlateau => {
-                                    "Numerical plateau; inspect the fit".into()
-                                }
-                            }
-                        },
-                    )),
+                            },
+                        )
+                    }),
             );
         }
         if let Some(request) = &self.rmc.request {
@@ -3242,29 +3262,34 @@ impl StudioApp {
                 .flex_col()
                 .gap_1()
                 .child(section("Optimization").mt(px(0.)))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Generations"
-                    } else {
-                        "Attempts"
-                    },
-                    format!("{} / {}", count(p.completed), count(p.limit)),
-                ))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Local moves accepted"
-                    } else {
-                        "Accepted"
-                    },
-                    format!("{acceptance:.1}% of {} attempts", count(attempts)),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Constraint rejected",
-                    count(p.constraint_rejected),
-                ))
+                .when(gradient_only, |d| {
+                    d.child(detail_row(&t, "RMC", "Not started"))
+                })
+                .when(!gradient_only, |d| {
+                    d.child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Generations"
+                        } else {
+                            "Attempts"
+                        },
+                        format!("{} / {}", count(p.completed), count(p.limit)),
+                    ))
+                    .child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Local moves accepted"
+                        } else {
+                            "Accepted"
+                        },
+                        format!("{acceptance:.1}% of {} attempts", count(attempts)),
+                    ))
+                    .child(detail_row(
+                        &t,
+                        "Constraint rejected",
+                        count(p.constraint_rejected),
+                    ))
+                })
                 .child(detail_row(
                     &t,
                     "Total active time",
@@ -3279,15 +3304,17 @@ impl StudioApp {
                     },
                     format!("{:.1} s", p.setup_seconds),
                 ))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Time per generation"
-                    } else {
-                        "Time per attempt"
-                    },
-                    sec,
-                ))
+                .when(!gradient_only, |d| {
+                    d.child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Time per generation"
+                        } else {
+                            "Time per attempt"
+                        },
+                        sec,
+                    ))
+                })
                 .child(section(if showing_saved {
                     "Exact scattering cache · last session"
                 } else {
@@ -4202,6 +4229,21 @@ fn objective_reduction(initial: f64, best: f64) -> Option<f64> {
     (initial > 0. && best >= 0.).then(|| 100. * ((initial - best) / initial))
 }
 
+fn residual_metric(
+    t: &crate::theme::Theme,
+    label: &'static str,
+    start: f64,
+    end: f64,
+    power: Option<f64>,
+) -> Control {
+    let reading = power.map_or_else(|| "Unavailable".into(), |v| format!("{:.2}%", 100. * v));
+    describe(
+        t,
+        metric(t, label, reading, format!("{start:.2}–{end:.2} Å")),
+        "Squared complex error divided by measured power over the labeled range, before the R taper. Smaller is better.",
+    )
+}
+
 fn metric(t: &crate::theme::Theme, label: &'static str, value: String, detail: String) -> Control {
     Control::new(
         div().id(label),
@@ -4760,7 +4802,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            state.end_run("Stopped".into()),
+            state.end_run("Stopped".into(), false),
             "RMC stopped before preparation finished"
         );
         assert_eq!(state.phase, RunPhase::Ended("Stopped".into()));
@@ -4768,6 +4810,10 @@ mod tests {
         assert_eq!(
             run_end_status("Stopped", Some(1_499), "attempts"),
             "RMC stopped · 1,499 completed attempts · checkpoint saved"
+        );
+        assert_eq!(
+            state.end_run("Gradient fit finished".into(), true),
+            "Gradient fit complete · checkpoint saved"
         );
     }
     #[test]

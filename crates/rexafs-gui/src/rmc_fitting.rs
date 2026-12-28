@@ -775,6 +775,14 @@ impl SavedRun {
         }
     }
 
+    /// A saved coordinate fit with no subsequent Monte Carlo attempts.
+    /// A seeded population has its own generation and diversity diagnostics.
+    pub fn gradient_only(&self) -> bool {
+        self.progress.completed == 0
+            && self.request.evolution.is_none()
+            && self.gradient_report().is_some()
+    }
+
     pub fn gradient_updates(&self) -> &[EvolutionGradientUpdate] {
         match self.checkpoint.as_ref() {
             search::Checkpoint::Rmc(_) => &[],
@@ -2269,7 +2277,15 @@ pub fn export(
     .map_err(|e| e.to_string())?;
     let p = &saved.progress;
     let unit = saved.request.unit();
-    let method = saved.request.mode().label();
+    let gradient_only = saved.gradient_only();
+    let (method, progress) = if gradient_only {
+        ("Gradient fit", "RMC has not started".to_owned())
+    } else {
+        (
+            saved.request.mode().label(),
+            format!("{} of {} {unit} completed", p.completed, p.limit),
+        )
+    };
     let seeded = saved.request.evolution.is_some() && saved.gradient_report().is_some();
     let initialization = if seeded { " with gradient seeds" } else { "" };
     let mut trace = create_csv(directory, "search-history.csv")?;
@@ -2313,7 +2329,9 @@ pub fn export(
         p.history.len()
     };
     trace.flush().map_err(|e| e.to_string())?;
-    let trend = if saved.request.evolution.is_some() {
+    let trend = if gradient_only {
+        "The gradient fit is complete. Monte Carlo sampling is optional. The RMC plateau test applies only after sampling starts.".into()
+    } else if saved.request.evolution.is_some() {
         "Inspect the population scores and diversity across generations. The single-chain RMC plateau test does not apply.".into()
     } else {
         match p.trend.status {
@@ -2324,24 +2342,27 @@ pub fn export(
             ResidualTrendStatus::ResidualPlateau => "The residual reached a numerical plateau over the retained comparison windows.".into(),
         }
     };
+    let move_counts = if gradient_only {
+        String::new()
+    } else {
+        format!(
+            "| Accepted Monte Carlo moves | {} |\n| Moves rejected by hard constraints | {} |\n",
+            p.accepted, p.constraint_rejected
+        )
+    };
     let mut report = format!(
-        "# {method} result{initialization}\n\n{} · {} · {} of {} {unit} completed\n\n\
+        "# {method} result{initialization}\n\n{} · {} · {progress}\n\n\
         | Quantity | Value |\n| --- | ---: |\n\
         | Initial objective | {:.10} |\n| Best objective | {:.10} |\n\
         | Structural penalty at the best fit | {:.10} |\n\
-        | Accepted Monte Carlo moves | {} |\n| Moves rejected by hard constraints | {} |\n\
-        | Active time, including setup | {:.3} s |\n| Setup in this session | {:.3} s |\n\n\
+        {move_counts}| Active time, including setup | {:.3} s |\n| Setup in this session | {:.3} s |\n\n\
         ## Interpreting this run\n\n{trend} A completed budget alone cannot establish convergence or a unique structure.\n\n\
         The objective combines the normalized squared residual of the real and imaginary parts in R space with the structural penalty. Lower scores indicate a closer fit under these settings. Exact ReFEFF path updates use fixed reference electronic potentials.\n",
         saved.request.source.label,
         saved.status,
-        p.completed,
-        p.limit,
         p.initial.evaluation.score,
         p.best.evaluation.score,
         p.best.penalty,
-        p.accepted,
-        p.constraint_rejected,
         p.elapsed_seconds,
         p.setup_seconds
     );
@@ -2385,7 +2406,7 @@ pub fn export(
             ));
         }
         if gradient.refinement.is_some() {
-            report.push_str("\nThe start scores and any spread describe the fits before refinement. Each pass starts from the best checked improvement, tries up to 64 proposals using the selected gradient paths and checks the candidate against the full objective. A missing trial score means no candidate reached that check. Refinement stops at the pass limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
+            report.push_str("\nThe start scores and any spread describe the fits before the extra structure passes. Each pass starts from the best checked improvement, tries up to 64 proposals using the selected gradient paths and checks the candidate against the full objective. A missing trial score means no candidate reached that check. The structure passes stop at the limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
         }
         if seeded {
             report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the initial fits.\n");
@@ -2460,7 +2481,7 @@ pub fn export(
         )
         .map_err(|e| e.to_string())?;
         report.push_str(&format!("\nThe population has {} individuals and {} elite survivors. Each nonelite child has a budget of {} local RMC attempts. The run completed {} local attempts. Structural diagnostics describe the best individual. A blank population mean indicates a historical record without that statistic.\n", settings.population, settings.elite, settings.local_steps, p.local_attempts));
-    } else {
+    } else if !gradient_only {
         report.push_str("\nIn the history, a blank trial score means no proposal score was recorded. Acceptance describes the move itself. Current and best scores include any subsequent energy update. See [convergence details](convergence.json) for window settings.\n");
     }
     if let Some(history) = &p.structural {
@@ -2788,6 +2809,11 @@ pub(crate) mod tests {
         let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
         assert!(markdown.contains(&gradient_summary(report, &saved.request)));
         assert!(markdown.contains("single scattering (two-leg limit)"));
+        assert!(loaded.gradient_only());
+        assert!(markdown.starts_with("# Gradient fit result"));
+        assert!(markdown.contains("RMC has not started"));
+        assert!(!markdown.contains("attempts completed"));
+        assert!(!markdown.contains("Too little history"));
 
         let resumed = run_to_completion(
             loaded.request.clone(),
@@ -2796,6 +2822,11 @@ pub(crate) mod tests {
         );
         assert_eq!(resumed.progress.completed, 2);
         assert_eq!(resumed.gradient_report(), Some(report));
+        assert!(!resumed.gradient_only());
+        let continued = export(directory.path(), &resumed, None, None, None).unwrap();
+        let markdown = std::fs::read_to_string(continued.join("REPORT.md")).unwrap();
+        assert!(markdown.contains("2 of 2 attempts completed"));
+        assert!(markdown.contains("Too little history"));
     }
 
     #[cfg(feature = "refeff-runner")]
