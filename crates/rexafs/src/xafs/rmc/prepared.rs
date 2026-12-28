@@ -188,6 +188,9 @@ struct ElectronicContext {
     phase: io::PhaseBinData,
     global: io::GlobalInput,
     spin: i32,
+    active_spins: usize,
+    available_spins: usize,
+    initial_l: usize,
     main_energies: usize,
     output_k: Vec<f64>,
     sampling: OutputSampling,
@@ -197,6 +200,46 @@ struct ElectronicContext {
     potentials: BTreeMap<u8, usize>,
     identity: String,
     stats: RefeffCacheStats,
+}
+
+impl ElectronicContext {
+    // ReFEFF 0.6.0 pads both magnetic axes of the transition matrix to ±4.
+    // Its driver sets ilinit to the core orbital angular momentum plus one.
+    // The terminating matrix uses only the first group of angular channels
+    // (the initial lambda prefix), whose magnetic indices m satisfy |m| ≤ ilinit.
+    // The rotation offset also bounds |m| for every channel on this path.
+    // For example, an unpolarized order-two M4 or M5 multiple-scattering path
+    // has rotations through |m| = 2 while ilinit = 3. Requesting the unused
+    // ±3 entries would index beyond the rotations. Limit only the output
+    // magnetic axes, preserving all spin, transition and scattering channels.
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-io/src/phase_bin/genfmt.rs#L562-L584
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/lambda.rs#L42-L53
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/path.rs#L98-L116
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L506-L514
+    // https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/matrices.rs#L883-L901
+    fn transition_matrices(
+        &self,
+        setup: &core::GenfmtPathSetup,
+    ) -> Result<core::GenfmtOrdinaryTransitionMatrices, RmcError> {
+        let b = self.path_plan.transition_b_matrix();
+        let rotations = setup
+            .rotations
+            .transition_rotations(setup.angles.eta_values.view(), self.global.control.ipol > 0)
+            .map_err(backend)?;
+        core::genfmt_ordinary_transition_matrices(core::GenfmtOrdinaryTransitionMatricesInput {
+            spin_selector: self.global.control.ispin,
+            active_spin_channel_count: self.active_spins,
+            available_spin_channels: self.available_spins,
+            transition_angular_momenta: ndarray::ArrayView1::from(&b.orbital_momenta[..]),
+            transition_b_matrix: b.matrix.view(),
+            transition_magnetic_offset: b.l_offset,
+            initial_l: self.initial_l,
+            magnetic_limit: self.initial_l.min(setup.rotations.rotation_magnetic_offset),
+            rotation_magnetic_offset: setup.rotations.rotation_magnetic_offset,
+            rotations,
+        })
+        .map_err(backend)
+    }
 }
 
 fn prepare_evaluator(
@@ -516,6 +559,10 @@ impl PreparedRefeffContext {
                 genfmt,
                 global,
                 spin,
+                active_spins: setup.spin_channel_count,
+                available_spins: phase.spin_count,
+                initial_l: usize::try_from(setup.header.initial_angular_momentum)
+                    .map_err(backend)?,
                 main_energies: phase.main_energy_count,
                 #[cfg(test)]
                 phase,
@@ -695,12 +742,21 @@ impl PreparedRefeffContext {
         let setup = plan
             .path_setup(path_data.positions_bohr.view())
             .map_err(backend)?;
-        let transitions = plan.transition_matrices(&setup).map_err(backend)?;
+        let transitions = self.electronic.transition_matrices(&setup)?;
+        self.evaluate_transition(&path_data, &setup, &transitions)
+    }
+
+    fn evaluate_transition(
+        &self,
+        path_data: &io::PathsDatGenfmtPath,
+        setup: &core::GenfmtPathSetup,
+        transitions: &core::GenfmtOrdinaryTransitionMatrices,
+    ) -> Result<PathScattering, RmcError> {
         let output = self
             .electronic
             .evaluator
             .evaluate(core::GenfmtOrdinaryPathInput {
-                path_setup: &setup,
+                path_setup: setup,
                 path_potential_indices: path_data.potential_indices.view(),
                 transition_matrices: transitions.matrices.view(),
                 transition_magnetic_offset: (transitions.matrices.shape()[1] - 1) / 2,
@@ -768,11 +824,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shared_curves_match_full_energy_grid_for_directed_paths() {
-        // Compare every sampled value with an independent calculation on the
-        // original driver grid, including its descending complex-energy tail.
-        let c = Configuration {
+    fn copper_cluster() -> Configuration {
+        Configuration {
             cell: None,
             atoms: [[0.; 3], [2.5, 0., 0.], [0., 2.5, 0.], [0., 0., 2.5]]
                 .map(|position| Atom {
@@ -780,7 +833,119 @@ mod tests {
                     position,
                 })
                 .to_vec(),
-        };
+        }
+    }
+
+    #[test]
+    fn compact_transition_matrices_match_refeff_centered_slice() {
+        for (edge, polarization, limit) in [
+            (Edge::K, None, 1),
+            (Edge::K, Some([1., 0., 0.]), 1),
+            (Edge::L3, None, 2),
+            (Edge::L3, Some([0.36, 0.48, 0.8]), 2),
+            (Edge::M4, None, 3),
+            (Edge::M4, Some([0.36, 0.48, 0.8]), 3),
+            (Edge::M5, None, 3),
+            (Edge::M5, Some([0.36, 0.48, 0.8]), 3),
+        ] {
+            let mut cluster = copper_cluster();
+            if limit == 3 {
+                // Probe a filled 3d core shell with a gold absorber.
+                for atom in &mut cluster.atoms {
+                    atom.atomic_number = 79;
+                }
+            }
+            let context = PreparedRefeffContext::prepare(
+                cluster,
+                0,
+                edge,
+                RefeffOptions {
+                    polarization,
+                    path_criteria: [0.; 2],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let e = &context.electronic;
+            assert_eq!(e.global.control.ipol > 0, polarization.is_some());
+            assert_eq!(e.initial_l, limit);
+            // Positions in Bohr, ending at the absorber. Exercise both a
+            // straight return path and a noncoplanar multiple-scattering path.
+            for positions in [
+                ndarray::arr2(&[[4.5, 0., 0.], [0.; 3]]),
+                ndarray::arr2(&[[4., 1., 0.], [1., 4., 0.5], [0., 1., 4.], [0.; 3]]),
+            ] {
+                let mut setup = e.path_plan.path_setup(positions.view()).unwrap();
+                let compact = e.transition_matrices(&setup).unwrap();
+                let mut output_limit = limit;
+                if limit == 3 && polarization.is_none() && positions.nrows() > 2 {
+                    // Reproduce the unmodified ReFEFF 0.6.0 failure, then ask
+                    // its rotation kernel for the wider table needed by its
+                    // full transition matrix. Keep the original path angles
+                    // and lambda indices for the independent spectral check.
+                    assert_eq!(setup.rotations.rotation_magnetic_offset, 2);
+                    let error = e.path_plan.transition_matrices(&setup).unwrap_err();
+                    assert!(error
+                        .to_string()
+                        .contains("rotation axis m1 length 5 is smaller than required 6"));
+                    output_limit = 2;
+                    assert!(setup.lambda.m_indices.iter().all(|m| m.unsigned_abs() <= 2));
+                    setup.rotations =
+                        core::genfmt_path_rotation_tables(core::GenfmtPathRotationTablesInput {
+                            beta_angles: setup.angles.beta_angles.view(),
+                            leg_count: setup.rotations.real_leg_count,
+                            lmaxp1: setup.rotations.rotations.shape()[1],
+                            mmaxp1: limit + 1,
+                            polarized_extra: None,
+                        })
+                        .unwrap();
+                }
+                let full = e.path_plan.transition_matrices(&setup).unwrap();
+                assert_eq!(compact.b_matrix_spin_indices, full.b_matrix_spin_indices);
+                let (spins, m1, k1, m2, k2) = full.matrices.dim();
+                assert_eq!((m1, m2), (9, 9));
+                let width = 2 * output_limit + 1;
+                assert_eq!(compact.matrices.dim(), (spins, width, k1, width, k2));
+                let start = (m1 - width) / 2;
+                let kept = start..start + width;
+                for ((s, i, a, j, b), expected) in full.matrices.indexed_iter() {
+                    if kept.contains(&i) && kept.contains(&j) {
+                        let actual = compact.matrices[(s, i - start, a, j - start, b)];
+                        assert_eq!(actual.re.to_bits(), expected.re.to_bits());
+                        assert_eq!(actual.im.to_bits(), expected.im.to_bits());
+                    } else if i.abs_diff(m1 / 2) > limit || j.abs_diff(m2 / 2) > limit {
+                        assert_eq!(*expected, Complex64::new(0., 0.));
+                    }
+                }
+                let mut potentials = Array1::ones(positions.nrows());
+                potentials[positions.nrows() - 1] = 0;
+                let path = io::PathsDatGenfmtPath {
+                    index: 1,
+                    degeneracy: 1.,
+                    effective_half_path_length_bohr: 0.,
+                    potential_indices: potentials,
+                    positions_bohr: positions,
+                };
+                let oracle = context.evaluate_transition(&path, &setup, &full).unwrap();
+                let actual = context.scattering_data(path).unwrap();
+                assert_eq!(oracle, actual);
+                for (expected, value) in oracle
+                    .amplitude
+                    .iter()
+                    .chain(&oracle.phase)
+                    .zip(actual.amplitude.iter().chain(&actual.phase))
+                {
+                    assert_eq!(expected.to_bits(), value.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_curves_match_full_energy_grid_for_directed_paths() {
+        // Compare every sampled value with an independent calculation on the
+        // original driver grid, including its descending complex-energy tail.
+        let c = copper_cluster();
         let mut trial = c.clone();
         trial.atoms[1].position[2] += 0.025;
         let k = [2.01, 3.7, 7.2, 10., 11.98];

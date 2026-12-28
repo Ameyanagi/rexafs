@@ -20,7 +20,8 @@ radial tables, then checks the result with the full prepared calculator.
 
 The adapter is implemented in
 [`prepared.rs`](../crates/rexafs/src/xafs/rmc/prepared.rs). It calls
-`genfmt_ordinary_path_evaluation_from_driver_setup`, the I/O handoff adapters,
+[`GenfmtOrdinaryPathEvaluator::evaluate`](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/evaluator.rs#L185-L221),
+the I/O handoff adapters,
 `remove_phase_jump`, and `terp1` from [ReFEFF](https://github.com/Ameyanagi/refeff).
 The earlier [0.4.0 integration](https://github.com/Ameyanagi/refeff/releases/tag/v0.4.0)
 replaced 0.3.0 in September 2026. Each upgrade changes the calculator identity.
@@ -47,7 +48,7 @@ Requests outside the declared displacement bound fail explicitly. Limits on
 vertices, extensions, paths and contexts prevent unbounded enumeration. The
 atom-to-path map identifies which contributions require updating after a move.
 
-The unreleased [periodic image search](../crates/rexafs/src/xafs/rmc/geometry.rs)
+The 0.2.18 [periodic image search](../crates/rexafs/src/xafs/rmc/geometry.rs)
 can skip a translation direction when the cutoff is safely below half the
 [spacing between its lattice planes](../crates/rexafs/src/xafs/structure/lattice.rs).
 After recentering the fractional separation, translating by a nonzero integer
@@ -100,7 +101,7 @@ snapshots may describe a rejected trial; changed-atom comparisons update them
 correctly on the next request. Clearing or evicting caches does not change the
 chosen model. Serializing these caches is unnecessary for exact session resume.
 
-### Reuse after a move and across absorbing sites (unreleased)
+### Reuse after a move and across absorbing sites in 0.2.18
 
 The [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs) first
 checks the topology and displacement envelope, even when a sum is available.
@@ -117,6 +118,8 @@ share a validated copy of that geometry. They can also share the list of
 moved atoms if their selected snapshots refer to the same earlier geometry.
 A worker group admits up to one new geometry or path calculation per worker.
 Sites returning a saved sum can join that group, up to 64 requests in total.
+The calling thread copies the saved sums. Only sites needing calculations
+go to the thread pool.
 This limits temporary allocations and how long cache changes wait to take
 effect. Results and cache updates still follow request order.
 
@@ -128,7 +131,7 @@ matches the electronic context and ordered potential indices in ReFEFF's
 canonical path direction. The leg lengths in bohr and all rotation angles
 in radians must agree bit for bit, including the additional rotation for
 polarized light. These are the inputs to
-[ReFEFF's ordinary path setup](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/path.rs#L67-L123).
+[ReFEFF's ordinary path setup](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/path.rs#L67-L123).
 Each directed path keeps its own index, radius test, reported half-length
 in Å and place in the sum. No distance or angle bins enter this comparison.
 
@@ -147,10 +150,10 @@ and the [paired Cu measurements](validation/2026-12-28-rmc/README.md).
 The [prepared adapter](../crates/rexafs/src/xafs/rmc/prepared.rs) uses the
 full energy contour for electronic preparation. For each subsequent path it
 keeps the increasing part of the output k grid and at least all main energy
-points needed for [path importance](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L3827-L3855).
+points needed for [path importance](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L3956-L3984).
 Later contour points cannot affect that prefix in the pinned implementation.
-ReFEFF evaluates [each energy independently](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L785-L918)
-and [unwraps phase in increasing index order](https://github.com/Ameyanagi/refeff/blob/91b23364309c3daca871b748ae45bf2426c60b8e/crates/refeff-core/src/genfmt/trace.rs#L4011-L4040).
+ReFEFF evaluates [each energy independently](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L850-L973)
+and [unwraps phase in increasing index order](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L4140-L4170).
 The regression test in the adapter compares sampled values with the full
 energy loop, both with and without linear polarization.
 
@@ -165,8 +168,35 @@ in unchanged RNG order, limiting a transient batch to 32 candidates and roughly
 one million χ samples (or one larger candidate). Its crossover, selection and
 hypermutation policy remains distinct from Metropolis cooling.
 
-Preparation remains a separate cost;
-do not report a warm cache hit as end-to-end RMC performance.
+Include preparation when reporting end-to-end RMC performance.
+
+### Transition storage in 0.2.18
+
+For each new path, the [prepared adapter](../crates/rexafs/src/xafs/rmc/prepared.rs)
+builds a temporary transition matrix. Two of its axes index the magnetic
+quantum number `m`. ReFEFF [orders the path channels](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/lambda.rs#L42-L56)
+so that [the final contraction](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/trace.rs#L506-L514)
+reads only the initial group. For this group, the absolute value of `m`
+cannot exceed either the initial angular momentum limit or the range of
+the [path rotations](https://github.com/Ameyanagi/refeff/blob/6b553e8fbd683fd088d6b6572708275c7a01dbef/crates/refeff-core/src/genfmt/path.rs#L98-L116).
+reXAFS uses the smaller limit for storage and keeps the original channel
+order, angular momentum and spin settings.
+
+At the Cu K edge this reduces each axis from nine entries to three. With
+eight transition indices on each side and 16 bytes per complex number,
+the matrix occupies 9 KiB per spin instead of 81 KiB. This is temporary
+storage for one calculation. See the [worker measurements](validation/2026-12-28-gradient/README.md)
+for the memory use of a whole fit.
+
+The same change avoids requesting nonexistent rotations for some
+unpolarized M₄ and M₅ paths. For a four-leg gold example, ReFEFF 0.6.0
+supplies rotations through `|m| = 2` and its default transition builder
+requests `|m| = 3`. The adapter test
+`compact_transition_matrices_match_refeff_centered_slice` uses ReFEFF's
+rotation kernel to build a wider reference for that case. It compares
+the retained matrix entries and the final amplitude and phase bit for bit
+on two- and four-leg paths at K, L₃, M₄ and M₅, with and without linear
+polarization. This tests the prepared adapter, with one active spin.
 
 ## Validation and reproducible timing
 
