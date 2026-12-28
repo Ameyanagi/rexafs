@@ -2,6 +2,7 @@
 mod adaptive_basis;
 #[path = "adaptive_control.rs"]
 mod adaptive_control;
+mod multiple;
 #[path = "prepared_monitor.rs"]
 mod prepared_monitor;
 mod radial;
@@ -12,6 +13,7 @@ use ::refeff::CancellationToken;
 use adaptive_basis::AdaptiveContext;
 pub use adaptive_basis::{AdaptiveBasisReport, AdaptiveBasisSettings};
 pub use adaptive_control::*;
+pub(super) use multiple::{MultiplePlan, PathJacobian};
 pub use prepared_monitor::*;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -350,6 +352,10 @@ struct Work {
     identical_geometry: bool,
 }
 
+/// A short callback on the calculation thread for each full gradient check.
+/// See [`PreparedRefeffCalculator::set_gradient_observer`].
+pub type GradientObserver = Box<dyn FnMut(&EnsembleState) + Send + Sync>;
+
 /// ReFEFF calculator with immutable prepared contexts, stable path identities,
 /// local updates and bounded parallel batches. Unlike FEFF's screened path search,
 /// this explicitly sums all directed walks within its radius/order, including
@@ -378,7 +384,10 @@ pub struct PreparedRefeffCalculator {
     cancellation: CancellationToken,
     #[cfg(test)]
     pub(super) cancel_after_gradient_pass: bool,
-    monitor: PreparedRefeffMonitor,
+    #[cfg(test)]
+    pub(super) cancel_after_gradient_probe: bool,
+    pub(super) monitor: PreparedRefeffMonitor,
+    pub(super) gradient_observer: Option<GradientObserver>,
 }
 impl PreparedRefeffCalculator {
     /// Validate/copy settings and fixed mixture references. Electronic setup is
@@ -473,6 +482,7 @@ impl PreparedRefeffCalculator {
             .map_err(|e| RmcError::Calculator(e.to_string()))?;
         let calculator = Self {
             monitor: PreparedRefeffMonitor::new(settings.cache_bytes),
+            gradient_observer: None,
             options,
             references,
             settings,
@@ -489,6 +499,8 @@ impl PreparedRefeffCalculator {
             cancellation: CancellationToken::default(),
             #[cfg(test)]
             cancel_after_gradient_pass: false,
+            #[cfg(test)]
+            cancel_after_gradient_probe: false,
         };
         calculator.validate_options(&calculator.options)?;
         Ok(calculator)
@@ -785,6 +797,21 @@ impl PreparedRefeffCalculator {
         self.monitor.publish(self.stats());
         self.monitor.clone()
     }
+
+    /// Unreleased. Observe the starting state after any ΔE₀ calibration and
+    /// every subsequent full trial, including rejected and shortened steps.
+    /// The score includes structural penalties and any verified local
+    /// energy update for the trial geometry. Local approximate steps and
+    /// ordinary Monte Carlo moves do not trigger the callback.
+    ///
+    /// The borrowed state is provisional until initialization succeeds. Copy
+    /// only the values needed for display, such as the score and fitted χ(k).
+    /// The callback runs synchronously and counts toward the fit timeout.
+    /// Pass `None` to remove it. The default is off. Checkpoints do not store it.
+    pub fn set_gradient_observer(&mut self, observer: Option<GradientObserver>) {
+        self.gradient_observer = observer;
+    }
+
     pub(super) fn finished_gradient_start(&mut self) {
         self.stats.gradient_starts += 1;
         self.monitor.publish(self.stats());
@@ -1058,6 +1085,9 @@ impl PreparedAbsorber {
                 identical_geometry,
             });
         }
+        // Every path visits the absorber. If it moved, avoid cloning and
+        // invalidating a complete snapshot before replacing every entry.
+        let previous = previous.filter(|_| !update.moved.contains(&request.absorber));
         let mut changed = vec![previous.is_none(); count];
         if let Some(p) = previous {
             for &atom in update.moved.iter() {
@@ -1214,6 +1244,33 @@ impl ExafsCalculator for PreparedRefeffCalculator {
     fn name(&self) -> &str {
         "ReFEFF (prepared explicit paths)"
     }
+    fn calibration_grid(&self, union: &[f64]) -> Option<Vec<f64>> {
+        use super::prepared::FF2X_STEP;
+        if self.settings.basis != ScatteringBasis::Exact || self.settings.moments.is_some() {
+            return None;
+        }
+        let (&lo, &hi) = (union.first()?, union.last()?);
+        // Every exact path is linear between consecutive FF2X output knots.
+        // Keep the original endpoints even when they lie between knots. The
+        // normal calculator must reject a request outside electronic support.
+        if lo < 0. || hi > 30. || hi <= lo {
+            return None;
+        }
+        let first = (lo / FF2X_STEP).floor() as usize;
+        let last = (hi / FF2X_STEP).ceil() as usize;
+        if last - first >= union.len() {
+            return None;
+        }
+        let knots: Vec<_> = std::iter::once(lo)
+            .chain(
+                (first..=last)
+                    .map(|i| i as f64 * FF2X_STEP)
+                    .filter(|&k| lo < k && k < hi),
+            )
+            .chain(std::iter::once(hi))
+            .collect();
+        (knots.len() < union.len()).then_some(knots)
+    }
     fn identity(&self) -> String {
         self.identity.clone()
     }
@@ -1260,7 +1317,7 @@ impl PreparedRefeffCalculator {
         // Different electronic contexts always have different keys. Even a
         // single absorber can have multiple identical GENFMT inputs.
         let prior = self.partial_curves.take();
-        let curves = (self.settings.basis == ScatteringBasis::Exact
+        let mut curves = (self.settings.basis == ScatteringBasis::Exact
             && !requests.is_empty()
             && requests.iter().all(|r| std::ptr::eq(r.k, requests[0].k)))
         .then(|| CurveIndex::for_grid(requests[0].k, prior));
@@ -1275,6 +1332,9 @@ impl PreparedRefeffCalculator {
             while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
             let setup_before = self.stats.setup_seconds;
+            if let Some(index) = &mut curves {
+                index.begin_group();
+            }
             let mut busy = 0;
             // Even a sweep of pure hits must return to the cancellation and
             // budget checks within one maximum-sized worker group.

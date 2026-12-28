@@ -26,11 +26,36 @@ impl CalibrationPreview {
         #[cfg(not(feature = "refeff-runner"))]
         true
     }
+    /// Older projects recorded the request before extending the scan grid.
+    /// Match that identity only when the original request is unchanged.
+    pub fn matches_request(
+        &self,
+        request: &Request,
+        include_applied: bool,
+    ) -> Result<bool, String> {
+        let matches = |key: &str| {
+            self.input == key || (include_applied && self.applied_input.as_deref() == Some(key))
+        };
+        if matches(&input_key(request, None)?) {
+            return Ok(true);
+        }
+        // A different spectrum may not cover the previous calibration scan.
+        let Ok(options) = calibration_options(request, &self.settings) else {
+            return Ok(false);
+        };
+        Ok(matches(&input_key(request, Some(options))?))
+    }
 }
 
-/// Scientific input identity used to reject stale calibration after form/source edits.
-pub fn input_key(request: &Request) -> Result<String, String> {
+/// The calibration uses a fixed structure. Only the actual electronic
+/// support used for the scan matters, regardless of later energy updates.
+pub fn input_key(request: &Request, options: Option<RefeffOptions>) -> Result<String, String> {
     let mut scientific = request.clone();
+    if let Some(options) = options {
+        scientific.calculator = options;
+        scientific.configured_kmax = None;
+        scientific.settings.energy_refinement = None;
+    }
     scientific.cache_mib = None;
     scientific.max_total_paths = None;
     scientific.structural = None;
@@ -100,11 +125,11 @@ pub struct DiagnosticControl {
     stopping: Arc<AtomicBool>,
 }
 
+/// Match a refinement to an already validated checkpoint before displaying it.
 pub fn refinement_progress(
     saved: &SavedRun,
     result: &LocalRefinementResult,
 ) -> Result<Progress, String> {
-    saved.validate()?;
     result.validate().map_err(|e| e.to_string())?;
     let (calculator, settings) = match saved.checkpoint.as_ref() {
         search::Checkpoint::Rmc(cp) => (cp.calculator_identity(), cp.settings()),
@@ -143,12 +168,15 @@ pub fn export_refinement(
         serde_json::to_vec_pretty(result).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    let configuration = &result.best.structures[0].configuration;
     std::fs::write(
         directory.join("refined.xyz"),
-        result.best.structures[0]
-            .configuration
-            .to_xyz()
-            .map_err(|e| e.to_string())?,
+        configuration.to_xyz().map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    std::fs::write(
+        directory.join("refined.extxyz"),
+        configuration.to_extxyz().map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
     let data = &result.problem.datasets[0].exafs;
@@ -214,26 +242,8 @@ fn calculate_calibration(
     if request.problem.datasets.len() != 1 || request.problem.structures.len() != 1 {
         return Err("Desktop calibration requires one dataset and one structure.".into());
     }
-    let input = input_key(&request)?;
-    let mut options = request.calculator.clone();
-    // Cover every energy candidate before electronic preparation. Never clip
-    // a candidate or extrapolate scattering tables beyond their supported k.
-    let mut data = request.problem.datasets[0].exafs.clone();
-    for (index, &shift) in settings.delta_e0.iter().enumerate() {
-        data.delta_e0 = shift;
-        let grid = data.theoretical_k().map_err(|error| {
-            if shift > 0. && index > 0 {
-                let last = settings.delta_e0[index - 1];
-                format!(
-                    "The ΔE₀ scan exceeds the k window at {shift:+.2} eV. In Advanced settings, set the upper limit to {last:+.2} eV or less, or increase k min."
-                )
-            } else {
-                format!("Check the ΔE₀ scan in Advanced settings. At {shift:+} eV, {error}.")
-            }
-        })?;
-        options.kmax = options.kmax.max(grid.last().unwrap().ceil());
-    }
-    options.validate().map_err(|e| e.to_string())?;
+    let options = calibration_options(&request, &settings)?;
+    let input = input_key(&request, Some(options.clone()))?;
     let mut calculator = PreparedRefeffCalculator::new(
         options,
         request
@@ -265,6 +275,37 @@ fn calculate_calibration(
         settings,
         result,
     })
+}
+
+pub fn calibration_options(
+    request: &Request,
+    settings: &CalibrationSettings,
+) -> Result<RefeffOptions, String> {
+    let mut options = request.calculator.clone();
+    // Keep a wider energy search on the subsequent fit from changing the
+    // electronic inputs of this independent calibration.
+    if let Some(kmax) = request.configured_kmax {
+        options.kmax = kmax;
+    }
+    // Cover every energy candidate before electronic preparation. Never clip
+    // a candidate or extrapolate scattering tables beyond their supported k.
+    let mut data = request.problem.datasets[0].exafs.clone();
+    for (index, &shift) in settings.delta_e0.iter().enumerate() {
+        data.delta_e0 = shift;
+        let grid = data.theoretical_k().map_err(|error| {
+            if shift > 0. && index > 0 {
+                let last = settings.delta_e0[index - 1];
+                format!(
+                    "The ΔE₀ scan exceeds the k window at {shift:+.2} eV. In Advanced settings, set the upper limit to {last:+.2} eV or less, or increase k min."
+                )
+            } else {
+                format!("Check the ΔE₀ scan in Advanced settings. At {shift:+} eV, {error}.")
+            }
+        })?;
+        options.kmax = options.kmax.max(grid.last().unwrap().ceil());
+    }
+    options.validate().map_err(|e| e.to_string())?;
+    Ok(options)
 }
 
 pub fn spawn_refinement(
@@ -356,9 +397,9 @@ mod tests {
     fn calibration_grid_is_bounded_and_retains_endpoints() {
         let mut draft = Draft::default();
         let settings = calibration_settings(&draft).unwrap();
-        assert_eq!(settings.delta_e0.len(), 61);
+        assert_eq!(settings.delta_e0.len(), 47);
         assert_eq!(settings.delta_e0[0], -15.);
-        assert_eq!(*settings.delta_e0.last().unwrap(), 15.);
+        assert_eq!(*settings.delta_e0.last().unwrap(), 8.);
         draft.calibration_range = [0., 1.];
         draft.calibration_step = 0.3;
         assert_eq!(calibration_settings(&draft).unwrap().delta_e0.len(), 5);
@@ -370,6 +411,46 @@ mod tests {
         draft.calibration_amplitude = [0., 1.];
         assert!(calibration_settings(&draft).is_err());
     }
+    #[test]
+    fn calibration_identity_tracks_scan_support_independently_of_the_optimizer() {
+        let spectrum = super::super::tests::spectrum();
+        let template = super::super::tests::request();
+        let config = &template.problem.structures[0].configuration;
+        let mut draft = Draft::default();
+        draft.ranges.rmin = 1.2;
+        draft.ranges.kmax = 11.35;
+        draft.options.kmax = 12.;
+        // The scan fits under 12 Å⁻¹, while the wider energy refinement
+        // extends electronic support to 13 Å⁻¹ for the fit alone.
+        draft.calibration_range = [-5., 5.];
+        let scan = calibration_settings(&draft).unwrap();
+        let build = |draft: &Draft| {
+            Request::new(&spectrum, config.clone(), draft, template.source.clone()).unwrap()
+        };
+        let key = |r: &Request| input_key(r, Some(calibration_options(r, &scan).unwrap())).unwrap();
+        let refining = build(&draft);
+        assert!(refining.settings.energy_refinement.is_some());
+        assert_eq!(refining.calculator.kmax, 13.);
+        assert_eq!(calibration_options(&refining, &scan).unwrap().kmax, 12.);
+        let original = key(&refining);
+        let restored: Request =
+            serde_json::from_slice(&serde_json::to_vec(&refining).unwrap()).unwrap();
+        assert_eq!(key(&restored), original);
+        draft.refine_energy = false;
+        let fixed = build(&draft);
+        assert!(fixed.calculator.kmax < refining.calculator.kmax);
+        assert_eq!(original, key(&fixed));
+        draft.refine_energy = true;
+        for mode in [search::Mode::Genetic, search::Mode::Hybrid] {
+            draft.search = mode;
+            let population = build(&draft);
+            assert_eq!(population.settings.energy_refinement, None);
+            assert_eq!(original, key(&population));
+        }
+        draft.options.kmax = 18.;
+        assert_ne!(original, key(&build(&draft)));
+    }
+
     #[test]
     fn old_projects_retain_fixed_moves_and_new_requests_use_auto_moves() {
         let new = Draft::default();
@@ -406,14 +487,18 @@ mod tests {
         };
         let request = Request::new(&spectrum, config.clone(), &draft, source.clone()).unwrap();
         assert!(request.settings.adaptation.is_some());
-        let key = input_key(&request).unwrap();
+        let key = input_key(&request, None).unwrap();
         let reloaded: Request =
             serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
-        assert_eq!(key, input_key(&reloaded).unwrap());
+        assert_eq!(key, input_key(&reloaded, None).unwrap());
         draft.delta_e0 = 1.;
         assert_ne!(
             key,
-            input_key(&Request::new(&spectrum, config, &draft, source).unwrap()).unwrap()
+            input_key(
+                &Request::new(&spectrum, config, &draft, source).unwrap(),
+                None
+            )
+            .unwrap()
         );
     }
 }

@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 mod confidence;
-pub use confidence::PhaseConfidence;
+mod particles;
+pub use confidence::{ExclusiveCandidateFit, PhaseConfidence, PhaseModelFit};
+pub use particles::{ParticleComparison, ParticlePosterior, ParticleSizeContribution};
 
 /// Two distinct summaries of one measurement and a fixed library of spectra.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,6 +51,19 @@ pub struct PhaseVariantProbability {
     pub max_whitened_grid_step: f64,
     /// Simultaneous bounds and residual diagnostics computed using this library alone.
     pub confidence: PhaseConfidence,
+    /// Posterior mean of each edge fraction multiplied by the indicator for
+    /// this library, in [PhaseEvidence::spectra] order (unreleased). Entries
+    /// sum to [Self::posterior]. Summing a component over libraries gives its
+    /// pooled mean. With exclusively singleton models an entry is the joint
+    /// probability of the library and that structure. Older results deserialize
+    /// with an empty vector because the joint weights cannot be recovered from
+    /// marginal probabilities alone.
+    #[serde(default)]
+    pub joint_edge_means: Vec<f64>,
+    /// Conservative lack-of-fit check over all allowed models (unreleased).
+    /// Absent only for older results saved without this check.
+    #[serde(default)]
+    pub model_fit: Option<PhaseModelFit>,
 }
 
 /// Structural uncertainty across a prespecified set of libraries in reXAFS 0.2.18.
@@ -114,7 +129,10 @@ pub struct PhaseEvidence {
     pub threshold: f64,
 }
 
-/// Contribution to one normalized absorption edge, averaged over all models.
+/// Marginal fraction averaged over all supplied models and libraries.
+///
+/// [PhasePosterior] reports fractions of the normalized absorption edge.
+/// [ParticlePosterior] reports fractions of the number of particles.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PhaseContribution {
     /// Probability of nonzero contribution before seeing the data.
@@ -257,10 +275,10 @@ impl PhaseEvidence {
     /// model sets or nonfinite calculations return an error. See
     /// [the phase comparison guide](https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals).
     pub fn compare(&self) -> Result<PhaseComparison, RmcError> {
-        let (posterior, mut variants) = self.grid_posterior(&[], true)?;
+        let mut grid = self.grid_posterior(&[], true)?;
         Ok(PhaseComparison {
-            posterior,
-            confidence: variants.pop().unwrap().confidence,
+            posterior: grid.posterior,
+            confidence: grid.variants.pop().unwrap().confidence,
         })
     }
 
@@ -272,6 +290,8 @@ impl PhaseEvidence {
     /// [Bayesian model averaging](https://sites.stat.washington.edu/www/research/online/hoeting1999.pdf)
     /// weights each library by its prior times the likelihood averaged over
     /// models and allocations. Quantiles include absence and pool all libraries.
+    /// Inspect [PhaseVariantProbability::model_fit] as well. The most probable
+    /// structure or mixture can still predict the measurement poorly.
     ///
     /// The confidence union includes every library regardless of probability
     /// or residual fit. It contains the correct library's simultaneous bounds,
@@ -288,26 +308,7 @@ impl PhaseEvidence {
         &self,
         alternatives: &[PhaseVariant],
     ) -> Result<PhaseVariantComparison, RmcError> {
-        let (posterior, variants) = self.grid_posterior(alternatives, true)?;
-        let mut confidence_union = vec![Vec::<[f64; 2]>::new(); self.spectra.len()];
-        for (i, ranges) in confidence_union.iter_mut().enumerate() {
-            let mut intervals: Vec<_> = variants
-                .iter()
-                .filter_map(|v| v.confidence.intervals[i])
-                .collect();
-            intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-            for [lo, hi] in intervals {
-                match ranges.last_mut() {
-                    Some([_, end]) if lo <= *end => *end = hi.max(*end),
-                    _ => ranges.push([lo, hi]),
-                }
-            }
-        }
-        Ok(PhaseVariantComparison {
-            posterior,
-            variants,
-            confidence_union,
-        })
+        Ok(self.grid_posterior(alternatives, true)?.comparison())
     }
 
     /// Compare discrete structures or mixtures with a common Gaussian likelihood.
@@ -326,14 +327,14 @@ impl PhaseEvidence {
     /// repeat on finer grids before varying the priors. Use [Self::compare]
     /// to check the residual fit and obtain simultaneous confidence bounds.
     pub fn posterior(&self) -> Result<PhasePosterior, RmcError> {
-        Ok(self.grid_posterior(&[], false)?.0)
+        Ok(self.grid_posterior(&[], false)?.posterior)
     }
 
     fn grid_posterior(
         &self,
         alternatives: &[PhaseVariant],
         with_confidence: bool,
-    ) -> Result<(PhasePosterior, Vec<PhaseVariantProbability>), RmcError> {
+    ) -> Result<Grid, RmcError> {
         const MAX_GRID: usize = 2_000_000;
         let libraries = std::iter::once((&self.spectra, 1.))
             .chain(alternatives.iter().map(|v| (&v.spectra, v.prior_weight)));
@@ -407,6 +408,7 @@ impl PhaseEvidence {
         let mut variants = Vec::new();
         let mut scores = Vec::with_capacity(grid_count * library_count);
         let mut joint = Vec::with_capacity(models.len() * library_count);
+        let exclusive = models.iter().all(|m| m.phases.len() == 1);
         let mut min_chi_square = f64::INFINITY;
         let mut max_whitened_grid_step = 0_f64;
         for (spectra, weight) in libraries.clone() {
@@ -430,20 +432,6 @@ impl PhaseEvidence {
                 system.iter().all(|v| v.is_finite()),
                 "nonfinite whitened phase residual",
             )?;
-            // Transferring 1/D between phases changes the prediction by their
-            // whitened contrast divided by D. Only mixtures permit transfers.
-            let mut step = 0_f64;
-            for model in &models {
-                for (index, &i) in model.phases.iter().enumerate() {
-                    for &j in &model.phases[..index] {
-                        let distance = (system.column(i) - system.column(j)).norm();
-                        step = step.max(distance / self.denominator as f64);
-                    }
-                }
-            }
-            require(step.is_finite(), "nonfinite phase grid step")?;
-            max_whitened_grid_step = max_whitened_grid_step.max(step);
-
             // QR on the full residual columns retains discrepancies orthogonal
             // to the phase contrasts. These matter when comparing libraries.
             let mut residuals = system.columns(0, n).into_owned();
@@ -453,7 +441,21 @@ impl PhaseEvidence {
             let r = residuals.qr().r();
             let mut residual = vec![0.; r.nrows()];
             let mut library_min = f64::INFINITY;
+            let mut step = 0_f64;
+            let mut test_chi_square = f64::INFINITY;
+            let mut candidates = Vec::new();
+            let df = self.k.len();
             for model in &mut models {
+                // Moving 1/D of the edge between two phases changes the
+                // prediction by their whitened contrast divided by D.
+                let mut model_step = 0_f64;
+                for (index, &i) in model.phases.iter().enumerate() {
+                    for &j in &model.phases[..index] {
+                        let distance = (system.column(i) - system.column(j)).norm();
+                        model_step = model_step.max(distance / self.denominator as f64);
+                    }
+                }
+                step = step.max(model_step);
                 let mut best = f64::INFINITY;
                 allocations(self.denominator, model.phases.len(), |units| {
                     residual.fill(0.);
@@ -470,7 +472,28 @@ impl PhaseEvidence {
                 joint.push(best);
                 model.min_chi_square = model.min_chi_square.min(best);
                 library_min = library_min.min(best);
+                if with_confidence {
+                    // A continuous mixture may lie between positive grid
+                    // allocations. Bound its rounding error separately for
+                    // each allowed model. See PhaseModelFit.
+                    let adjusted = if model.phases.len() == 1 {
+                        if exclusive {
+                            candidates.push(ExclusiveCandidateFit {
+                                phase: model.phases[0],
+                                chi_square: best,
+                                p_value: confidence::chi_square_tail(best, df).unwrap(),
+                            });
+                        }
+                        best
+                    } else {
+                        let allowance = (model.phases.len() - 1) as f64 * model_step;
+                        (best.sqrt() - allowance).max(0.).powi(2)
+                    };
+                    test_chi_square = test_chi_square.min(adjusted);
+                }
             }
+            require(step.is_finite(), "nonfinite phase grid step")?;
+            max_whitened_grid_step = max_whitened_grid_step.max(step);
             min_chi_square = min_chi_square.min(library_min);
             if with_confidence {
                 variants.push(PhaseVariantProbability {
@@ -479,6 +502,13 @@ impl PhaseEvidence {
                     min_chi_square: library_min,
                     max_whitened_grid_step: step,
                     confidence: confidence::bounds(&system)?,
+                    joint_edge_means: Vec::new(),
+                    model_fit: Some(PhaseModelFit {
+                        df,
+                        test_chi_square,
+                        best_p_value: confidence::chi_square_tail(test_chi_square, df).unwrap(),
+                        candidates,
+                    }),
                 });
             }
         }
@@ -488,8 +518,9 @@ impl PhaseEvidence {
         )?;
 
         // Each model-library pair has a uniform prior over its allocations.
-        // Keep their conditional probabilities and replace the pair's minimum
-        // with its log mass relative to the single best fit across libraries.
+        // Center each block at its own minimum so even a poorly fitting
+        // block has at least one unit weight before normalization. Replace
+        // that minimum with its log mass relative to the global best fit.
         let mut rest = scores.as_mut_slice();
         let mut peak = f64::NEG_INFINITY;
         for ((_, weight), block) in libraries.clone().zip(joint.chunks_mut(models.len())) {
@@ -523,7 +554,7 @@ impl PhaseEvidence {
 
         // Pool allocation probabilities before taking quantiles. For the
         // predicted spectrum retain the dependence of fractions on library.
-        let mut scores = scores.into_iter();
+        let mut conditional = scores.iter_mut();
         let mut marginals = vec![BTreeMap::<usize, ProbabilitySum>::new(); n];
         let mut model_mass = vec![ProbabilitySum::default(); models.len()];
         let mut prediction = vec![ProbabilitySum::default(); self.k.len()];
@@ -536,7 +567,10 @@ impl PhaseEvidence {
                 total.add(probability);
                 library_mass.add(probability);
                 allocations(self.denominator, model.phases.len(), |units| {
-                    let w = probability * scores.next().unwrap();
+                    let score = conditional.next().unwrap();
+                    let w = probability * *score;
+                    // Reuse the score buffer for joint allocation probabilities.
+                    *score = w;
                     for (&i, &amount) in model.phases.iter().zip(units) {
                         marginals[i].entry(amount).or_default().add(w);
                         means[i].add(w * fraction(amount));
@@ -545,6 +579,7 @@ impl PhaseEvidence {
             }
             if with_confidence {
                 variants[index].posterior = library_mass.sum.min(1.);
+                variants[index].joint_edge_means = means.iter().map(|mean| mean.sum).collect();
             }
             for (spectrum, mean) in spectra.iter().zip(means) {
                 for (y, x) in prediction.iter_mut().zip(spectrum) {
@@ -570,37 +605,14 @@ impl PhaseEvidence {
                 }
             }
             histogram.insert(0, absent);
-            let mut quantiles = [0.; 3];
-            let mut next = 0;
-            let mut total = ProbabilitySum::default();
-            for bin in histogram.values() {
-                total.add(bin.sum);
-            }
-            // Use the first crossing, allowing one ulp for rounding the tie.
-            let cutoffs = [0.025, 0.5, 0.975].map(|p| (p * total.sum).next_down());
-            let mut cumulative = ProbabilitySum::default();
-            let mut mean = ProbabilitySum::default();
-            let mut p_at_least_threshold = ProbabilitySum::default();
-            for (amount, bin) in histogram {
-                let prob = bin.sum;
-                let x = fraction(amount);
-                mean.add(x * prob);
-                if x >= self.threshold {
-                    p_at_least_threshold.add(prob);
-                }
-                cumulative.add(prob);
-                while next < 3 && cumulative.sum >= cutoffs[next] {
-                    quantiles[next] = x;
-                    next += 1;
-                }
-            }
-            components.push(PhaseContribution {
-                prior_present: prior_present.sum.min(1.),
-                p_present: p_present.sum.min(1.),
-                p_at_least_threshold: p_at_least_threshold.sum.min(p_present.sum).min(1.),
-                mean: mean.sum,
-                quantiles,
-            });
+            components.push(contribution(
+                histogram
+                    .iter()
+                    .map(|(&amount, bin)| (fraction(amount), bin.sum)),
+                prior_present.sum,
+                p_present.sum,
+                self.threshold,
+            ));
         }
         let posterior = PhasePosterior {
             models,
@@ -610,7 +622,85 @@ impl PhaseEvidence {
             min_chi_square,
             mean_chi: prediction.into_iter().map(|y| y.sum).collect(),
         };
-        Ok((posterior, variants))
+        Ok(Grid {
+            posterior,
+            variants,
+            weights: scores,
+        })
+    }
+}
+
+struct Grid {
+    posterior: PhasePosterior,
+    variants: Vec<PhaseVariantProbability>,
+    // Ordered by library, then model, then the order of allocations().
+    weights: Vec<f64>,
+}
+
+impl Grid {
+    fn comparison(self) -> PhaseVariantComparison {
+        let Self {
+            posterior,
+            variants,
+            ..
+        } = self;
+        let mut confidence_union = vec![Vec::<[f64; 2]>::new(); posterior.components.len()];
+        for (i, ranges) in confidence_union.iter_mut().enumerate() {
+            let mut intervals: Vec<_> = variants
+                .iter()
+                .filter_map(|v| v.confidence.intervals[i])
+                .collect();
+            intervals.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            for [lo, hi] in intervals {
+                match ranges.last_mut() {
+                    Some([_, end]) if lo <= *end => *end = hi.max(*end),
+                    _ => ranges.push([lo, hi]),
+                }
+            }
+        }
+        PhaseVariantComparison {
+            posterior,
+            variants,
+            confidence_union,
+        }
+    }
+}
+
+// Consume sorted (fraction, posterior probability) pairs, including zero.
+fn contribution(
+    bins: impl Iterator<Item = (f64, f64)> + Clone,
+    prior_present: f64,
+    p_present: f64,
+    threshold: f64,
+) -> PhaseContribution {
+    let mut quantiles = [0.; 3];
+    let mut next = 0;
+    let mut total = ProbabilitySum::default();
+    for (_, prob) in bins.clone() {
+        total.add(prob);
+    }
+    // Use the first crossing, allowing one ulp for rounding the tie.
+    let cutoffs = [0.025, 0.5, 0.975].map(|p| (p * total.sum).next_down());
+    let mut cumulative = ProbabilitySum::default();
+    let mut mean = ProbabilitySum::default();
+    let mut p_at_least_threshold = ProbabilitySum::default();
+    for (x, prob) in bins {
+        mean.add(x * prob);
+        if x >= threshold {
+            p_at_least_threshold.add(prob);
+        }
+        cumulative.add(prob);
+        while next < 3 && cumulative.sum >= cutoffs[next] {
+            quantiles[next] = x;
+            next += 1;
+        }
+    }
+    PhaseContribution {
+        prior_present: prior_present.min(1.),
+        p_present: p_present.min(1.),
+        p_at_least_threshold: p_at_least_threshold.sum.min(p_present).min(1.),
+        mean: mean.sum.min(1.),
+        quantiles,
     }
 }
 

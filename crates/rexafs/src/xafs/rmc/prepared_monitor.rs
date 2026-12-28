@@ -36,11 +36,80 @@ pub struct PreparedProgress {
     pub stats: PreparedRefeffStats,
 }
 
+/// Unreleased. Work in the current part of a coordinate fit. Counters restart
+/// for each operation and measure work completed. Only a full check can
+/// change the retained objective. See
+/// [`PreparedRefeffMonitor::snapshot_with_gradient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GradientActivity {
+    /// Build the single-scattering tables at a series of pair distances.
+    Radial {
+        /// Number of distance samples calculated across all tables so far.
+        samples: usize,
+        /// Number of distance samples planned across all tables, including endpoints.
+        total: usize,
+    },
+    /// Rank multiple-scattering paths by importance for each absorber.
+    Screening {
+        /// Number of absorber sites whose paths have been ranked.
+        sites: usize,
+        /// Number of absorber sites to screen in the current dataset.
+        total: usize,
+    },
+    /// Scan path catalogues and calculate derivatives in batches. The last
+    /// batch can finish after all absorber sites have been scanned.
+    Derivatives {
+        /// Number of absorber sites whose path catalogues have been scanned.
+        scanned: usize,
+        /// Number of absorber sites in the current dataset.
+        sites: usize,
+        /// Number of path derivative calculations completed. Paths with the
+        /// same geometry can share a calculation, so the total is unknown.
+        calculations: usize,
+    },
+    /// Try coordinate changes using the approximate spectral loss.
+    Trials {
+        /// Number of trials so far, including any initial perturbation.
+        tried: usize,
+        /// Maximum trials for this start or structure pass. The search can stop early.
+        limit: usize,
+        /// Number of trials that reduced the approximate loss before the full check.
+        improved: usize,
+    },
+    /// Search nearby energy shifts at a fully checked geometry.
+    Energy {
+        /// Number of absorber spectra completed across the scan and verification.
+        /// This starts at `total` if the geometry check already supplied the scan.
+        sites: usize,
+        /// Number of spectra in one sweep across all datasets and structures.
+        /// Verifying a changed shift takes a second sweep, so `sites` can reach
+        /// twice this value.
+        total: usize,
+    },
+    /// Evaluate the full scattering model for a proposed structure.
+    FullCheck {
+        /// Number of absorber spectra assembled for the current trial.
+        sites: usize,
+        /// Number of absorber spectra required across all datasets and structures.
+        total: usize,
+        /// Zero for the original trial. Each shorter retry increments this
+        /// number and restarts the count of completed spectra.
+        retry: usize,
+    },
+}
+
+#[derive(Default)]
+struct Reading {
+    calculation: PreparedProgress,
+    gradient: Option<GradientActivity>,
+}
+
 struct Inner {
     observed: AtomicBool,
     budget: AtomicUsize,
     paths: AtomicU64,
-    progress: Mutex<PreparedProgress>,
+    progress: Mutex<Reading>,
 }
 
 /// Since 0.2.12: thread-safe progress and cache-budget handle. Read [`Self::snapshot`]
@@ -55,7 +124,7 @@ impl PreparedRefeffMonitor {
             observed: AtomicBool::new(false),
             budget: AtomicUsize::new(bytes),
             paths: AtomicU64::new(0),
-            progress: Mutex::new(PreparedProgress::default()),
+            progress: Mutex::new(Reading::default()),
         }))
     }
 
@@ -81,21 +150,48 @@ impl PreparedRefeffMonitor {
     /// Clone the most recent completed counters and the live stage/path count.
     /// During a batch the retained-memory counters describe the previous boundary.
     pub fn snapshot(&self) -> PreparedProgress {
-        let mut progress = self
-            .0
-            .progress
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        self.snapshot_with_gradient().0
+    }
+
+    /// Unreleased. Read the usual calculation counters and the active gradient
+    /// operation together. The second value is `None` outside these operations,
+    /// including after cancellation. Polling never triggers a calculation.
+    /// To receive each checked score use
+    /// [`super::PreparedRefeffCalculator::set_gradient_observer`].
+    pub fn snapshot_with_gradient(&self) -> (PreparedProgress, Option<GradientActivity>) {
+        let reading = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+        let mut progress = reading.calculation.clone();
         progress.paths_processed = self.0.paths.load(Ordering::Relaxed);
         progress.stats.cache_limit_bytes = self.cache_bytes();
-        progress
+        (progress, reading.gradient)
+    }
+
+    pub(in crate::xafs::rmc) fn gradient_work(&self, activity: GradientActivity) -> GradientWork {
+        let work = GradientWork(
+            self.0
+                .observed
+                .load(Ordering::Relaxed)
+                .then(|| self.clone()),
+        );
+        work.set(Some(activity));
+        work
+    }
+
+    pub(in crate::xafs::rmc) fn gradient_trials(&self, limit: usize) -> impl Fn(usize, usize) {
+        let activity = move |tried, improved| GradientActivity::Trials {
+            tried,
+            limit,
+            improved,
+        };
+        let work = self.gradient_work(activity(0, 0));
+        move |tried, improved| work.set(Some(activity(tried, improved)))
     }
 
     pub(super) fn stage(&self, stage: PreparedStage, absorber: Option<usize>) {
         if self.0.observed.load(Ordering::Relaxed) {
             self.0.paths.store(0, Ordering::Relaxed);
-            let mut p = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+            let mut reading = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+            let p = &mut reading.calculation;
             p.stage = stage;
             p.absorber = absorber;
             p.search = PathSearchProgress::default();
@@ -108,6 +204,7 @@ impl PreparedRefeffMonitor {
                 .progress
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
+                .calculation
                 .search = search;
         }
     }
@@ -120,11 +217,59 @@ impl PreparedRefeffMonitor {
 
     pub(super) fn publish(&self, stats: PreparedRefeffStats) {
         if self.0.observed.load(Ordering::Relaxed) {
-            self.0
+            let mut reading = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+            let previous = reading.calculation.stats.requests;
+            if let Some(
+                GradientActivity::FullCheck { sites, .. } | GradientActivity::Energy { sites, .. },
+            ) = &mut reading.gradient
+            {
+                *sites += (stats.requests - previous) as usize;
+            }
+            reading.calculation.stats = stats;
+        }
+    }
+}
+
+// Scope the live stage to its operation, including early returns on errors.
+// No allocation or synchronization inside an unobserved gradient loop.
+pub(in crate::xafs::rmc) struct GradientWork(Option<PreparedRefeffMonitor>);
+
+impl GradientWork {
+    fn set(&self, activity: Option<GradientActivity>) {
+        if let Some(monitor) = &self.0 {
+            monitor
+                .0
                 .progress
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .stats = stats;
+                .gradient = activity;
         }
+    }
+
+    pub(super) fn advance(&self, n: usize) {
+        if let Some(monitor) = &self.0 {
+            let mut reading = monitor.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+            match &mut reading.gradient {
+                Some(GradientActivity::Radial { samples, .. }) => *samples += n,
+                Some(GradientActivity::Screening { sites, .. }) => *sites += n,
+                Some(GradientActivity::Derivatives { calculations, .. }) => *calculations += n,
+                _ => unreachable!("only tables, screening and derivatives use incremental counts"),
+            }
+        }
+    }
+
+    pub(super) fn site_scanned(&self) {
+        if let Some(monitor) = &self.0 {
+            let mut reading = monitor.0.progress.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(GradientActivity::Derivatives { scanned, .. }) = &mut reading.gradient {
+                *scanned += 1;
+            }
+        }
+    }
+}
+
+impl Drop for GradientWork {
+    fn drop(&mut self) {
+        self.set(None);
     }
 }

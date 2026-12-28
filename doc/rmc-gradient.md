@@ -1,8 +1,9 @@
 # Fit atomic coordinates with a gradient
 
-This guide covers version 0.2.18. **Gradient fit** runs one or several
+Version 0.2.18 introduced **Gradient fit**. It runs one or several
 starts on the desktop. The native Rust examples also compare competing
-structures, resample data and estimate mixture fractions.
+structures, resample data and estimate mixture fractions. The new
+**Gradient paths** control and the triangle derivatives below are unreleased.
 
 Use **Gradient fit** to find a starting structure quickly. It can also give
 you a checked fit by itself. Use [reverse Monte Carlo (RMC)](rmc.md) when
@@ -12,18 +13,21 @@ identify the atomic coordinates uniquely.
 ## Run a fit
 
 In the [desktop workflow](rmc-desktop-workflow.md), choose **RMC** with
-unpolarized scattering and fixed ΔE₀, the theoretical energy shift in eV.
-Set physically reasonable displacement limits and pair distances. In
+unpolarized scattering. New desktop drafts [refine the theoretical energy
+shift ΔE₀](#refine-the-energy-shift) by default. Choose **Fixed** to hold
+a known calibration. Set physically reasonable displacement limits and pair distances. In
 **3 · Fit settings**, choose **Gradient starts** and select **Gradient fit**.
 Use one start for the quickest result. With 8 or 32, the desktop perturbs
 the same input independently for each seed. The per-axis standard deviation
 is 0.003 Å for one start and 0.015 Å for several, subject to the displacement
 cap below. The first start uses the RMC seed and each subsequent seed adds
-one. The calculator reuses its fixed electronic inputs and radial tables.
-Leave **Refinement passes** off for a quick first fit. Choose **4** for
-a short [refinement](#refine-the-best-start) or **32** for a longer one.
-Inspect the scores and structure in **Results**. Choose **Start RMC** to
-continue if desired.
+one. The calculator reuses its fixed electronic inputs, radial tables and
+initial path derivatives.
+New desktop fits allow **4** extra [structure passes](#refine-the-best-start).
+Choose **Off** for a quick first fit or **32** for a longer one.
+Watch the [live spectrum and scores](rmc-desktop-workflow.md#following-a-gradient-fit)
+in the unreleased desktop. Inspect the structure in **Results**. Choose
+**Fit plots → Start RMC** to continue if desired.
 
 Saving the project preserves the outcome. Exporting the result includes
 `gradient-fit.json`. When several starts ran, the file contains their
@@ -66,19 +70,140 @@ the current and best states and the starting trajectory frame. It consumes
 no RMC random numbers and adds no Metropolis acceptance events. Ordinary
 RMC skips the gradient search unless you explicitly request it.
 
+### Refine the energy shift
+
+The unreleased [gradient initializer](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+can alternate coordinate fitting and [bounded energy searches](../crates/rexafs/src/xafs/rmc/energy_refinement.rs).
+This schedule is a reXAFS choice. In Rust, use
+`settings.with_energy_refinement(-10.0..=10.0)` before creating the session,
+choosing bounds in eV that cover the expected calibration and retain the
+[measured window and taper](rmc.md#refine-theoretical-δe₀-with-fixed-s₀²-0211).
+The Rust default keeps ΔE₀ fixed.
+
+1. Calibrate the input geometry with S₀² fixed. All seeds use the same
+   calibrated spectrum and starting score. This is check 0. The original
+   spectrum and input energy shift remain in `session.initial()`.
+2. Hold ΔE₀ fixed during the inexpensive coordinate trials. The
+   [theoretical wave number](../crates/rexafs/src/xafs/rmc/engine.rs)
+   is `q = √(k² − ETOK × ΔE₀)`, where measured k and theoretical q
+   are in Å⁻¹ and ETOK is in Å⁻²/eV. A changed shift moves every
+   theoretical sample. The measured k grid and fit weights stay fixed.
+3. At each [full check](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs),
+   evaluate the candidate at the last retained ΔE₀. Search locally around
+   that shift, normally ±1 eV in 0.1 eV steps within the global bounds.
+   One [combined grid](../crates/rexafs/src/xafs/rmc/calibration.rs)
+   covers the candidate shifts. The [prepared calculator](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+   can sum exact paths on the native knots before interpolation.
+   Verify a changed shift on its own grid and keep it only if the full
+   score decreases. An unchanged shift already has a full calculation
+   for this exact geometry.
+   Compare the resulting structure and shift together against the parent.
+   A shorter retry starts from the parent's shift again.
+4. If an accepted shift changes, rebuild the pair tables before another
+   pass. Recalculate the selected longer-path derivatives on the same
+   shifted grid. Each additional pass starts at the retained coordinates.
+   Displacement limits always refer to the original structure.
+
+`gradient-fit.json` records the initial calibration and each full check
+for the recorded start and passes in `energy_updates`. Each entry compares
+two shifts **on the same geometry**. Compare `trial_score` with the pass's
+`score_before` to judge the combined change. The `delta_e0` in each
+accepted start's statistics is in eV. The subsequent Monte Carlo update
+interval counts only RMC attempts. A fitted shift and bond distances
+can compensate for one another. Check the structure against an independent
+calibration before interpreting small changes as structural disorder.
+
+### Observe full calculations in Rust
+
+The unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
+accepts an optional callback. Set it before preparing a gradient fit.
+For example, to follow the full objective, including structural penalties,
+insert this before the initializer above.
+
+```rust
+calculator.set_gradient_observer(Some(Box::new(|state| {
+    println!("{}", state.evaluation.score);
+})));
+```
+
+The [fit](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs) reports
+the input after any energy calibration and each fully scored trial, including rejected
+trials and shorter retries. Approximate proposals and ordinary Monte Carlo
+moves do not invoke the callback. The state is borrowed and provisional.
+Copy only what the display needs. The callback runs on the calculation
+thread and its work counts toward the timeout. The default is off.
+Use `calculator.set_gradient_observer(None)` to stop updates. Saving a
+checkpoint does not save the callback.
+
+For work between checks, obtain `let monitor = calculator.monitor();` before
+starting the fit. A display thread can call
+[`monitor.snapshot_with_gradient()`](../crates/rexafs/src/xafs/rmc/prepared_monitor.rs)
+to read the usual calculator counters and an optional `GradientActivity`.
+The [desktop](../crates/rexafs-gui/src/rmc_fitting/monitor.rs) polls every
+250 ms. Short operations can finish between polls. The activity counts
+samples, absorber sites, derivative calculations or trial moves for the
+current operation. They reset on a new operation and are never saved.
+Use the callback above if every full score is needed.
+
+## Choose the gradient paths
+
+For a new fit, start with **Single + double**. Choose the **Path radius
+R_eff (Å)** and **Maximum path legs** to specify the full EXAFS model.
+The defaults are 4 Å and four legs. Keep the four-leg limit to include
+triple scattering in every checked spectrum, even though the optimizer
+uses only pairs and triangles to decide where to move.
+
+For an absorber O, a *leg* is one segment of the closed path.
+The effective radius `R_eff` is half the sum of the leg lengths, in Å.
+It is distinct from the fitted Fourier range and the cluster radius used
+for electronic inputs. A path exactly on the radius is included.
+
+| Path | Order | Guides a new fit | Included in the default score |
+| --- | --- | --- | --- |
+| O → A → O | Single scattering, two legs | Yes | Yes |
+| O → A → B → O and O → B → A → O | Double scattering, three legs | Yes | Yes |
+| O → A → B → A → O | Triple scattering, four legs | No | Yes |
+
+All entries assume the path is inside the selected radius. For a triangle,
+changing angle A–O–B while keeping both absorber distances fixed changes
+the A–B leg and the scattering angles. Both directions count. Reversing
+the triangle preserves its angle, so these two paths alone cannot tell a
+structure from its mirror image. Going back through A in one trip takes
+four legs. At a nearly straight geometry, test the influence of these
+longer paths by repeating the fit with **All**.
+
+| Desktop | Rust `GradientPaths` | Example option | Which paths guide the moves? |
+| --- | --- | --- | --- |
+| Single | `Single` | `--single` | Two-leg paths in every shell. This reproduces the derivative choice in 0.2.18. |
+| Single + double | `SingleAndDouble` | `--single-double` | Pairs and triangles. This is the new default. |
+| Top 95% | `Important` | `--important-paths` | All pairs and longer paths selected by an estimate of distance sensitivity. |
+| All | `All` | `--all-paths` | Every varying path within the radius and leg limits, including revisits and periodic images. |
+
+Pass one option before the input file. All four choices respect a smaller
+maximum leg count. For example, with two legs the calculation is radial
+throughout. A saved project or checkpoint without a path choice retains
+**Single**. The choice applies to each start, refinement pass and guided
+population update. The [fit report](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+records the derivative choice and counts at the starting structure and
+each pass. `multiple_paths` counts differentiated directed paths with at
+least three legs. `skipped_multiple_paths` counts varying longer paths
+omitted by the three-leg limit or importance selection. **Single** skips
+the inventory. Zero counts are omitted from JSON and read back as zero.
+
 ## Refine the best start
 
 For one structure and spectrum, you can spend more time on the best
 accepted start before any RMC moves. Additional starts explore different
 initial coordinates. Extra passes all work on the same structure. Each
 pass updates the estimate of higher-order scattering at the last checked
-coordinates and tries up to 64 radial steps without random perturbations.
+coordinates and tries up to 64 steps without random perturbations.
 It uses the [same correction as the genetic search](#start-a-genetic-search-with-gradient-fits)
 and the original displacement limits. The app keeps a proposal only if
 it satisfies the constraints and strictly lowers the full score, including
 any structural penalties.
 
-The desktop default is **Off**. A setting of **4** or **32** sets a maximum.
+New desktop drafts default to **4** extra passes. Saved choices, including
+**Off**, are preserved. A setting of **4** or **32** sets a maximum.
 No pass runs if no start improves the input or if the target is already met.
 Refinement stops at the first pass without an improvement, at the target or
 at the pass limit. Each start and each pass has its own calculation timeout.
@@ -86,7 +211,7 @@ The desktop reports completed starts and passes while it works. An error
 or cancellation before completion discards the entire new initialization,
 including any successful earlier passes.
 
-Start with four passes if you want to improve the spectral fit. In the
+Start with four passes if you want to improve the spectral fit. In the 0.2.18
 [copper foil comparison](validation/2026-12-28-gradient/README.md#how-many-passes-should-i-try),
 one start with four passes took less time and gave a lower score than
 eight starts without passes on all six seeds. Other structures and
@@ -142,7 +267,7 @@ The [desktop](../crates/rexafs-gui/src/rmc_fitting/search.rs) also guides
 each generation. It preserves the highest-ranked members, called elites,
 and fills the other slots as follows. These are reXAFS design choices.
 
-1. One child starts at the best structure. The [radial search](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
+1. One child starts at the best structure. The [local search](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
    makes up to 64 gradient trials without another random perturbation.
    It keeps the **original** displacement limits and tests every hard
    constraint again. A trial enters the population only when it improves
@@ -158,13 +283,10 @@ and fills the other slots as follows. These are reXAFS design choices.
    trials. This limits disruption of an already good structure. It can
    reduce exploration, particularly in small populations.
 
-The first child uses a fresh estimate of the scattering missing from the
-radial model. Let `F(x)` denote the full prediction at the best coordinates
-`x`, `S(x)` the single-scattering prediction and `y` the observation,
-all in the same weighted fitting space. During this generation the gradient
-search compares `S(z)` at trial positions `z` with `y − F(x) + S(x)`.
-This holds the omitted contribution `F(x) − S(x)` fixed at the latest
-best structure. If that structure lies outside the common radial
+The first child uses the [local model](#how-a-move-is-calculated) at the
+latest best structure. A guided generation scores the gradient candidate
+once alongside the other children. It does not try a shorter step if that
+candidate fails. If the best structure lies outside the common radial
 displacement bound, the update is skipped. A drop in the approximate
 loss alone never qualifies the trial. An unchanged elite would produce
 exactly the same update. After a failed trial the algorithm uses the
@@ -237,10 +359,13 @@ The approximation and acceptance rule below are choices made by rexafs.
    samples the two-leg response with the same electronic inputs. Tables are
    shared within a dataset for matching electronic environments and
    scatterer elements. A pair can enter the cutoff as the atoms move.
-2. **Compare changes in single scattering.** For measured data `y` and
-   two-leg prediction `S(x)`, the search uses the residual
-   `e(x) = P[F(x₀) − y + S(x) − S(x₀)]`. The higher orders keep their
-   initial values. The [linear projection P](../crates/rexafs/src/xafs/rmc/objective.rs)
+2. **Compare changes in the selected paths.** At a start or the most recent
+   accepted structure `x₀`, form an approximate residual for coordinates `x`.
+   Let `y` be the data, `S(x)` the two-leg prediction and `J` the projected
+   coordinate derivatives of the selected longer paths at `x₀`. The residual
+   is `e(x) = P[F(x₀) − y + S(x) − S(x₀)] + J(x − x₀)`. Higher orders
+   omitted from `J` stay fixed only during these trial steps. **Single**
+   sets `J = 0`. The [linear projection P](../crates/rexafs/src/xafs/rmc/objective.rs)
    applies noise scaling, k weighting, the selected transform, the fit
    window and the dataset normalization. Complex values contribute real and
    imaginary components. Concatenate the projected residuals for a joint fit.
@@ -255,16 +380,54 @@ The approximation and acceptance rule below are choices made by rexafs.
    in double precision. The gradient has units of loss per Å. A histogram
    lets pairs reuse the same dot products. One pass gives derivatives for
    all atoms without displacing each coordinate separately.
-4. **Propose and check a structure.** Move participating atoms together.
-   ReFEFF uses the most recent five valid changes in coordinates and
-   gradients to estimate curvature with [limited-memory BFGS](https://doi.org/10.1007/BF01589116).
+4. **Add the longer-path response.** The [path derivative builder](../crates/rexafs/src/xafs/rmc/accelerated/multiple.rs)
+   adds `2 Jᵀ e` to the radial gradient. Both terms see the same residual.
+   The [ReFEFF adapter](../crates/rexafs/src/xafs/rmc/prepared.rs) uses
+   two-sided differences of the GENFMT scattering signal at ±0.0001 Å.
+   These probes include changes in path length, angle, phase and amplitude.
+   Path membership and traversal direction stay fixed during each probe.
+   All images and visits of a physical atom move together. For unpolarized
+   paths with two distinct noncentral positions, a local coordinate frame
+   reduces the number of probes. The chain rule maps the response back to
+   the original atoms. Nearly collinear or unsuitable paths use Cartesian
+   probes. For four or more legs, a grid of 2⁻⁴³ bohr groups probe geometries
+   that differ by roundoff. The first unrounded geometry supplies the shared
+   derivative. Neither path selection nor the full score uses this grid.
+5. **Propose and check a structure.** Move participating atoms together.
+   The [combined solver](../crates/rexafs/src/xafs/rmc/session/gradient/combined.rs)
+   uses up to five recent coordinate and gradient changes to estimate
+   curvature with [limited-memory BFGS](https://doi.org/10.1007/BF01589116).
+   A fit with no active longer derivatives uses ReFEFF's radial solver.
    A step pointing outwards slows as a site approaches its displacement limit.
    Keep fixed atoms, mixture fractions, electronic inputs and energy shifts
-   unchanged. If the final approximate loss improves, check the hard
+   unchanged during the local trials. If the approximate loss improves, check the hard
    constraints and recalculate the entire candidate with the original path
-   orders and structural penalties. Only a lower **total** score replaces
-   the original state. The gradient excludes the derivatives of higher
-   orders, changes to electronic inputs and structural penalties.
+   orders and structural penalties. If enabled, refine ΔE₀ at this check.
+   Only a lower **total** score replaces
+   the original state. After a rejection, a start or refinement that counted any
+   varying longer paths may [halve the proposed move](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
+   up to twice. This includes paths omitted from the derivative. Each attempt must satisfy the hard constraints and pass
+   the full calculation. `rejected_scores` lists earlier failed full checks.
+   The gradient excludes changes to electronic inputs and structural penalties.
+
+### How Top 95% ranks paths
+
+For each dataset and absorber at each new starting structure, the
+[filter](../crates/rexafs/src/xafs/rmc/accelerated/multiple/importance.rs)
+assigns a varying longer path `p` the score
+`Iₚ = Σⱼ [kⱼʷ qⱼ χₚ(qⱼ) / σⱼ]²`. Here `kⱼ` is measured wave number,
+`qⱼ` is the theory wave number at this pass's energy shift (both in Å⁻¹),
+`w` is the dataset's k weight, `σⱼ` is the uncertainty of the measured
+sample and `χₚ` is the path's dimensionless signal. The factor `qⱼ` reflects
+the distance dependence of the propagation phase `2 qⱼ R_eff`. Only the
+relative scores matter.
+
+The filter takes paths in decreasing order until they account for at least
+95% of the sum. Ties within a relative tolerance of 10⁻⁸ at the boundary
+stay together. If the total vanishes or is nonfinite, all paths stay.
+This is a rexafs heuristic. It ignores angular sensitivity, interference
+between paths and the fit-space projection. It cannot guarantee a fraction
+of the fit quality. Recheck important results with **All**.
 
 ## Settings and interpretation
 
@@ -275,11 +438,12 @@ only starts that improved the full score.
 
 | Rust setting | Default | Effect |
 | --- | ---: | --- |
+| `paths` | `SingleAndDouble` | Differentiate pairs and triangles. Check every candidate with all configured orders. |
 | `max_steps` | 16 | Counts all trial structures, including the optional symmetry trial and rejected updates. |
 | `step_size` | 0.048 Å | Limits the largest initial atomic step. Curvature updates can move twice this far. Smaller steps can help if many trials are rejected. |
 | `jitter` | 0.003 Å | Standard deviation of the initial uniform shift per coordinate before limiting its half-width to one quarter of the displacement bound. Set to zero to disable it. |
 | `radial_step` | 0.002 Å | Maximum table spacing. Halve it to test interpolation sensitivity. Finer grids require more setup time and memory. |
-| `max_table_bytes` | 256 MiB | Limits projected table rows. The rest of the calculator needs additional memory. |
+| `max_table_bytes` | 256 MiB | Limits projected radial tables and longer-path derivatives. The calculator and working arrays need additional memory. |
 
 A symmetric crystal can have zero gradient. A small perturbation uses a
 separate random stream from the session seed. The search can start even from
@@ -304,6 +468,10 @@ Prefer a radius in a shell gap and check the result at a second radius.
 The fit gives neither a distribution of structures nor parameter uncertainties.
 
 ## Repeat a copper comparison
+
+The [5 Å comparison](validation/2026-12-28-path-gradients/README.md)
+checks the outer peaks, the cost of recalculating scattering and the
+effect of the path cutoff. The shorter exercise below uses the 4 Å fit.
 
 Build the [example](../crates/rexafs/examples/rmc_gradient.rs) once. These
 commands start fresh processes with the same [copper input](validation/2026-12-28-refeff/input.json),
@@ -421,6 +589,32 @@ Alloy comparisons require the same atomic proportions. Particles require
 finite structures without a periodic cell. Each candidate gets its own
 electronic inputs. Its spectrum averages over the selected absorbers.
 
+The unreleased [hypothesis generator](../crates/rexafs/examples/rmc_hypotheses.rs)
+also offers a fixed-composition **swaps** example. For example, generate
+a synthetic Cu₈Pd₂₄ measurement and compare three chemical arrangements.
+
+```sh
+"$bin/rmc_hypotheses" --four-legs swaps Cu8Pd24-swapped > alloy.json
+"$bin/rmc_ensemble" alloy.json 3 20260918 0.015 2.1 3.1 > alloy-fits.json
+"$bin/rmc_hypotheses" --four-legs sizes Cu13-icosahedron > particles.json
+"$bin/rmc_ensemble" particles.json 3 20260918 0.015 2.1 3.1 > particles-fits.json
+```
+
+[`Configuration::swapped_species`](../crates/rexafs/src/xafs/rmc/geometry.rs)
+exchanges the element labels of two sites, keeping the sites and cell fixed.
+The example swaps sites 0 and 2 of the ordered crystal and compares that
+structure with the ordered and randomly decorated crystals. Each has eight
+Cu absorbers. Reselect the Cu indices and rebuild electronic inputs after
+each exchange. These are predefined hypotheses. An RMC coordinate move does
+not propose a swap. Avoid counting equivalent arrangements twice in the prior.
+
+The optional `--four-legs` generates and evaluates paths through four legs
+with effective half-path length up to 5.6 Å and a 6 Å electronic cluster.
+The historical examples use three legs and 4.1 Å. At that shorter cutoff
+a four-leg Cu path with four 2.5 Å segments cannot contribute, since its
+effective length would be 5 Å. Compare calculations with equal cutoffs
+when isolating the effect of path order.
+
 The gradient cannot change atom labels or count. For unknown chemical
 ordering, test multiple decorations at fixed composition, including swaps
 of unlike atoms. Prepare the scattering model again for each decoration.
@@ -514,7 +708,9 @@ these ranges can substantially understate uncertainty.
 
 The [mixture example](../crates/rexafs/examples/rmc_mixture.rs) simulates
 Cu metal, cuprite (Cu₂O) and tenorite (CuO) with known Cu K-edge contributions
-of 0.50, 0.30 and 0.20. Substitute a saved request for `--demo` to supply
+of 0.50, 0.30 and 0.20. Use `--demo-four-legs` to extend the historical
+three-leg demo to 5.6 Å and four legs. A zero-start fit now reports
+`gradient_paths: null`. Substitute a saved request for `--demo` to supply
 two or more structures and datasets on a common element and edge. Set
 `absorbers_by_structure` for each dataset. Use zero starts for a
 fixed-geometry fit alone. In the demo, `truth.recovery_at_generating_geometry`
@@ -542,7 +738,9 @@ They describe variation between starts and can miss structural bias.
 
 The coefficients describe contributions to the measured absorption edge.
 Converting them to mass, volume or particle number fractions requires
-additional information about composition and normalization.
+additional information about composition and normalization. For finite
+particles of a single element, the [particle comparison](#inspect-sizes-shapes-and-coordinates)
+can use the number of absorbing atoms in each supplied structure.
 
 ## Estimate phase probabilities and intervals
 
@@ -602,8 +800,77 @@ expect. A low `p_present` alone cannot establish absence. Inspect the
 upper confidence bound and the residual check before excluding a trace
 contribution. For mutually exclusive
 particle sizes and shapes, supply only single-index models. To give two
-sizes equal prior mass, divide each size's weight among its shapes. Sum
-the posterior model probabilities across shapes for each discrete size.
+sizes equal prior mass, divide each size's weight among its shapes.
+The particle comparison pools the shapes within each discrete size.
+
+### Inspect sizes, shapes and coordinates
+
+The [structure checks](validation/2026-12-28-structures/README.md)
+show how to open fitted coordinates and check the labels and probability
+estimates with simulated particles and metal substitutions.
+
+The unreleased `rmc_ensemble` and `rmc_mixture` examples record one
+`phase_library[*].structures` entry per spectral column. Each entry gives
+the exact configuration, label, seed and zero-based absorber indices used
+to compute that prediction. A null seed identifies the input geometry.
+Keep these arrays together. Earlier files without structures still support
+spectral comparisons.
+
+Use a new directory and an independent observation. For example, freeze the
+four candidates in `particles-fits.json` and give the observation matching
+labels, k grid, element, edge and calibrated errors as described above.
+
+```sh
+"$bin/rmc_posterior" --structures particle-results particles-fits.json observation.json > comparison.json
+```
+
+Open `particle-results/REPORT.md` for ranked predictions, warnings and links
+to the XYZ and Extended XYZ files. The [exporter](../crates/rexafs/examples/rmc_input/model_export.rs)
+also saves `report.json`. In `structure_files`, each pair of zero-based
+`library` and `structure` indices identifies one file. `library_posterior`
+is the posterior probability of that whole library. For exclusive models,
+`joint_probability` gives the probability of that library **and** that label.
+For mixtures, summing `joint_edge_mean` over libraries for a label gives its
+mean edge fraction. Coordinates of different molecules are never averaged.
+Open the Extended XYZ file in [ReShiki 3D Studio](rmc-desktop-workflow.md#opening-the-exported-structures).
+
+Set `"particle_numbers": true` in the observation only for finite particles
+made entirely of the absorber element, with every site included and equally
+weighted. Each label must have the same atom count in every library.
+For periodic alloys and mixed-element particles, keep the default `false`.
+A simulation cell does not define a particle size. In Rust, use
+[`PhaseEvidence::compare_particles`](../crates/rexafs/src/xafs/rmc/phase_probability/particles.rs)
+and supply the absorbing atom counts in label order.
+
+For exclusive models, `particles.sizes` gives the probability of each
+atom count **assuming one listed structure is correct**. The `structures` rows give
+the probabilities of the individual shapes. For coexisting particles, let
+`fᵢ` be the fraction of the edge signal from label i and `Nᵢ` its atom count.
+Under the equal-edge-step assumption the [number fraction](https://doi.org/10.1351/goldbook.A00296)
+of those particles is
+
+```text
+pᵢ = (fᵢ / Nᵢ) / Σⱼ (fⱼ / Nⱼ).
+```
+
+For example, equal edge shares from 13- and 19-atom particles correspond
+to 19/32, or 59.375%, of the particles having 13 atoms. The implementation
+converts **each** allowed allocation before averaging, computing quantiles
+or pooling shapes. The mean includes absence. `p_present` instead counts
+allocations with any positive amount. Inspect `prior_structure_means`
+and `prior_size_means` because a uniform edge prior favors smaller particles
+by number. `joint_particle_mean` assigns the contribution to one coordinate file.
+
+The largest possible change in number fraction for a single edge-grid step
+is bounded by `R / (D − 1 + R)`, where D is the denominator and R is the
+largest atom-count ratio within a permitted mixture. Moving one unit can
+replace a contribution from the largest particle by one from the smallest,
+while the other D − 1 units each contribute at least the inverse of the
+largest atom count. The bound is zero for exclusive models. The example
+warns if the bound exceeds five percentage points or the requested
+reporting threshold, whichever is smaller. This is a display rule. Always
+check stability under finer grids. These intervals quantify uncertainty
+within the proposed models, without identifying a continuous size distribution.
 
 ### Check grid resolution before varying the priors
 
@@ -730,7 +997,8 @@ The two summaries answer different questions and need not overlap.
 
 **Withhold concentrations if the fit is grossly inconsistent with the
 data.** The example writes warnings to standard error and retains both
-summaries in JSON for diagnosis. Inspect both checks in `confidence`.
+summaries in JSON for diagnosis. Inspect both checks in `confidence`
+and the allowed-model check in `model_fit`.
 
 - If `admits_unit_sum` is false, the bounds are incompatible with a mixture.
   A null entry means that an interval missed the physical range entirely.
@@ -742,8 +1010,13 @@ summaries in JSON for diagnosis. Inspect both checks in `confidence`.
   The example flags values below 0.001 as a reXAFS warning for gross
   misfit. Extremely small values can round to zero. A null value means
   no residual degrees of freedom remain for the check.
+- Inspect `model_fit.best_p_value` for each library. This check also
+  detects mismatches **inside** the span when the supplied spectra can
+  explain the measurement only in combinations you have excluded. The
+  example flags values below 0.001. A large value can reflect coarse
+  grid spacing. Repeat the calculation on a finer grid before reporting.
 
-Passing both checks cannot rule out bias along a phase difference. If
+Passing these checks cannot rule out bias along a phase difference. If
 the true spectrum of pure A equals 90% of library A plus 10% of library B,
 the fit can confidently report a spurious 10% B with no systematic
 residual. [Compare plausible libraries](#allow-for-several-plausible-structures)
@@ -805,8 +1078,23 @@ function `Q(residual_df / 2, residual_chi_square / 2)` using the
 [special values](https://dlmf.nist.gov/8.4) and
 [recurrence](https://dlmf.nist.gov/8.8.E6) from the NIST Digital Library
 of Mathematical Functions. This checks the whole library independently
-of the grid and priors. Do not apply this reference distribution to the
-best discrete model's `min_chi_square`.
+of the grid and priors. A point inside the span can still miss every allowed
+structure. The additional `model_fit` check considers only the permitted
+models. Under a fixed true prediction, the whitened residual has one
+independent standard normal coordinate per measured point. Component
+spectra, calibration and covariance must be fixed independently of this scan.
+
+For exclusive models, `best_p_value` is the largest chi-square upper tail
+among their predictions. For an allowed mixture of m components, its true
+fractions might lie between grid points. Subtract (m − 1) times that model's
+largest whitened grid step from its smallest residual norm, stopping at
+zero. Any continuous fractions have a positive grid allocation within
+[this bound](../crates/rexafs/src/xafs/rmc/phase_probability/confidence.rs).
+The smallest squared adjusted norm over the permitted models gives
+`test_chi_square`. Its upper tail uses the full observation count. This
+conservative check loses power on coarse grids. The example flags values
+below 0.001 and reports the affected library's posterior probability. A
+high relative model probability can coexist with a poor absolute fit.
 
 **Check reliability on controls.** The calculation assumes fixed structures,
 calibration, Gaussian errors and the stated candidates and priors. It does

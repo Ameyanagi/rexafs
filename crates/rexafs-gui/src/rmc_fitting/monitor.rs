@@ -24,7 +24,7 @@ impl MonitorGuard {
             let mut previous_misses = 0;
             let mut last_miss = None;
             while !stop.load(Ordering::Relaxed) {
-                let progress = monitor.snapshot();
+                let (progress, gradient) = monitor.snapshot_with_gradient();
                 if last_memory.elapsed() >= Duration::from_secs(2) {
                     memory = memory::available_memory();
                     let next = memory::budget(manual, memory, progress.stats.cached_bytes);
@@ -79,6 +79,7 @@ impl MonitorGuard {
                     elapsed_seconds: started.elapsed().as_secs_f64(),
                     gradient_starts: progress.stats.gradient_starts,
                     gradient_passes: progress.stats.gradient_passes,
+                    gradient,
                     cache,
                     budget,
                     cache_warning,

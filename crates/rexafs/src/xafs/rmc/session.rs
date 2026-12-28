@@ -67,7 +67,9 @@ impl SessionSettings {
     /// Since 0.2.11: refine each dataset's theoretical ΔE₀ with S₀² fixed.
     /// The inclusive bounds are in eV. Uses the documented [`EnergyRefinement`]
     /// defaults (250 attempts between updates, 0.1 eV local grid). Review bounds
-    /// and timing for your experiment; validation occurs at session creation.
+    /// and timing for your experiment. Validation occurs at session creation.
+    /// Gradient fits also search locally at each full structural check.
+    /// These checks consume no Monte Carlo attempts.
     /// Existing fixed-energy sessions are unchanged unless this is selected.
     ///
     /// ```
@@ -257,6 +259,12 @@ impl RmcCheckpoint {
     /// Borrow the evaluated state before the first move.
     pub fn initial(&self) -> &EnsembleState {
         &self.initial
+    }
+
+    /// Borrow the configuration and spectrum from which sampling would resume.
+    /// An uphill move can leave this state with a higher score than [`Self::best`].
+    pub fn current(&self) -> &EnsembleState {
+        &self.current
     }
 
     /// Borrow the lowest-scoring state retained by the session.
@@ -515,9 +523,7 @@ fn evaluate_prepared_with(
     for (d, data) in problem.datasets.iter().enumerate() {
         let shifted;
         let q = if let Some(&shift) = delta_e0.get(d) {
-            let mut input = data.exafs.clone();
-            input.delta_e0 = shift;
-            shifted = super::engine::shifted_grid(&input)?;
+            shifted = super::engine::grid_at_shift(&data.exafs.k, shift)?;
             &shifted
         } else {
             &prepared.grids[d]
@@ -798,7 +804,12 @@ impl RmcSession {
         )?;
         let (current, initial_energy) = if settings.energy_refinement.is_some() {
             let (state, update) = super::energy_refinement::refine_energy(
-                &problem, settings, &prepared, &initial, true, calculator,
+                &problem,
+                settings,
+                &prepared,
+                &initial,
+                super::energy_refinement::Search::Initial,
+                calculator,
             )?;
             (state, Some(update))
         } else {
@@ -1192,7 +1203,7 @@ impl RmcSession {
                     &cp.settings,
                     &self.prepared,
                     current,
-                    false,
+                    super::energy_refinement::Search::Periodic,
                     calculator,
                 )?;
                 record.score = refined.evaluation.score;

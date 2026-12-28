@@ -883,6 +883,14 @@ fn depth_line(
 
 impl StudioApp {
     pub(crate) fn find_structure_absorber(&mut self, cx: &mut Context<Self>) {
+        if self
+            .structure
+            .viewport
+            .as_ref()
+            .is_some_and(|view| !view.read(cx).state.can_pick)
+        {
+            return;
+        }
         let index = self
             .structure
             .scene
@@ -914,8 +922,35 @@ impl StudioApp {
             absorber_label: self.structure.absorber_label,
             depth: self.structure.depth.options,
             picked: self.structure.pick.as_ref().map(|p| p.atom),
+            can_pick: true,
             theme: self.theme,
         };
+        self.show_molecule(state, cx)
+    }
+
+    /// Display a saved or draft RMC configuration without replacing the cluster
+    /// used for Structure and Paths. Its atom indices belong to the RMC model.
+    pub(crate) fn rmc_molecule_canvas(
+        &mut self,
+        scene: std::sync::Arc<MoleculeScene>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<MoleculeViewport> {
+        let state = MoleculePaintState::rmc(
+            scene,
+            self.structure.camera,
+            self.structure.atom_style,
+            self.structure.shading,
+            self.structure.highlight_absorber,
+            self.theme,
+        );
+        self.show_molecule(state, cx)
+    }
+
+    fn show_molecule(
+        &mut self,
+        state: MoleculePaintState,
+        cx: &mut Context<Self>,
+    ) -> gpui::Entity<MoleculeViewport> {
         if let Some(view) = self.structure.viewport.clone() {
             view.update(cx, |view, cx| {
                 if !std::sync::Arc::ptr_eq(&view.state.scene, &state.scene) {
@@ -1003,7 +1038,39 @@ struct MoleculePaintState {
     absorber_label: bool,
     depth: super::structure_depth::DepthOptions,
     picked: Option<usize>,
+    can_pick: bool,
     theme: Theme,
+}
+
+impl MoleculePaintState {
+    fn rmc(
+        scene: std::sync::Arc<MoleculeScene>,
+        camera: ViewCamera,
+        style: AtomStyle,
+        shading: bool,
+        highlight_absorber: bool,
+        theme: Theme,
+    ) -> Self {
+        // RMC configurations have no polyhedron centers or shell assignments.
+        // Slices and picks from the path cluster refer to different coordinates.
+        Self {
+            scene,
+            camera,
+            style: match style {
+                AtomStyle::Polyhedra => AtomStyle::Balls,
+                other => other,
+            },
+            shading,
+            shells: false,
+            step: None,
+            highlight_absorber,
+            absorber_label: false,
+            depth: Default::default(),
+            picked: None,
+            can_pick: false,
+            theme,
+        }
+    }
 }
 
 /// Keeps camera interaction state in the viewport and coalesces the surrounding
@@ -1043,13 +1110,16 @@ impl gpui::Render for MoleculeViewport {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.clone();
         let depth = DepthFrame::new(state.depth, &state.scene, state.camera, state.picked);
+        let can_pick = state.can_pick;
         let owner = self.owner.clone();
         let timing = self.timing.clone();
         let view = canvas(
             move |bounds, _, cx| {
-                owner
-                    .update(cx, |app, _| app.structure.view_bounds = Some(bounds))
-                    .ok();
+                if can_pick {
+                    owner
+                        .update(cx, |app, _| app.structure.view_bounds = Some(bounds))
+                        .ok();
+                }
             },
             move |bounds, _, window, cx| {
                 let started = crate::debug_stats::StructureTiming::begin_paint();
@@ -1105,7 +1175,9 @@ impl gpui::Render for MoleculeViewport {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui::MouseUpEvent, _, cx| {
-                    if let Some((_, _, moved)) = this.drag.take() {
+                    if let Some((_, _, moved)) = this.drag.take()
+                        && (moved || this.state.can_pick)
+                    {
                         this.owner
                             .update(cx, |app, cx| {
                                 if moved {
@@ -1613,6 +1685,46 @@ fn paint_absorber_marker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rmc_canvas_shows_atoms_without_cluster_selection_or_polyhedra() {
+        let scene = std::sync::Arc::new(MoleculeScene {
+            atoms: vec![SceneAtom {
+                pos: [0.; 3],
+                z: 29,
+                index: Some(0),
+                shell: 0,
+                absorber: true,
+                faded: false,
+                label: "Cu 0".into(),
+            }],
+            ..Default::default()
+        });
+        // With the Structure viewer's default center filter, an atom-only
+        // configuration would disappear entirely in polyhedron mode.
+        assert!(!atom_in_style(&scene, AtomStyle::Polyhedra, 0));
+        for (style, expected) in [
+            (AtomStyle::Polyhedra, AtomStyle::Balls),
+            (AtomStyle::Balls, AtomStyle::Balls),
+            (AtomStyle::BallStick, AtomStyle::BallStick),
+            (AtomStyle::Wireframe, AtomStyle::Wireframe),
+        ] {
+            let state = MoleculePaintState::rmc(
+                scene.clone(),
+                ViewCamera::default(),
+                style,
+                true,
+                true,
+                Theme::dark(),
+            );
+            assert!(atom_in_style(&state.scene, state.style, 0));
+            assert!(state.style == expected);
+            assert!(!state.can_pick);
+            assert!(state.picked.is_none() && state.step.is_none());
+            assert!(!state.shells && !state.depth.active());
+            assert!(state.highlight_absorber && !state.absorber_label);
+        }
+    }
 
     #[test]
     fn straight_stroke_preserves_lyon_vertices_and_coverage() {

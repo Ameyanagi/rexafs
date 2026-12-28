@@ -1,3 +1,4 @@
+use super::engine::interpolate;
 use super::geometry::{distance, image_bounds};
 use super::*;
 use crate::structure::{
@@ -677,43 +678,6 @@ impl ExafsCalculator for RefeffCalculator {
             .insert(key, Arc::clone(&spectrum), spectrum.bytes());
         Ok(result)
     }
-}
-pub(super) fn interpolate(
-    grid: &[f64],
-    values: &[f64],
-    query: &[f64],
-) -> Result<Vec<f64>, RmcError> {
-    require(
-        grid.len() >= 2
-            && grid.len() == values.len()
-            && grid.iter().chain(values).all(|v| v.is_finite())
-            && grid.windows(2).all(|w| w[1] > w[0]),
-        "ReFEFF returned invalid chi arrays",
-    )?;
-    let mut result = Vec::with_capacity(query.len());
-    let mut high = 1;
-    for &q in query {
-        if !(grid[0]..=grid[grid.len() - 1]).contains(&q) {
-            return Err(RmcError::Invalid(format!(
-                "requested k={q} outside calculated support [{}, {}] Å⁻¹",
-                grid[0],
-                grid[grid.len() - 1]
-            )));
-        }
-        // Both sampling grids normally increase. At an exact knot keep
-        // the previous interval, matching partition_point(|k| k < q).
-        if high > 1 && grid[high - 1] >= q {
-            high = grid.partition_point(|&k| k < q).max(1);
-        } else {
-            while grid[high] < q {
-                high += 1;
-            }
-        }
-        let low = high - 1;
-        let t = (q - grid[low]) / (grid[high] - grid[low]);
-        result.push((1.0 - t) * values[low] + t * values[high]);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

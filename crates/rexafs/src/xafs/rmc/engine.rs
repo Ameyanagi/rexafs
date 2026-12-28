@@ -6,6 +6,46 @@ use rand_chacha::ChaCha8Rng;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 
+// Linear interpolation without extrapolation, shared by prepared spectra
+// and calibration. The cursor also handles non-monotone queries.
+pub(super) fn interpolate(
+    grid: &[f64],
+    values: &[f64],
+    query: &[f64],
+) -> Result<Vec<f64>, RmcError> {
+    require(
+        grid.len() >= 2
+            && grid.len() == values.len()
+            && grid.iter().chain(values).all(|v| v.is_finite())
+            && grid.windows(2).all(|w| w[1] > w[0]),
+        "invalid spectrum interpolation grid or values",
+    )?;
+    let mut result = Vec::with_capacity(query.len());
+    let mut high = 1;
+    for &q in query {
+        if !(grid[0]..=grid[grid.len() - 1]).contains(&q) {
+            return Err(RmcError::Invalid(format!(
+                "requested k={q} outside calculated support [{}, {}] Å⁻¹",
+                grid[0],
+                grid[grid.len() - 1]
+            )));
+        }
+        // Both sampling grids normally increase. At an exact knot keep
+        // the previous interval, matching partition_point(|k| k < q).
+        if high > 1 && grid[high - 1] >= q {
+            high = grid.partition_point(|&k| k < q).max(1);
+        } else {
+            while grid[high] < q {
+                high += 1;
+            }
+        }
+        let low = high - 1;
+        let t = (q - grid[low]) / (grid[high] - grid[low]);
+        result.push((1.0 - t) * values[low] + t * values[high]);
+    }
+    Ok(result)
+}
+
 pub(super) fn validate_problem(problem: &RmcProblem) -> Result<(), RmcError> {
     problem.configuration.validate()?;
     require(
@@ -62,11 +102,11 @@ pub(super) fn validate_problem(problem: &RmcProblem) -> Result<(), RmcError> {
 }
 
 pub(super) fn shifted_grid(dataset: &ExafsDataset) -> Result<Vec<f64>, RmcError> {
-    let grid: Vec<_> = dataset
-        .k
-        .iter()
-        .map(|k| (k * k - ETOK * dataset.delta_e0).sqrt())
-        .collect();
+    grid_at_shift(&dataset.k, dataset.delta_e0)
+}
+
+pub(super) fn grid_at_shift(k: &[f64], shift: f64) -> Result<Vec<f64>, RmcError> {
+    let grid: Vec<_> = k.iter().map(|k| (k * k - ETOK * shift).sqrt()).collect();
     require(
         grid.iter().all(|q| q.is_finite()) && grid.windows(2).all(|w| w[1] > w[0]),
         "energy shift produces invalid or unresolved theoretical k values",

@@ -1,4 +1,8 @@
 //! RMC mode in the existing Fitting workspace.
+#[path = "rmc/gradient_view.rs"]
+mod gradient_view;
+#[path = "rmc/shell_view.rs"]
+mod shell_view;
 #[path = "rmc/structural_view.rs"]
 mod structural_view;
 use super::{
@@ -21,7 +25,7 @@ use crate::{
 };
 use gpui::{Context, Entity, IntoElement, ParentElement, Styled, div, prelude::*, px};
 use rexafs::{
-    rmc::{Configuration, ResidualTrendStatus},
+    rmc::{Configuration, GradientPaths, ResidualTrendStatus},
     structure::{Edge, Element},
 };
 use ruviz::prelude::Plot;
@@ -74,17 +78,49 @@ impl RunPhase {
         &self,
         sites: usize,
         calc: &engine::CalculationProgress,
-    ) -> (String, String, Option<f32>) {
+        refine_energy: bool,
+    ) -> (String, String, Option<f32>, Option<gradient_view::Stage>) {
         let mut title = self.label().to_owned();
-        let mut activity = calc.description.as_str();
+        let elapsed =
+            |activity: &str| format!("{activity} · {:.0} s elapsed", calc.elapsed_seconds);
         let mut fraction = None;
+        let mut stage = None;
+        let calibrating = refine_energy
+            && matches!(
+                self,
+                Self::Gradient { .. } | Self::Previewing | Self::Preparing
+            );
+        let batches = if calibrating { 4 } else { 1 };
         if sites > 0 && calc.cache.requests < sites as u64 {
-            fraction = Some(calc.cache.requests as f32 / sites as f32);
+            if matches!(self, Self::Gradient { .. } | Self::Seeding { .. }) {
+                stage = Some(gradient_view::Stage::Input);
+            }
+            fraction = Some(calc.cache.requests as f32 / (sites * batches) as f32);
             title.push_str(&format!(
                 " · {} / {} sites calculated",
                 count(calc.cache.requests as usize),
                 count(sites)
             ));
+        } else if calibrating && sites > 0 && calc.cache.requests < (batches * sites) as u64 {
+            // The one-dataset desktop session first calculates the input.
+            // Each energy grid then shares one batch, followed by verification.
+            let done = calc.cache.requests as usize;
+            let action = match done / sites {
+                1 => "Scanning the ΔE₀ range",
+                2 => "Refining the initial ΔE₀",
+                _ => "Verifying the initial ΔE₀",
+            };
+            let progress = done % sites;
+            return (
+                title,
+                elapsed(&format!(
+                    "{action} · {} / {} sites",
+                    count(progress),
+                    count(sites)
+                )),
+                Some(done as f32 / (sites * batches) as f32),
+                matches!(self, Self::Gradient { .. }).then_some(gradient_view::Stage::Input),
+            );
         } else {
             // The worker owns one calculator. Its counters include checked
             // starts and passes that left the structure unchanged.
@@ -95,28 +131,32 @@ impl RunPhase {
                     // Keep the live calculator detail and hide the starts bar.
                     title = "Filling the initial population".into();
                 }
-                Self::Gradient { starts, passes } if checked == starts => {
-                    let done = calc.gradient_passes;
-                    if done < passes {
-                        title.push_str(&format!(" · {done} / {passes} refinement passes"));
-                        fraction = Some(done as f32 / passes as f32);
-                        activity = "Refining the best start";
-                    }
-                }
-                Self::Gradient { starts, .. } | Self::Seeding { starts } => {
-                    if starts > 1 {
-                        title.push_str(&format!(" · {checked} / {starts} starts checked"));
-                        fraction = Some(checked as f32 / starts as f32);
-                        activity = "Checking the full objective";
-                    } else {
-                        activity = "Fitting and checking the starting structure";
-                    }
+                Self::Gradient { starts, .. } | Self::Seeding { starts }
+                    if starts > 1 && checked < starts =>
+                {
+                    title.push_str(&format!(" · Start {} of {starts}", checked + 1));
                 }
                 _ => {}
             }
+            #[cfg(feature = "refeff-runner")]
+            if matches!(self, Self::Gradient { .. } | Self::Seeding { .. })
+                && let Some((step, detail, progress)) =
+                    calc.gradient.and_then(gradient_view::activity)
+            {
+                // An early stop can leave unused passes while the result is saved.
+                if let Self::Gradient { starts, passes } = *self
+                    && checked == starts
+                    && calc.gradient_passes < passes
+                {
+                    title.push_str(&format!(
+                        " · Structure pass {} of {passes}",
+                        calc.gradient_passes + 1
+                    ));
+                }
+                return (title, elapsed(&detail), progress, Some(step));
+            }
         }
-        let detail = format!("{activity} · {:.0} s elapsed", calc.elapsed_seconds);
-        (title, detail, fraction)
+        (title, elapsed(&calc.description), fraction, stage)
     }
 }
 
@@ -135,6 +175,33 @@ enum ResumeIssue {
     // The number field already explains malformed input and offers to restore it.
     InvalidNumber,
     Limit(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ResultFrame {
+    #[default]
+    Best,
+    Initial,
+    Current,
+    Refined,
+}
+
+impl ResultFrame {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Initial => "initial",
+            Self::Current => "current",
+            Self::Refined => "refined",
+        }
+    }
+}
+
+// A setup supercell has no result frame. Its atom-only geometry is
+// independent of the cluster selected in the Structure workspace.
+struct ConfigurationScene {
+    key: (Option<ResultFrame>, usize, u64),
+    image: Arc<MoleculeScene>,
 }
 
 #[derive(Default)]
@@ -161,7 +228,10 @@ pub(crate) struct RmcState {
     fields: Vec<Entity<NumericField>>,
     texts: Vec<Entity<TextInput>>,
     plots: Vec<Entity<RuvizPlot>>,
+    gradient_view: Option<gradient_view::View>,
     plotted_best: Option<(u64, bool)>,
+    range_residual: Option<engine::range_residual::Comparison>,
+    movement_warning: Option<String>,
     structural_plots: Vec<Entity<RuvizPlot>>,
     structural_key: Option<(usize, usize)>,
     structural_source: Option<Arc<engine::structural::History>>,
@@ -177,8 +247,9 @@ pub(crate) struct RmcState {
     // Keep the requested extension until a checkpoint replaces this one.
     // A cancelled resume restores the same controls.
     continuation: Option<Entity<NumericField>>,
-    show_initial: bool,
-    scene_key: Option<(usize, u64, bool)>,
+    frame: ResultFrame,
+    scene: Option<ConfigurationScene>,
+    shell: Option<shell_view::ShellView>,
     page: Option<FitStep>,
     path_page: Option<FitStep>,
 }
@@ -215,13 +286,7 @@ impl RmcState {
         self.loading || self.control.is_some() || self.diagnostic.is_some() || self.builder_busy
     }
     pub(crate) fn from_project(mut project: engine::Project) -> Self {
-        let error = project
-            .saved
-            .as_ref()
-            .and_then(|saved| saved.validate().err());
-        if error.is_some() {
-            project.saved = None;
-        }
+        let error = project.restore_results().err();
         let builder_error = if let Some(structure) = &project.structure {
             match engine::build_preview(structure, project.draft.repeats) {
                 Ok(configuration) => {
@@ -246,17 +311,44 @@ impl RmcState {
         state
     }
 
+    fn can_export(&self) -> bool {
+        !self.loading
+            && self.project.saved.is_some()
+            && (self.control.is_none() || self.phase == RunPhase::Paused)
+    }
+
+    fn result_frame(&self, frame: ResultFrame) -> Option<&rexafs::rmc::EnsembleState> {
+        match frame {
+            ResultFrame::Best => Some(&self.live.as_ref()?.best),
+            ResultFrame::Initial => Some(&self.live.as_ref()?.initial),
+            ResultFrame::Current if self.can_export() => {
+                match self.project.saved.as_ref()?.checkpoint.as_ref() {
+                    engine::search::Checkpoint::Rmc(c) => Some(c.current()),
+                    engine::search::Checkpoint::Evolution { .. } => None,
+                }
+            }
+            ResultFrame::Refined if self.can_export() => {
+                Some(&self.project.refinement.as_ref()?.best)
+            }
+            _ => None,
+        }
+    }
+
     fn reset_results(&mut self) {
         self.search_start = None;
         self.plot_tab = 0;
         self.details_scroll = gpui::ScrollHandle::new();
         self.fit_plot_view = 0;
-        self.show_initial = false;
+        self.frame = ResultFrame::Best;
+        self.shell = None;
         self.hide_initial_curve = false;
         self.full_history = false;
-        self.scene_key = None;
+        self.scene = None;
         self.plots.clear();
+        self.gradient_view = None;
         self.plotted_best = None;
+        self.range_residual = None;
+        self.movement_warning = None;
         self.structural_source = None;
         self.structural_key = None;
         self.structural_plots.clear();
@@ -363,11 +455,15 @@ impl RmcState {
     /// The returned line replaces whatever the footer showed before the run,
     /// which is often an unrelated path-fit R-factor. A worker error is set
     /// after this call, so it is not lost.
-    fn end_run(&mut self, phase: String) -> String {
+    fn end_run(&mut self, phase: String, gradient_only: bool) -> String {
         self.control = None;
         self.error = None;
         let unit = self.request.as_ref().map_or("attempts", |r| r.unit());
-        let status = run_end_status(&phase, self.live.as_ref().map(|p| p.completed), unit);
+        let status = if gradient_only {
+            "Gradient fit complete · checkpoint saved".into()
+        } else {
+            run_end_status(&phase, self.live.as_ref().map(|p| p.completed), unit)
+        };
         self.phase = RunPhase::Ended(phase);
         status
     }
@@ -418,14 +514,9 @@ impl StudioApp {
         if mode == self.fit_mode {
             return;
         }
-        self.rmc.scene_key = None;
+        self.rmc.scene = None;
         if mode == FitMode::Rmc {
-            if !self.rmc.project.spectrum_defaults_applied
-                && self.rmc.project.saved.is_none()
-                && self.spectrum.is_some()
-            {
-                self.use_rmc_spectrum_ranges(cx);
-            }
+            self.initialize_rmc_ranges(cx);
             self.rmc.path_page = Some(self.stage_view.fit_step);
             self.stage_view.fit_step = self.rmc.page.unwrap_or(FitStep::Structure);
         } else {
@@ -463,6 +554,7 @@ impl StudioApp {
         .to_owned();
         let mut detail = String::new();
         let mut fraction = None;
+        let mut stage = None;
         if let Some(p) = self.rmc.live.as_ref().filter(|_| !preparing) {
             let progress = (p.completed as f64 / p.limit.max(1) as f64).clamp(0., 1.);
             fraction = Some(progress as f32);
@@ -503,7 +595,15 @@ impl StudioApp {
                 }
             }
         } else if let Some(calc) = &calculation {
-            (title, detail, fraction) = phase.preparation_progress(request.absorbers().len(), calc);
+            (title, detail, fraction, stage) = phase.preparation_progress(
+                request.absorbers().len(),
+                calc,
+                request.settings.energy_refinement.is_some(),
+            );
+        } else if matches!(phase, RunPhase::Gradient { .. }) {
+            stage = Some(gradient_view::Stage::Input);
+            detail = "Preparing the initial spectrum · 0 s elapsed".into();
+            fraction = Some(0.);
         }
         let title = format!("{} · {title}", request.mode().label());
         if let Some(calc) = &calculation
@@ -532,7 +632,9 @@ impl StudioApp {
             .child(
                 Control::new(
                     div().id("rmc-progress"),
-                    if detail.is_empty() {
+                    if let Some(stage) = stage {
+                        format!("{title} · {} · {detail}", stage.label())
+                    } else if detail.is_empty() {
                         title.clone()
                     } else {
                         format!("{title} · {detail}")
@@ -545,6 +647,7 @@ impl StudioApp {
                 .flex_col()
                 .gap_1()
                 .child(title)
+                .when_some(stage, |d, current| d.child(current.strip(&t)))
                 .when(!detail.is_empty(), |d| d.child(hint(&t, detail))),
             );
         if paused {
@@ -636,7 +739,7 @@ impl StudioApp {
             }
         }
         div().flex_none().flex().flex_col().child(bar).when_some(
-            fraction.filter(|v| *v > 0.),
+            fraction.filter(|v| *v > 0.).map(|v| v.min(1.)),
             |d, width| {
                 d.child(
                     div()
@@ -788,8 +891,8 @@ impl StudioApp {
         let restoring = resume.is_some();
         let phase = match action {
             RunAction::Preview => RunPhase::Previewing,
-            RunAction::Gradient { starts, passes } => RunPhase::Gradient { starts, passes },
-            RunAction::SeedEvolution { starts } => RunPhase::Seeding { starts },
+            RunAction::Gradient { starts, passes, .. } => RunPhase::Gradient { starts, passes },
+            RunAction::SeedEvolution { starts, .. } => RunPhase::Seeding { starts },
             RunAction::Optimize if restoring => RunPhase::Restoring,
             RunAction::Optimize => RunPhase::Preparing,
         };
@@ -806,6 +909,7 @@ impl StudioApp {
         self.rmc.phase = phase;
         self.stage_view.fit_step = FitStep::Results;
         self.focus_after_rmc_action(window, cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -873,7 +977,10 @@ impl StudioApp {
                                         app.status = "RMC optimization running".into();
                                     }
                                     if finished {
-                                        app.status = app.rmc.end_run(saved.status.clone()).into();
+                                        app.status = app
+                                            .rmc
+                                            .end_run(saved.status.clone(), saved.gradient_only())
+                                            .into();
                                         if app.fit_mode == FitMode::Rmc {
                                             app.stage_view.fit_step = FitStep::Results;
                                         }
@@ -891,6 +998,8 @@ impl StudioApp {
                                         };
                                     }
                                     app.rmc.continuation = None;
+                                    app.rmc.shell = None;
+                                    app.rmc.scene = None;
                                     app.rmc.project.saved = Some(saved);
                                     refresh = true;
                                 }
@@ -1047,6 +1156,28 @@ impl StudioApp {
         })
         .detach();
     }
+    pub(crate) fn initialize_rmc_ranges(&mut self, cx: &mut Context<Self>) {
+        if self.rmc.project.spectrum_defaults_applied
+            || self.rmc.project.saved.is_some()
+            || self.rmc.is_active()
+            || self
+                .spectrum
+                .as_ref()
+                .is_none_or(|s| s.k().is_none() || s.chi().is_none())
+        {
+            return;
+        }
+        // Users can edit the form before processing finishes. Keep pending
+        // edits and ranges loaded from older projects.
+        let Ok(draft) = self.pending_rmc_draft(cx) else {
+            return;
+        };
+        if draft.transform_settings.is_some() || draft.ranges != engine::Draft::default().ranges {
+            return;
+        }
+        self.rmc.project.draft = draft;
+        self.use_rmc_spectrum_ranges(cx);
+    }
     fn use_rmc_spectrum_ranges(&mut self, cx: &mut Context<Self>) {
         let recipe = self.ui_params().clone();
         let result = self
@@ -1177,7 +1308,7 @@ impl StudioApp {
                     Ok(configuration) => {
                         app.rmc.project.configuration = Some(configuration);
                         app.rmc.project.draft.repeats = repeats;
-                        app.rmc.scene_key = None;
+                        app.rmc.scene = None;
                     }
                     Err(e) => app.rmc.builder_error = Some(e),
                 }
@@ -1192,9 +1323,7 @@ impl StudioApp {
         let Some(summary) = self.structure.summary.clone() else {
             return;
         };
-        if !self.rmc.project.spectrum_defaults_applied && self.spectrum.is_some() {
-            self.use_rmc_spectrum_ranges(cx);
-        }
+        self.initialize_rmc_ranges(cx);
         self.rmc.fields.clear();
         self.rmc.texts.clear();
         self.rmc.project.configuration = None;
@@ -1245,8 +1374,11 @@ impl StudioApp {
                         tab.track_focus(results_focus)
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
+                        if dest == FitStep::Model {
+                            app.initialize_rmc_ranges(cx);
+                        }
                         app.stage_view.fit_step = dest;
-                        app.rmc.scene_key = None;
+                        app.rmc.scene = None;
                         cx.notify();
                     })),
             );
@@ -1308,7 +1440,9 @@ impl StudioApp {
                     .when(error.contains("max_total_paths"), |bar| bar.child(
                         button(&t, "rmc-path-settings", "Path limit…", false).flex_shrink_0()
                             .on_click(cx.listener(|app, _, _, cx| {
+                                app.initialize_rmc_ranges(cx);
                                 app.stage_view.fit_step = FitStep::Model;
+                                app.rmc.scene = None;
                                 cx.notify();
                             }))))
                     .child(button(&t, "rmc-dismiss-error", "Dismiss", false).flex_shrink_0().on_click(
@@ -1351,8 +1485,11 @@ impl StudioApp {
                     .child(
                         button(&t, "rmc-back-setup", label, true).on_click(cx.listener(
                             move |app, _, window, cx| {
+                                if setup == FitStep::Model {
+                                    app.initialize_rmc_ranges(cx);
+                                }
                                 app.stage_view.fit_step = setup;
-                                app.rmc.scene_key = None;
+                                app.rmc.scene = None;
                                 app.focus_after_rmc_action(window, cx);
                                 cx.notify();
                             },
@@ -1412,7 +1549,7 @@ impl StudioApp {
             let is_cell = step == FitStep::Calculate;
             let search = self.rmc.project.draft.search;
             let evolutionary = search != engine::search::Mode::Rmc;
-            let refine_energy = self.rmc.project.draft.refine_energy;
+            let refine_energy = self.rmc.project.draft.refines_energy();
             let mut panel = div()
                 .id("rmc-settings")
                 .flex_1()
@@ -1491,7 +1628,7 @@ impl StudioApp {
                             .on_click(cx.listener(
                                 move |app, _, _, cx| {
                                     app.rmc.project.draft.absorber = z;
-                                    app.rmc.scene_key = None;
+                                    app.rmc.scene = None;
                                     cx.notify();
                                 },
                             )),
@@ -1556,10 +1693,8 @@ impl StudioApp {
                     }
                     panel = panel.child(row("Use gradients", toggle)).child(hint(
                         &t,
-                        if refine_energy {
-                            "Genetic and hybrid searches require fixed ΔE₀. Choose Fixed under Amplitude and energy, or return to RMC to refine ΔE₀."
-                        } else if !available {
-                            "Gradients require unpolarized scattering and fixed ΔE₀."
+                        if !available {
+                            "Gradients require unpolarized scattering."
                         } else if seeded {
                             "Checked fits seed the population. Gradients refine each new best structure."
                         } else {
@@ -1568,6 +1703,71 @@ impl StudioApp {
                     ));
                 }
                 if let Some(selected) = self.rmc.project.draft.enabled_gradient_starts() {
+                    let mut paths = segmented(&t);
+                    for (id, label, mode) in [
+                        ("rmc-gradient-single", "Single", GradientPaths::Single),
+                        (
+                            "rmc-gradient-single-double",
+                            "Single + double",
+                            GradientPaths::SingleAndDouble,
+                        ),
+                        (
+                            "rmc-gradient-important",
+                            "Top 95%",
+                            GradientPaths::Important,
+                        ),
+                        ("rmc-gradient-all", "All", GradientPaths::All),
+                    ] {
+                        paths = paths.child(
+                            segment(
+                                &t,
+                                id,
+                                label,
+                                self.rmc.project.draft.gradient_paths == mode,
+                                mode == GradientPaths::Single,
+                            )
+                            .description(format!("Gradient paths {label}"))
+                            .on_click(cx.listener(
+                                move |app, _, _, cx| {
+                                    app.rmc.project.draft.gradient_paths = mode;
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    }
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_1p5()
+                            .px_3()
+                            .child("Gradient paths")
+                            .child(paths.flex_none()),
+                    );
+                    let mode = self.rmc.project.draft.gradient_paths;
+                    if mode != GradientPaths::Single {
+                        let message = if mode == GradientPaths::SingleAndDouble {
+                            "Pairs and triangles guide the fit. Triangles add bond angles. The full EXAFS score also includes longer paths within these limits."
+                        } else if mode == GradientPaths::Important {
+                            "Keep all pairs and longer paths covering 95% of estimated distance sensitivity. The full score uses every path within these limits."
+                        } else {
+                            "Fit all single and multiple scattering within the limits below. Larger radii and more legs can make each pass much slower."
+                        };
+                        panel = panel
+                            .child(hint(&t, message))
+                            .child(self.rmc.fields[4].clone())
+                            .child(self.rmc.fields[5].clone());
+                        if let Ok(draft) = self.pending_rmc_draft(cx) {
+                            panel = panel.child(if draft.options.max_legs == 2 {
+                                div().text_color(t.warn).child("Two legs allow only single scattering. Choose at least 3 for multiple scattering.")
+                            } else {
+                                hint(&t, "R_eff is half the total path length. Three legs allow double scattering. Four also allow triple scattering.")
+                            });
+                        }
+                    } else {
+                        panel = panel.child(hint(&t, "Single uses distances in every shell. Choose Single + double for bond angles. Each option checks the full EXAFS score."));
+                    }
                     let mut choices = segmented(&t);
                     for starts in [1, 8, 32] {
                         let option = segment(
@@ -1607,9 +1807,9 @@ impl StudioApp {
                             off,
                         )
                         .name_if_empty(if off {
-                            "Refinement passes off".to_owned()
+                            "Structure passes off".to_owned()
                         } else {
-                            format!("Up to {passes} refinement passes")
+                            format!("Up to {passes} structure passes")
                         })
                         .w(px(42.))
                         .justify_center()
@@ -1622,7 +1822,7 @@ impl StudioApp {
                             describe(
                                 &t,
                                 option,
-                                "Off keeps the quick gradient fit. Each extra pass tries up to 64 proposals from the best checked fit and runs at most one full ReFEFF check.",
+                                "Off keeps the initial fit. Each extra pass tries up to 64 proposals from the best fit. Only a lower full score is kept.",
                             )
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.rmc.project.draft.gradient_passes = passes;
@@ -1630,11 +1830,11 @@ impl StudioApp {
                             })),
                         );
                     }
-                    panel = panel.child(row("Refinement passes", choices));
+                    panel = panel.child(row("Structure passes", choices));
                     panel = panel.child(hint(
                         &t,
                         if selected == 0 {
-                            "Choose Gradient fit for a quick check. You can start RMC from the result."
+                            "One quick fit. For higher R, try 4 structure passes and check the final 1 Å in Results → High R."
                         } else {
                             "Gradient fit refines the best start until it meets the target or stops improving. Start RMC separately in Results."
                         },
@@ -1642,7 +1842,7 @@ impl StudioApp {
                 } else if !evolutionary {
                     panel = panel.child(hint(
                         &t,
-                        "To use Gradient fit, choose fixed ΔE₀ and unpolarized scattering.",
+                        "To use Gradient fit, choose unpolarized scattering.",
                     ));
                 }
                 panel = panel
@@ -1716,6 +1916,7 @@ impl StudioApp {
                     .child(row("ΔE₀", segmented(&t)
                         .child(describe(&t, segment(&t, "rmc-energy-fixed", "Fixed", !refine_energy, true),
                             "S₀² and ΔE₀ stay fixed throughout the search.")
+                            .disabled(evolutionary)
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.rmc.project.draft.refine_energy = false; cx.notify();
                             })))
@@ -1723,14 +1924,21 @@ impl StudioApp {
                             if evolutionary {
                                 "Select RMC to refine ΔE₀. Genetic and hybrid searches require Fixed."
                             } else {
-                                "Refines theory ΔE₀ with S₀² fixed. Bounds and interval are in Advanced settings."
+                                "Refine the theoretical shift with S₀² fixed. Adjust the bounds in Advanced settings."
                             })
                             .disabled(evolutionary)
                             .when(evolutionary, |d| d.opacity(0.45).cursor_default())
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.rmc.project.draft.refine_energy = true; cx.notify();
                             })))))
-                    .child(self.rmc.fields[13].clone());
+                    .child(self.rmc.fields[13].clone())
+                    .when(!refine_energy && !evolutionary, |panel| panel.child(hint(&t,
+                        "ΔE₀ stays fixed through every structure pass. Select Refine to update it at each full check."
+                    )))
+                    .when(refine_energy, |panel| panel.child(hint(&t, format!(
+                        "Gradient fit refines ΔE₀ at the start and at each full check. RMC updates it every {} attempts. S₀² stays fixed.",
+                        count(self.rmc.project.draft.energy_refinement.interval)
+                    ))));
                 // Keep keyboard focus across the swap. Distinct action IDs prevent
                 // a delayed accessibility click on Cancel from starting a new estimate.
                 let calibration_focus = self
@@ -1837,7 +2045,7 @@ impl StudioApp {
                         .child(with_tip(
                             &t,
                             "rmc-scattering",
-                            "Exact cached paths with fixed reference potentials. Adaptive scattering is experimental and disabled.",
+                            "Path radius limits R_eff, half the closed path length. Two legs allow only single scattering. These limits apply to every full calculation and bound all gradient modes.",
                             div().flex().flex_col().gap_3().children(self.rmc.fields[3..6].iter().cloned()),
                         ))
                         .child(section_label(&t, "Physical bounds"))
@@ -1899,7 +2107,7 @@ impl StudioApp {
                                 cx.notify();
                             })),
                         );
-                    if refine_energy && !evolutionary {
+                    if refine_energy {
                         panel = panel.child(section_label(&t, "Energy refinement"));
                         for i in 24..27 {
                             panel = panel.child(self.rmc.fields[i].clone());
@@ -1942,11 +2150,12 @@ impl StudioApp {
     fn rmc_workflow_header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let step = self.stage_view.fit_step;
+        let paths = self.rmc.project.draft.gradient_paths;
         let gradient_starts = self.rmc.project.draft.enabled_gradient_starts();
         let gradient_fit = gradient_starts.zip(self.rmc.project.draft.enabled_gradient_passes());
         let run = match (self.rmc.project.draft.search, gradient_starts) {
             (engine::search::Mode::Rmc, _) | (_, None) => RunAction::Optimize,
-            (_, Some(starts)) => RunAction::SeedEvolution { starts },
+            (_, Some(starts)) => RunAction::SeedEvolution { paths, starts },
         };
         let seeded = matches!(run, RunAction::SeedEvolution { .. });
         let (action, blocker) = match step {
@@ -2029,12 +2238,12 @@ impl StudioApp {
                     describe(
                         &t,
                         button(&t, "rmc-gradient", label, false),
-                        "Try a bounded single-scattering search from each start. Keep the best structure only if its full ReFEFF score improves on the original. Start RMC separately in Results.",
+                        "Try bounded coordinate changes from each start using the selected gradient paths. Keep the best structure only if its full ReFEFF score improves on the original. Start RMC separately in Results.",
                     )
                     .disabled(!enabled)
                     .when(!enabled, |d| d.opacity(0.45).cursor_default())
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.begin_rmc(RunStart::New(RunAction::Gradient { starts, passes }), window, cx)
+                        app.begin_rmc(RunStart::New(RunAction::Gradient { paths, starts, passes }), window, cx)
                     })),
                 )
             })
@@ -2052,14 +2261,15 @@ impl StudioApp {
                             FitStep::Structure => app.use_rmc_structure(cx),
                             FitStep::Model if check_cell => {
                                 app.stage_view.fit_step = FitStep::Calculate;
-                                app.rmc.scene_key = None;
+                                app.rmc.scene = None;
                                 cx.notify();
                             }
                             FitStep::Model => app.begin_rmc(RunStart::New(run), window, cx),
                             _ => {
+                                app.initialize_rmc_ranges(cx);
                                 app.stage_view.fit_step = FitStep::Model;
+                                app.rmc.scene = None;
                                 app.rmc.advanced = false;
-                                app.rmc.scene_key = None;
                                 cx.notify();
                             }
                         }
@@ -2157,7 +2367,7 @@ impl StudioApp {
             ("Repeat b", d.repeats[1] as f64),
             ("Repeat c", d.repeats[2] as f64),
             ("Cluster radius (Å)", d.options.cluster_radius),
-            ("Path radius (Å)", d.options.path_radius),
+            ("Path radius R_eff (Å)", d.options.path_radius),
             ("Maximum path legs", d.options.max_legs as f64),
             ("Maximum displacement (Å)", d.max_displacement),
             ("Minimum distance (Å)", d.min_distance),
@@ -2179,7 +2389,10 @@ impl StudioApp {
             ("S₀² maximum", d.calibration_amplitude[1]),
             ("ΔE₀ minimum (eV)", d.energy_refinement.bounds[0]),
             ("ΔE₀ maximum (eV)", d.energy_refinement.bounds[1]),
-            ("Every N attempts", d.energy_refinement.interval as f64),
+            (
+                "RMC interval (attempts)",
+                d.energy_refinement.interval as f64,
+            ),
             (
                 "CPU workers",
                 d.workers.unwrap_or_else(engine::available_workers) as f64,
@@ -2282,7 +2495,7 @@ impl StudioApp {
                     if app.rmc.error.as_deref() == Some("RMC settings require explicit values.") {
                         app.rmc.error = None;
                     }
-                    app.rmc.scene_key = None;
+                    app.rmc.scene = None;
                     cx.notify();
                 } else if index <= 2 && matches!(event, FieldEvent::Invalid(_)) {
                     // The rejected text stays visible. Invalidate any pending
@@ -2325,7 +2538,7 @@ impl StudioApp {
                     && index == 0
                 {
                     app.rmc.project.draft.absorber_atoms = value.to_string();
-                    app.rmc.scene_key = None;
+                    app.rmc.scene = None;
                     cx.notify();
                 }
                 if let InputEvent::Committed(value) = event {
@@ -2341,7 +2554,7 @@ impl StudioApp {
                             }
                         },
                     }
-                    app.rmc.scene_key = None;
+                    app.rmc.scene = None;
                     app.rmc.error = None;
                     cx.notify();
                 }
@@ -2351,14 +2564,19 @@ impl StudioApp {
         }
     }
     pub(crate) fn restore_rmc_plots(&mut self, cx: &mut Context<Self>) {
+        self.rmc.gradient_view = None;
         self.rmc.structural_key = None;
         self.rmc.structural_source = None;
         self.rmc.plotted_best = None;
+        self.rmc.refinement_plots.clear();
         self.rebuild_rmc_plots(cx);
     }
     pub(crate) fn restyle_rmc(&mut self, cx: &mut Context<Self>) {
         for field in self.rmc.fields.iter().chain(self.rmc.continuation.iter()) {
             field.update(cx, |f, cx| f.set_theme(self.theme, cx));
+        }
+        if let Some(shell) = self.rmc.shell.as_mut() {
+            shell.restyle(self.theme, cx);
         }
         for field in &self.rmc.texts {
             field.update(cx, |f, cx| f.set_theme(self.theme, cx));
@@ -2381,9 +2599,17 @@ impl StudioApp {
             refresh_curves,
             !self.rmc.hide_initial_curve,
             self.rmc.full_history,
+            self.rmc.fit_plot_view == HIGH_R,
         ) {
             Ok(plots) => {
-                for (i, plot) in plots {
+                if refresh_curves {
+                    self.rmc.range_residual = plots.residual;
+                    self.rmc.movement_warning = engine::displacement_limit_summary(
+                        request,
+                        &progress.best.structures[0].configuration,
+                    );
+                }
+                for (i, plot) in plots.items {
                     if let Some(entity) = self.rmc.plots.get(i) {
                         entity.update(cx, |view, cx| view.set_plot_keep_view(plot, cx));
                     } else {
@@ -2394,14 +2620,21 @@ impl StudioApp {
                 }
                 self.rmc.plotted_best = Some(key);
             }
-            Err(e) => self.rmc.error = Some(e),
+            Err(e) => {
+                self.rmc.range_residual = None;
+                self.rmc.movement_warning = None;
+                self.rmc.error = Some(e);
+            }
         }
         if refresh_curves {
-            self.rmc.scene_key = None;
+            self.rmc.scene = None;
         }
     }
     fn rmc_results(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
+        if matches!(self.rmc.phase, RunPhase::Gradient { .. }) {
+            return self.rmc_gradient_view(cx);
+        }
         let saved = self
             .rmc
             .project
@@ -2412,6 +2645,7 @@ impl StudioApp {
             .and_then(engine::SavedRun::incompatible_refeff)
             .map(str::to_owned);
         let showing_saved = saved.is_some();
+        let gradient_only = saved.is_some_and(engine::SavedRun::gradient_only);
         let can_calculate = cfg!(feature = "refeff-runner");
         let can_resume = showing_saved && can_calculate && other_version.is_none();
         if showing_saved && can_calculate {
@@ -2428,14 +2662,6 @@ impl StudioApp {
                 RunPhase::Stopping => (
                     "Cancelling preparation…",
                     "Waiting for the active calculation to stop.",
-                ),
-                RunPhase::Gradient { passes: 0, .. } => (
-                    "Running gradient fit",
-                    "Trying bounded proposals. Only a better full ReFEFF score changes the structure. RMC waits for you to start it.",
-                ),
-                RunPhase::Gradient { .. } => (
-                    "Running gradient fit with refinement",
-                    "Checking the starts, then refining the best improvement until the full score stops decreasing or a limit is reached. RMC waits for you to start it.",
                 ),
                 RunPhase::Seeding { .. } => (
                     "Preparing the initial population",
@@ -2482,8 +2708,9 @@ impl StudioApp {
                 (Some(settings), Some(batch)) if self.rmc.plot_tab != 3 => {
                     let starts = batch.statistics.accepted.min(settings.population);
                     let mut line = format!(
-                        "{} · {} of {} members from gradient fits",
+                        "{} · {} · {} of {} members from gradient fits",
                         run.request.mode().label(),
+                        engine::gradient_path_summary(report, &run.request),
                         starts,
                         settings.population,
                     );
@@ -2503,9 +2730,7 @@ impl StudioApp {
             Some((summary, engine::gradient_spread(report)))
         });
         let initial_only = only_initial_fit(p);
-        let export_disabled = self.rmc.loading
-            || self.rmc.project.saved.is_none()
-            || (self.rmc.control.is_some() && self.rmc.phase != RunPhase::Paused);
+        let export_disabled = !self.rmc.can_export();
         let refine_disabled = !self.rmc.refining
             && (!can_calculate
                 || export_disabled
@@ -2519,18 +2744,18 @@ impl StudioApp {
             .px_3()
             .py_2();
         for (i, label) in [
-            "Fit plots",
-            "Structure",
-            "Convergence",
-            "Run details",
-            "Refinement",
-            "Structural evolution",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+            (0, "Fit plots"),
+            (7, "Gradient progress"),
+            (1, "Structure"),
+            (6, "Shell and angles"),
+            (5, "Structural evolution"),
+            (2, "Convergence"),
+            (3, "Run details"),
+            (4, "Refinement"),
+        ] {
             if i != self.rmc.plot_tab
                 && ((i == 2 && p.completed == 0)
+                    || (i == 7 && !gradient_only)
                     || (i == 4 && !self.rmc.refining && self.rmc.project.refinement.is_none())
                     || (i == 5 && p.structural.is_none() && p.structural_error.is_none()))
             {
@@ -2641,6 +2866,12 @@ impl StudioApp {
                 );
             }
         }
+        if self.rmc.plot_tab == 7 {
+            return out.child(self.rmc_gradient_view(cx));
+        }
+        if self.rmc.plot_tab == 6 {
+            return out.child(self.rmc_shell_view(cx));
+        }
         if self.rmc.plot_tab == 5 {
             return out.child(self.rmc_structural_view(cx));
         }
@@ -2701,11 +2932,15 @@ impl StudioApp {
                 .child(
                     readout(
                         "rmc-saved-state",
-                        format!(
-                            "{} · {} completed {unit}",
-                            self.rmc.phase.label(),
-                            count(p.completed)
-                        ),
+                        if gradient_only {
+                            "Gradient fit complete · RMC is optional".to_owned()
+                        } else {
+                            format!(
+                                "{} · {} completed {unit}",
+                                self.rmc.phase.label(),
+                                count(p.completed)
+                            )
+                        },
                     )
                     .flex_1()
                     .min_w(px(155.)),
@@ -2749,7 +2984,7 @@ impl StudioApp {
                     "rmc-resume-saved",
                     if complete {
                         "Continue optimization →"
-                    } else if p.completed == 0 && gradient.is_some() && !evolutionary {
+                    } else if gradient_only {
                         "Start RMC →"
                     } else if p.completed == 0 {
                         "Start optimization →"
@@ -2836,27 +3071,40 @@ impl StudioApp {
                         improvement,
                         "Not a goodness-of-fit percentage".into(),
                     ))
-                    .child(metric(
-                        &t,
-                        "Convergence",
-                        trend.into(),
-                        if evolutionary {
-                            "Generations do not use the RMC plateau diagnostic".into()
+                    .child(if gradient_only {
+                        if let Some(r) = self.rmc.range_residual {
+                            residual_metric(&t, "Fit range residual", r.rmin, r.rmax, r.full)
                         } else {
-                            match p.trend.status {
-                                ResidualTrendStatus::InsufficientHistory => format!(
-                                    "Need at least {} attempts",
-                                    count(p.trend.settings.minimum_attempts)
-                                ),
-                                ResidualTrendStatus::StillChanging => {
-                                    "Continue and monitor the trend".into()
+                            metric(
+                                &t,
+                                "Gradient fit",
+                                "Complete".into(),
+                                "See Gradient progress".into(),
+                            )
+                        }
+                    } else {
+                        metric(
+                            &t,
+                            "Convergence",
+                            trend.into(),
+                            if evolutionary {
+                                "Generations do not use the RMC plateau diagnostic".into()
+                            } else {
+                                match p.trend.status {
+                                    ResidualTrendStatus::InsufficientHistory => format!(
+                                        "Need at least {} attempts",
+                                        count(p.trend.settings.minimum_attempts)
+                                    ),
+                                    ResidualTrendStatus::StillChanging => {
+                                        "Continue and monitor the trend".into()
+                                    }
+                                    ResidualTrendStatus::ResidualPlateau => {
+                                        "Numerical plateau; inspect the fit".into()
+                                    }
                                 }
-                                ResidualTrendStatus::ResidualPlateau => {
-                                    "Numerical plateau; inspect the fit".into()
-                                }
-                            }
-                        },
-                    )),
+                            },
+                        )
+                    }),
             );
         }
         if let Some(request) = &self.rmc.request {
@@ -3014,29 +3262,34 @@ impl StudioApp {
                 .flex_col()
                 .gap_1()
                 .child(section("Optimization").mt(px(0.)))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Generations"
-                    } else {
-                        "Attempts"
-                    },
-                    format!("{} / {}", count(p.completed), count(p.limit)),
-                ))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Local moves accepted"
-                    } else {
-                        "Accepted"
-                    },
-                    format!("{acceptance:.1}% of {} attempts", count(attempts)),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Constraint rejected",
-                    count(p.constraint_rejected),
-                ))
+                .when(gradient_only, |d| {
+                    d.child(detail_row(&t, "RMC", "Not started"))
+                })
+                .when(!gradient_only, |d| {
+                    d.child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Generations"
+                        } else {
+                            "Attempts"
+                        },
+                        format!("{} / {}", count(p.completed), count(p.limit)),
+                    ))
+                    .child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Local moves accepted"
+                        } else {
+                            "Accepted"
+                        },
+                        format!("{acceptance:.1}% of {} attempts", count(attempts)),
+                    ))
+                    .child(detail_row(
+                        &t,
+                        "Constraint rejected",
+                        count(p.constraint_rejected),
+                    ))
+                })
                 .child(detail_row(
                     &t,
                     "Total active time",
@@ -3051,15 +3304,17 @@ impl StudioApp {
                     },
                     format!("{:.1} s", p.setup_seconds),
                 ))
-                .child(detail_row(
-                    &t,
-                    if evolutionary {
-                        "Time per generation"
-                    } else {
-                        "Time per attempt"
-                    },
-                    sec,
-                ))
+                .when(!gradient_only, |d| {
+                    d.child(detail_row(
+                        &t,
+                        if evolutionary {
+                            "Time per generation"
+                        } else {
+                            "Time per attempt"
+                        },
+                        sec,
+                    ))
+                })
                 .child(section(if showing_saved {
                     "Exact scattering cache · last session"
                 } else {
@@ -3230,15 +3485,20 @@ impl StudioApp {
                             .child(readout("rmc-about-cache", "Active path reuse is the share of active paths served without a new calculation. Even a site miss can reuse matching paths. Cache counters restart when the calculator is rebuilt."))
                             .child(readout("rmc-about-score", "The objective is the normalized R-space real + imaginary residual plus a structural penalty. R magnitude and k-space curves are diagnostic views."))
                             .child(readout("rmc-about-saves", "Checkpoints are saved after preparation, about every 30 seconds at move boundaries, and on pause, stop or completion. A saved run keeps the original spectrum, preprocessing, structure, calibration and random sequence. The cache setting applies when rebuilding the calculator."))
-                            .child(readout("rmc-about-export", "Pause before exporting the latest completed state. Export includes the checkpoint, initial/best structures, k/R curves and a convergence report.")),
+                            .child(readout("rmc-about-export", "Pause before exporting the latest completed state. Export includes the checkpoint, initial and best structures, k/R curves and convergence report. Extended XYZ preserves cells. Current RMC and separately refined structures and measured shells are included when available.")),
                     )
                 });
             return out.child(details);
         }
         let mut views = div().flex().flex_wrap().items_center().gap_2().px_3();
-        for (i, label) in ["k + R magnitude", "R real + imaginary", "All four plots"]
-            .into_iter()
-            .enumerate()
+        for (i, label) in [
+            "k + R magnitude",
+            "R real + imaginary",
+            "All four plots",
+            "High R",
+        ]
+        .into_iter()
+        .enumerate()
         {
             views = views.child(
                 chip(
@@ -3248,7 +3508,12 @@ impl StudioApp {
                     self.rmc.fit_plot_view == i,
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
+                    let zoom_changed = (app.rmc.fit_plot_view == HIGH_R) != (i == HIGH_R);
                     app.rmc.fit_plot_view = i;
+                    if zoom_changed {
+                        app.rmc.plots.clear();
+                        app.rebuild_rmc_plots(cx);
+                    }
                     cx.notify();
                 })),
             );
@@ -3278,7 +3543,8 @@ impl StudioApp {
         }
         let mut legend = div().flex().flex_wrap().items_center().gap_3();
         for (i, label) in ["Experimental", "Initial", "Best"].into_iter().enumerate() {
-            if (i == 1 && self.rmc.hide_initial_curve) || (i == 2 && initial_only) {
+            if (i == 1 && self.rmc.hide_initial_curve && !initial_only) || (i == 2 && initial_only)
+            {
                 continue;
             }
             legend = legend.child(
@@ -3296,7 +3562,27 @@ impl StudioApp {
             );
         }
         out = out.child(views.child(div().flex_1()).child(legend));
+        if let Some(range) = self.rmc.range_residual {
+            let frame = if initial_only { "Initial" } else { "Best" };
+            out = out.child(div().px_3().pt_1().child(with_tip(
+                &t, "rmc-range-info",
+                "Squared error of the real and imaginary curves divided by experimental power in each interval. This uses the plotted k window without the objective’s extra R taper. Smaller is better.",
+                readout("rmc-range-residual", format!("{frame} · {}", range.summary()))
+                    .text_size(px(12.)).whitespace_normal(),
+            )));
+        }
+        if let Some(message) = &self.rmc.movement_warning {
+            out = out.child(
+                readout("rmc-displacement-limit", message.clone())
+                    .px_3()
+                    .pt_1()
+                    .text_size(px(11.5))
+                    .text_color(t.warn)
+                    .whitespace_normal(),
+            );
+        }
         let indices: &[usize] = match self.rmc.fit_plot_view {
+            HIGH_R => &[1, 0],
             1 => &[2, 3],
             2 => &[0, 1, 2, 3],
             _ => &[0, 1],
@@ -3311,27 +3597,26 @@ impl StudioApp {
             }
             grid = grid.child(row);
         }
-        out.child(grid).child(div().px_3().pb_2().child(hint(&t, if initial_only {
+        out.child(grid).child(div().px_3().pb_2().child(hint(&t, if self.rmc.fit_plot_view == HIGH_R {
+            "The plot shows the upper end of the fit window with nearby context. The residual uses both real and imaginary parts, so phase errors remain visible."
+        } else if initial_only {
             "Compare the initial calculation with the experiment inside the fit ranges shown above."
         } else {
             "Curves can extend outside the fit ranges. The best fit and best structure refer to the same state."
         })))
     }
     fn rmc_structure_panel(&mut self, result: bool, cx: &mut Context<Self>) -> gpui::Div {
+        if result && self.rmc.result_frame(self.rmc.frame).is_none() {
+            self.rmc.frame = ResultFrame::Best;
+        }
+        let frame = result.then_some(self.rmc.frame);
+        let selected = frame.and_then(|f| self.rmc.result_frame(f));
         let configuration = if result {
-            self.rmc
-                .live
-                .as_ref()
-                .and_then(|p| {
-                    if self.rmc.show_initial {
-                        p.initial.structures.first()
-                    } else {
-                        p.best.structures.first()
-                    }
-                })
-                .map(|s| s.configuration.clone())
+            selected
+                .and_then(|s| s.structures.first())
+                .map(|s| &s.configuration)
         } else {
-            self.rmc.project.configuration.clone()
+            self.rmc.project.configuration.as_ref()
         };
         let Some(configuration) = configuration else {
             return div()
@@ -3346,47 +3631,53 @@ impl StudioApp {
                 .map(|r| r.absorbers().to_vec())
                 .unwrap_or_default()
         } else {
-            engine::selected_absorbers(&configuration, &self.rmc.project.draft).unwrap_or_default()
+            engine::selected_absorbers(configuration, &self.rmc.project.draft).unwrap_or_default()
         };
-        let score = self
-            .rmc
-            .live
-            .as_ref()
-            .map_or(0, |p| p.best.evaluation.score.to_bits());
-        let key = (configuration.atoms.len(), score, self.rmc.show_initial);
-        if self.rmc.scene_key != Some(key) {
-            self.structure.scene = Some(Arc::new(configuration_scene(&configuration, &source)));
-            self.rmc.scene_key = Some(key);
-        }
-        let canvas = self.molecule_canvas(cx);
+        let score = selected.map_or(0, |s| s.evaluation.score.to_bits());
+        let key = (frame, configuration.atoms.len(), score);
         let mut out = div().flex_1().min_w_0().min_h_0().flex().flex_col();
-        let mut bar = div().flex().flex_wrap().gap_2().p_2().child(format!(
-            "{} atoms · {}",
-            configuration.atoms.len(),
-            if configuration.cell.is_some() {
-                "Periodic supercell"
-            } else {
-                "Finite cluster"
-            }
-        ));
+        let mut bar = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .child(format!(
+                "{} atoms · {}",
+                configuration.atoms.len(),
+                if configuration.cell.is_some() {
+                    "Periodic supercell"
+                } else {
+                    "Finite cluster"
+                }
+            ));
         if result {
-            for (i, label) in ["Best structure", "Initial structure"]
-                .into_iter()
-                .enumerate()
+            for (i, (choice, label)) in [
+                (ResultFrame::Best, "Best"),
+                (ResultFrame::Initial, "Initial"),
+                (ResultFrame::Current, "Current"),
+                (ResultFrame::Refined, "Refined"),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                bar = bar.child(
-                    chip(
-                        &self.theme,
-                        ("rmc-structure-state", i),
-                        label,
-                        self.rmc.show_initial == (i == 1),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.rmc.show_initial = i == 1;
-                        app.rmc.scene_key = None;
-                        cx.notify();
-                    })),
-                );
+                if self.rmc.result_frame(choice).is_some() {
+                    bar = bar.child(
+                        chip(
+                            &self.theme,
+                            ("rmc-structure-state", i),
+                            label,
+                            self.rmc.frame == choice,
+                        )
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.rmc.frame = choice;
+                            cx.notify();
+                        })),
+                    );
+                }
+            }
+            if let Some(state) = selected {
+                bar = bar.child(format!("Objective {:.6}", state.evaluation.score));
             }
         }
         if let Some(cell) = configuration.cell {
@@ -3397,7 +3688,44 @@ impl StudioApp {
                 length(cell[2])
             ));
         }
-        bar = bar.child(div().flex_1()).child(
+        bar = bar.child(div().flex_1());
+        if let Some(frame) = frame {
+            let can_save = self.rmc.can_export();
+            bar = bar.child(describe(
+                &self.theme,
+                button(&self.theme, "rmc-save-xyz", "Save structure…", false)
+                    .disabled(!can_save)
+                    .when(!can_save, |b| b.opacity(0.45).cursor_default()),
+                if can_save {
+                    "Save this structure as Extended XYZ with full precision and any periodic cell. Choose .xyz for coordinates only."
+                } else {
+                    "Pause the run to save a structure from its checkpoint."
+                },
+            ).on_click(cx.listener(move |app, _, _, cx| {
+                if !app.rmc.can_export() || app.rmc.scene.as_ref().is_none_or(|s| s.key != key) { return; }
+                let Some(state) = app.rmc.result_frame(frame) else { return };
+                let configuration = state.structures[0].configuration.clone();
+                let name = frame.name();
+                let home = crate::settings::home_dir().unwrap_or_else(std::env::temp_dir);
+                let request = cx.prompt_for_new_path(&home, Some(&format!("{name}.extxyz")));
+                let project = app.project_generation;
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(Some(path))) = request.await else { return };
+                    let result = cx.background_spawn(async move {
+                        save_rmc_xyz(path, &configuration)
+                    }).await;
+                    this.update(cx, |app, cx| {
+                        if app.project_generation != project { return }
+                        match result {
+                            Ok(path) => app.status = format!("Saved {name} structure to {}", path.display()).into(),
+                            Err(error) => app.record_job_error("Save RMC structure", error),
+                        }
+                        cx.notify();
+                    }).ok();
+                }).detach();
+            })));
+        }
+        bar = bar.child(
             button(&self.theme, "rmc-reset-view", "Reset view", false).on_click(cx.listener(
                 |app, _, _, cx| {
                     app.structure.camera = Default::default();
@@ -3425,6 +3753,17 @@ impl StudioApp {
             })
             .collect::<Vec<_>>()
             .join(" · ");
+        let image = if let Some(cached) = self.rmc.scene.as_ref().filter(|s| s.key == key) {
+            cached.image.clone()
+        } else {
+            let image = Arc::new(configuration_scene(configuration, &source));
+            self.rmc.scene = Some(ConfigurationScene {
+                key,
+                image: image.clone(),
+            });
+            image
+        };
+        let canvas = self.rmc_molecule_canvas(image, cx);
         out = out
             .child(bar)
             .child(
@@ -3482,6 +3821,7 @@ impl StudioApp {
                             app.rmc.refining = false;
                             match result {
                                 Ok(result) => {
+                                    app.rmc.scene = None;
                                     app.rmc.project.refinement = Some(Box::new(result));
                                     app.rmc.refinement_plots.clear();
                                 }
@@ -3559,9 +3899,10 @@ impl StudioApp {
         }
         out = out.child(legend);
         if self.rmc.refinement_plots.is_empty() {
-            match result_plots(&display, &saved.request, t, true, true, false) {
+            match result_plots(&display, &saved.request, t, true, true, false, false) {
                 Ok(plots) => {
                     self.rmc.refinement_plots = plots
+                        .items
                         .into_iter()
                         .take(2)
                         .map(|(_, plot)| plot_builder(plot).interactive().build(cx))
@@ -3661,7 +4002,7 @@ impl StudioApp {
             if preview.needs_refresh() {
                 return Err("Estimate calibration again with this version of ReFEFF.".into());
             }
-            if engine::diagnostics::input_key(&request)? != preview.input {
+            if !preview.matches_request(&request, false)? {
                 return Err(
                     "Inputs changed. Estimate calibration again before applying it.".into(),
                 );
@@ -3683,7 +4024,8 @@ impl StudioApp {
                 &draft,
                 request.source,
             )?;
-            preview.applied_input = Some(engine::diagnostics::input_key(&applied)?);
+            let options = engine::diagnostics::calibration_options(&applied, &preview.settings)?;
+            preview.applied_input = Some(engine::diagnostics::input_key(&applied, Some(options))?);
             self.rmc.project.draft = draft;
             self.rmc.fields.clear();
             self.rmc.texts.clear();
@@ -3704,6 +4046,7 @@ impl StudioApp {
         };
         let refinement = self.rmc.project.refinement.clone();
         let calibration = self.rmc.project.calibration.clone();
+        let shell = self.rmc.shell.as_ref().and_then(|s| s.current(&saved, cx));
         let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -3723,6 +4066,7 @@ impl StudioApp {
                             &saved,
                             refinement.as_deref(),
                             calibration.as_deref(),
+                            shell.as_deref(),
                         )
                     })
                     .await;
@@ -3769,7 +4113,7 @@ const FIELD_LABELS: [&str; 39] = [
     "S₀² maximum",
     "ΔE₀ minimum",
     "ΔE₀ maximum",
-    "Every N attempts",
+    "RMC interval",
     "CPU workers",
     "Cache memory",
     "Distance min",
@@ -3783,6 +4127,38 @@ const FIELD_LABELS: [&str; 39] = [
     "Moves per child",
     "Catalogue path limit",
 ];
+fn save_rmc_xyz(mut path: PathBuf, frame: &Configuration) -> Result<PathBuf, String> {
+    use std::io::Write;
+    let inferred = path.extension().is_none();
+    if inferred {
+        path.set_extension("extxyz");
+    }
+    let extension = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let data = if extension.eq_ignore_ascii_case("extxyz") {
+        frame.to_extxyz()
+    } else if extension.eq_ignore_ascii_case("xyz") {
+        frame.to_xyz()
+    } else {
+        return Err("Use .extxyz to keep the cell or .xyz for coordinates only.".into());
+    }
+    .map_err(|e| e.to_string())?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().ok_or("Choose an export folder.")?)
+            .map_err(|e| e.to_string())?;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    // The native picker only confirms overwriting the exact path it returned.
+    if inferred {
+        file.persist_noclobber(&path)
+    } else {
+        file.persist(&path)
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 fn hint(t: &crate::theme::Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {
     div()
         .text_size(px(11.5))
@@ -3851,6 +4227,21 @@ fn detail_row(
 // the scores themselves when a relative decrease would be misleading.
 fn objective_reduction(initial: f64, best: f64) -> Option<f64> {
     (initial > 0. && best >= 0.).then(|| 100. * ((initial - best) / initial))
+}
+
+fn residual_metric(
+    t: &crate::theme::Theme,
+    label: &'static str,
+    start: f64,
+    end: f64,
+    power: Option<f64>,
+) -> Control {
+    let reading = power.map_or_else(|| "Unavailable".into(), |v| format!("{:.2}%", 100. * v));
+    describe(
+        t,
+        metric(t, label, reading, format!("{start:.2}–{end:.2} Å")),
+        "Squared complex error divided by measured power over the labeled range, before the R taper. Smaller is better.",
+    )
 }
 
 fn metric(t: &crate::theme::Theme, label: &'static str, value: String, detail: String) -> Control {
@@ -4020,6 +4411,12 @@ fn only_initial_fit(p: &Progress) -> bool {
     p.completed == 0 && p.initial == p.best
 }
 
+const HIGH_R: usize = 3;
+struct ResultPlots {
+    items: Vec<(usize, Plot)>,
+    residual: Option<engine::range_residual::Comparison>,
+}
+
 fn result_plots(
     p: &Progress,
     request: &Request,
@@ -4027,10 +4424,12 @@ fn result_plots(
     refresh_curves: bool,
     show_initial: bool,
     full_history: bool,
-) -> Result<Vec<(usize, Plot)>, String> {
+    high_r: bool,
+) -> Result<ResultPlots, String> {
     use rexafs::rmc::{Objective, transform_spectrum_fourier};
     engine::validate_progress(p, request)?;
     let mut out = Vec::new();
+    let mut residual = None;
     if refresh_curves {
         let dataset = request
             .problem
@@ -4046,10 +4445,24 @@ fn result_plots(
             ("Initial", &p.initial.evaluation.datasets[0].chi),
             ("Best", &p.best.evaluation.datasets[0].chi),
         ];
-        let mut kp = Plot::new()
-            .theme(theme.plot_theme())
-            .xlabel("k (Å⁻¹)")
-            .ylabel(crate::plotting::chik_label(weight));
+        let (left, right) = if high_r {
+            ((transform.rmax - 1.15).max(0.), transform.rmax + 0.15)
+        } else {
+            (0., transform.rmax + 1.)
+        };
+        let mut kp = if high_r {
+            Plot::new()
+                .theme(theme.plot_theme())
+                .xlabel("R (Å)")
+                .ylabel("|Δχ(R)|")
+                .xlim(left, right)
+        } else {
+            Plot::new()
+                .theme(theme.plot_theme())
+                .xlabel("k (Å⁻¹)")
+                .ylabel(crate::plotting::chik_label(weight))
+        };
+        let mut measured: Option<rexafs::fitting::transform::TransformOutput> = None;
         let mut rs: Vec<_> = ["|χ(R)|", "Re χ(R)", "Im χ(R)"]
             .iter()
             .map(|name| {
@@ -4057,39 +4470,74 @@ fn result_plots(
                     .theme(theme.plot_theme())
                     .xlabel("R (Å)")
                     .ylabel(*name)
-                    .xlim(0., transform.rmax + 1.)
+                    .xlim(left, right)
             })
             .collect();
         let initial_only = only_initial_fit(p);
         for (i, (label, chi)) in curves.into_iter().enumerate() {
-            if (i == 1 && !show_initial) || (i == 2 && initial_only) {
+            if (i == 1 && !show_initial && !initial_only) || (i == 2 && initial_only) {
                 continue;
             }
             let a =
                 transform_spectrum_fourier(&dataset.exafs.k, chi, dataset.exafs.kweight, transform)
                     .map_err(|e| e.to_string())?;
-            let weighted: Vec<_> = dataset
-                .exafs
-                .k
-                .iter()
-                .zip(chi)
-                .map(|(k, x)| x * k.powf(weight))
-                .collect();
-            kp = kp
-                .line(&dataset.exafs.k, &weighted)
-                .label(label)
-                .color(crate::plotting::trace_color(&theme, i))
-                .into();
+            let grid = a.r_space.r.as_slice();
+            let points = if high_r {
+                grid.partition_point(|&r| r < left)..grid.partition_point(|&r| r <= right)
+            } else {
+                0..grid.len()
+            };
+            if let Some(observed) = &measured {
+                if i == 2 || initial_only {
+                    residual = Some(engine::range_residual::compare(
+                        observed,
+                        &a.r_space,
+                        transform.rmin,
+                        transform.rmax,
+                    ));
+                }
+                if high_r {
+                    let error: Vec<_> = points
+                        .clone()
+                        .map(|j| {
+                            (a.r_space.chir_re[j] - observed.chir_re[j])
+                                .hypot(a.r_space.chir_im[j] - observed.chir_im[j])
+                        })
+                        .collect();
+                    kp = kp
+                        .line(&grid[points.clone()], &error)
+                        .label(label)
+                        .color(crate::plotting::trace_color(&theme, i))
+                        .into();
+                }
+            }
+            if !high_r {
+                let weighted: Vec<_> = dataset
+                    .exafs
+                    .k
+                    .iter()
+                    .zip(chi)
+                    .map(|(k, x)| x * k.powf(weight))
+                    .collect();
+                kp = kp
+                    .line(&dataset.exafs.k, &weighted)
+                    .label(label)
+                    .color(crate::plotting::trace_color(&theme, i))
+                    .into();
+            }
             for (plot, y) in
                 rs.iter_mut()
                     .zip([&a.r_space.chir_mag, &a.r_space.chir_re, &a.r_space.chir_im])
             {
                 *plot = plot
                     .clone()
-                    .line(a.r_space.r.as_slice(), y.as_slice())
+                    .line(&grid[points.clone()], &y.as_slice()[points.clone()])
                     .label(label)
                     .color(crate::plotting::trace_color(&theme, i))
                     .into();
+            }
+            if i == 0 {
+                measured = Some(a.r_space);
             }
         }
 
@@ -4144,12 +4592,53 @@ fn result_plots(
         .color(crate::plotting::trace_color(&theme, 2))
         .into();
     out.push((4, trend));
-    Ok(out)
+    Ok(ResultPlots {
+        items: out,
+        residual,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn displacement_warning_counts_only_atoms_at_the_limit() {
+        let request = engine::tests::request();
+        let mut frame = request.problem.structures[0].configuration.clone();
+        assert!(engine::displacement_limit_summary(&request, &frame).is_none());
+        frame.atoms[0].position[2] += request.settings.moves.max_displacement.unwrap() - 1e-14;
+        frame.atoms[1].position[2] += 0.03;
+        let text = engine::displacement_limit_summary(&request, &frame).unwrap();
+        assert!(text.starts_with("1 of 2 atoms reached"));
+    }
+
+    #[test]
+    fn save_displayed_structure_respects_format_and_only_replaces_confirmed_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = Configuration {
+            atoms: vec![rexafs::rmc::Atom {
+                atomic_number: 29,
+                position: [-0.17, 0., 1.],
+            }],
+            cell: Some([[4., 0., 0.], [0., 4., 0.], [0., 0., 4.]]),
+        };
+        let base = dir.path().join("best");
+        let cell = save_rmc_xyz(base.clone(), &frame).unwrap();
+        assert_eq!(cell, base.with_extension("extxyz"));
+        assert!(save_rmc_xyz(base.clone(), &frame).is_err());
+        assert_eq!(
+            std::fs::read_to_string(cell).unwrap(),
+            frame.to_extxyz().unwrap()
+        );
+        let xyz = save_rmc_xyz(base.with_extension("XYZ"), &frame).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(xyz).unwrap(),
+            frame.to_xyz().unwrap()
+        );
+        assert!(save_rmc_xyz(base.with_extension("rxs"), &frame).is_err());
+        assert!(!base.with_extension("rxs").exists());
+    }
 
     #[test]
     fn gradient_preparation_distinguishes_sites_starts_passes_and_population_fill() {
@@ -4158,6 +4647,8 @@ mod tests {
             elapsed_seconds: 7.,
             gradient_starts: 0,
             gradient_passes: 0,
+            #[cfg(feature = "refeff-runner")]
+            gradient: None,
             cache: engine::CacheStats {
                 requests: 1,
                 ..Default::default()
@@ -4169,26 +4660,88 @@ mod tests {
             starts: 1,
             passes: 4,
         };
-        assert_eq!(single.preparation_progress(2, &calc).2, Some(0.5));
+        let (_, _, fraction, stage) = single.preparation_progress(2, &calc, false);
+        assert_eq!(fraction, Some(0.5));
+        assert_eq!(stage, Some(gradient_view::Stage::Input));
+        for (done, activity) in [(3, "Scanning"), (5, "Refining"), (7, "Verifying")] {
+            calc.cache.requests = done;
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, true);
+            assert!(detail.contains(activity) && detail.contains("ΔE₀"));
+            assert_eq!(fraction, Some(done as f32 / 8.));
+            assert_eq!(stage, Some(gradient_view::Stage::Input));
+        }
+        // Even a one-absorber model should show progress between scans.
+        for phase in [RunPhase::Previewing, RunPhase::Preparing] {
+            for done in 1..=3 {
+                calc.cache.requests = done;
+                let (_, detail, fraction, stage) = phase.preparation_progress(1, &calc, true);
+                assert!(detail.contains("ΔE₀"));
+                assert_eq!(fraction, Some(done as f32 / 4.));
+                assert_eq!(stage, None);
+            }
+        }
         calc.cache.requests = 2;
-        let (_, detail, fraction) = single.preparation_progress(2, &calc);
-        assert!(detail.contains("Fitting and checking"));
+        let (_, detail, fraction, _) = single.preparation_progress(2, &calc, false);
+        assert!(detail.contains("Preparing results"));
         assert_eq!(fraction, None);
         calc.gradient_starts = 1;
         calc.gradient_passes = 3;
-        let (title, _, fraction) = single.preparation_progress(2, &calc);
-        assert!(title.contains("3 / 4 refinement passes"));
-        assert_eq!(fraction, Some(0.75));
+        let (title, _, fraction, _) = single.preparation_progress(2, &calc, false);
+        assert!(!title.contains("Structure pass"));
+        assert_eq!(fraction, None);
 
+        #[cfg(feature = "refeff-runner")]
+        {
+            use gradient_view::Stage;
+            use rexafs::rmc::GradientActivity;
+            calc.gradient = Some(GradientActivity::Derivatives {
+                scanned: 2,
+                sites: 2,
+                calculations: 1024,
+            });
+            let (title, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
+            assert!(title.contains("Structure pass 4 of 4"));
+            assert_eq!(stage, Some(Stage::Derivatives));
+            assert!(detail.contains("1,024 path derivatives"));
+            assert!(detail.contains("2 / 2 sites scanned"));
+            assert_eq!(fraction, None);
+            calc.gradient = Some(GradientActivity::Trials {
+                tried: 32,
+                limit: 64,
+                improved: 7,
+            });
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
+            assert_eq!(stage, Some(Stage::Moves));
+            assert!(detail.contains("32 / 64 trials"));
+            assert_eq!(fraction, Some(0.5));
+            calc.gradient = Some(GradientActivity::FullCheck {
+                sites: 1,
+                total: 2,
+                retry: 1,
+            });
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
+            assert_eq!(stage, Some(Stage::Check));
+            assert!(detail.contains("retry 1"));
+            assert!(detail.contains("1 / 2 sites calculated"));
+            assert_eq!(fraction, Some(0.5));
+            for (sites, action) in [(1, "Refining"), (2, "Refining"), (3, "Verifying")] {
+                calc.cache.requests = 24;
+                calc.gradient = Some(GradientActivity::Energy { sites, total: 2 });
+                let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, true);
+                assert_eq!(stage, Some(Stage::Check));
+                assert!(detail.contains(action) && detail.contains("ΔE₀"));
+                assert_eq!(fraction, Some(sites as f32 / 4.));
+            }
+            calc.gradient = None;
+        }
         let seeding = RunPhase::Seeding { starts: 8 };
         calc.gradient_passes = 0;
         calc.gradient_starts = 6;
-        let (title, _, fraction) = seeding.preparation_progress(2, &calc);
-        assert!(title.contains("6 / 8 starts checked"));
-        assert_eq!(fraction, Some(0.75));
+        let (title, _, _, _) = seeding.preparation_progress(2, &calc, false);
+        assert!(title.contains("Start 7 of 8"));
         calc.gradient_starts = 8;
         calc.description = "Calculating scattering".into();
-        let (title, detail, fraction) = seeding.preparation_progress(2, &calc);
+        let (title, detail, fraction, _) = seeding.preparation_progress(2, &calc, false);
         assert_eq!(title, "Filling the initial population");
         assert_eq!(detail, "Calculating scattering · 7 s elapsed");
         assert_eq!(fraction, None);
@@ -4204,10 +4757,14 @@ mod tests {
     }
 
     #[test]
-    fn gradient_starts_require_fixed_energy_unpolarized_data_and_opt_in_for_evolution() {
+    fn gradient_defaults_refine_energy_and_preserve_the_choice_across_search_modes() {
         let mut draft = engine::Draft::default();
+        assert_eq!(draft.gradient_paths, GradientPaths::SingleAndDouble);
+        assert_eq!(draft.options.max_legs, 4);
         assert_eq!(draft.enabled_gradient_starts(), Some(1));
-        assert_eq!(draft.enabled_gradient_passes(), Some(0));
+        assert!(draft.refines_energy());
+        assert_eq!(draft.enabled_gradient_passes(), Some(4));
+        draft.gradient_paths = GradientPaths::All;
         draft.gradient_starts = 8;
         draft.gradient_passes = 32;
         for mode in [engine::search::Mode::Genetic, engine::search::Mode::Hybrid] {
@@ -4217,18 +4774,17 @@ mod tests {
             draft.seed_evolution = true;
             assert_eq!(draft.enabled_gradient_starts(), Some(8));
             assert_eq!(draft.enabled_gradient_passes(), None);
-            draft.refine_energy = true;
-            assert_eq!(draft.enabled_gradient_starts(), None);
-            draft.refine_energy = false;
+            assert!(!draft.refines_energy());
+            assert_eq!(draft.enabled_gradient_starts(), Some(8));
             draft.options.polarization = Some([1., 0., 0.]);
             assert_eq!(draft.enabled_gradient_starts(), None);
             draft.options.polarization = None;
             draft.seed_evolution = false;
         }
         draft.search = engine::search::Mode::Rmc;
-        draft.refine_energy = true;
-        assert_eq!(draft.enabled_gradient_starts(), None);
-        assert_eq!(draft.enabled_gradient_passes(), None);
+        assert!(draft.refines_energy());
+        assert_eq!(draft.enabled_gradient_starts(), Some(8));
+        assert_eq!(draft.enabled_gradient_passes(), Some(32));
         draft.refine_energy = false;
         draft.options.polarization = Some([1., 0., 0.]);
         assert_eq!(draft.enabled_gradient_starts(), None);
@@ -4246,7 +4802,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            state.end_run("Stopped".into()),
+            state.end_run("Stopped".into(), false),
             "RMC stopped before preparation finished"
         );
         assert_eq!(state.phase, RunPhase::Ended("Stopped".into()));
@@ -4254,6 +4810,10 @@ mod tests {
         assert_eq!(
             run_end_status("Stopped", Some(1_499), "attempts"),
             "RMC stopped · 1,499 completed attempts · checkpoint saved"
+        );
+        assert_eq!(
+            state.end_run("Gradient fit finished".into(), true),
+            "Gradient fit complete · checkpoint saved"
         );
     }
     #[test]
@@ -4351,6 +4911,7 @@ mod tests {
         let queued = state
             .display_events(
                 RunAction::Gradient {
+                    paths: Default::default(),
                     starts: 32,
                     passes: 4,
                 },
@@ -4385,7 +4946,10 @@ mod tests {
         std::fs::copy(&path, &preview).unwrap();
         let cancelled = state
             .display_events(
-                RunAction::SeedEvolution { starts: 8 },
+                RunAction::SeedEvolution {
+                    paths: Default::default(),
+                    starts: 8,
+                },
                 false,
                 true,
                 prepared(),
@@ -4462,11 +5026,34 @@ mod tests {
         state.request = Some(pending);
         state.live = Some(live);
         state.plot_tab = 3;
-        state.show_initial = true;
+        state.frame = ResultFrame::Initial;
         state.restore_saved();
         assert_eq!(state.plot_tab, 0);
-        assert!(!state.show_initial);
+        assert_eq!(state.frame, ResultFrame::Best);
         assert_eq!(state.phase, RunPhase::Saved);
+        assert!(state.scene.is_none());
+        assert!(state.can_export());
+        assert!(state.result_frame(ResultFrame::Refined).is_none());
+        assert_eq!(
+            state.result_frame(ResultFrame::Current),
+            state.result_frame(ResultFrame::Initial)
+        );
+        let preview = state.live.as_ref().unwrap();
+        for high_r in [false, true] {
+            // An old "hide initial" choice must not hide the only calculation.
+            let display = result_plots(
+                preview,
+                state.request.as_ref().unwrap(),
+                crate::theme::Theme::light(),
+                true,
+                false,
+                false,
+                high_r,
+            )
+            .unwrap();
+            assert!(display.residual.unwrap().full.is_some());
+            assert_eq!(display.items.len(), 5);
+        }
         assert_eq!(state.request.unwrap().source.label, original);
         assert_eq!(state.live.unwrap().completed, 0);
         assert_eq!(state.recovery, Some(path));

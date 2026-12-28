@@ -477,7 +477,16 @@ mod tests {
         let lock = installation_lock(&target).unwrap();
         assert!(installation_lock(&target).is_err());
         drop(lock);
-        assert!(installation_lock(&target).is_ok());
+        // A process spawning in another test can briefly hold a copy of
+        // the descriptor until exec. Still require release after the drop.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while let Err(error) = installation_lock(&target) {
+            assert!(
+                Instant::now() < deadline,
+                "Cannot reacquire the lock: {error}"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

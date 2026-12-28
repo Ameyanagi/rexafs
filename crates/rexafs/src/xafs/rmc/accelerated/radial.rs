@@ -1,4 +1,4 @@
-//! Tabulate only the varying two-leg terms of the prepared model.
+//! Tabulate varying pairs and retain the requested multiple-scattering sites.
 use super::*;
 use ::refeff::exafs_gradient::{RadialTable, ScatteringPair, SingleScatteringModel};
 use std::ops::Range;
@@ -14,16 +14,14 @@ struct Response {
 impl PreparedRefeffCalculator {
     pub(in crate::xafs::rmc) fn radial_model(
         &mut self,
-        checkpoint: &RmcCheckpoint,
-        prepared: &PreparedEnsemble,
+        session: &RmcSession,
+        anchor: &EnsembleState,
         movable: &mut [bool],
         limits: &[f64],
         report: &mut GradientReport,
         deadline: Instant,
-    ) -> Result<(SingleScatteringModel, Vec<f64>), RmcError> {
-        let problem = checkpoint.problem();
-        let initial = checkpoint.initial();
-        let settings = checkpoint.settings();
+    ) -> Result<(SingleScatteringModel, Vec<f64>, MultiplePlan), RmcError> {
+        let (problem, settings, prepared, _) = session.audit_context();
         require(
             self.settings.basis == ScatteringBasis::Exact
                 && self.settings.moments.is_none()
@@ -37,6 +35,18 @@ impl PreparedRefeffCalculator {
             "the gradient and prepared calculator need the same reference coordinates",
         )?;
         let cutoff = self.settings.catalogue.radius;
+        // Pairs and triangles must use the same theoretical k. The measured
+        // grid, Fourier projection and displacement reference never change.
+        let grids = if anchor.delta_e0.is_empty() {
+            prepared.grids.clone()
+        } else {
+            problem
+                .datasets
+                .iter()
+                .zip(&anchor.delta_e0)
+                .map(|(data, &shift)| engine::grid_at_shift(&data.exafs.k, shift))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut residual = Vec::new();
         let mut columns: Vec<Range<usize>> = Vec::new();
         let mut responses: Vec<Response> = Vec::new();
@@ -47,6 +57,7 @@ impl PreparedRefeffCalculator {
             .map(|p| p.minimum)
             .fold(settings.moves.min_distance, f64::min);
         let mut pairs = Vec::new();
+        let mut sites = Vec::new();
         for (d, data) in problem.datasets.iter().enumerate() {
             let mut environments = HashMap::new();
             require(
@@ -62,7 +73,7 @@ impl PreparedRefeffCalculator {
             let first = residual.len();
             residual.extend(
                 prepared.objectives[d]
-                    .gradient_residual(&data.exafs, &initial.evaluation.datasets[d].chi)?,
+                    .gradient_residual(&data.exafs, &anchor.evaluation.datasets[d].chi)?,
             );
             columns.push(first..residual.len());
             let mut first_atom = 0;
@@ -77,13 +88,27 @@ impl PreparedRefeffCalculator {
                         configuration: c,
                         absorber,
                         edge: data.exafs.edge,
-                        k: &prepared.grids[d],
+                        k: &grids[d],
                         options: data.refeff.as_ref(),
                         paths: false,
                     };
                     let key = self.key(request)?;
                     self.ensure(&key, request)?;
                     let site = &self.contexts[&key];
+                    if report.settings.paths != GradientPaths::Single
+                        && self.settings.catalogue.max_legs > 2
+                        && weight != 0.
+                    {
+                        sites.push(multiple::DerivativeSite {
+                            key,
+                            dataset: d,
+                            structure: s,
+                            first_atom,
+                            weight,
+                            context: Arc::clone(&site.context),
+                            catalogue: Arc::clone(&site.catalogue),
+                        });
+                    }
                     let indices = environments
                         .entry(site.context.identity().to_owned())
                         .or_insert_with(HashMap::new);
@@ -172,6 +197,10 @@ impl PreparedRefeffCalculator {
             remaining_bytes -= (intervals + 1) * row_bytes;
             plans.push((response, intervals));
         }
+        let work = self.monitor.gradient_work(GradientActivity::Radial {
+            samples: 0,
+            total: report.radial_samples,
+        });
         for (response, intervals) in plans {
             let Response {
                 context,
@@ -186,8 +215,11 @@ impl PreparedRefeffCalculator {
                     .map(|i| {
                         check_control(Some((&self.cancellation, deadline)))?;
                         let radius = lower + (upper - lower) * (i as f64 / intervals as f64);
-                        let chi = context.sample_radial(element, radius, &prepared.grids[d])?;
-                        prepared.objectives[d].gradient_projection(&problem.datasets[d].exafs, &chi)
+                        let chi = context.sample_radial(element, radius, &grids[d])?;
+                        let row = prepared.objectives[d]
+                            .gradient_projection(&problem.datasets[d].exafs, &chi)?;
+                        work.advance(1);
+                        Ok(row)
                     })
                     .collect::<Result<Vec<_>, RmcError>>()
             })?;
@@ -199,6 +231,16 @@ impl PreparedRefeffCalculator {
             );
         }
         let model = SingleScatteringModel::new(movable.len(), tables, pairs).map_err(numerical)?;
-        Ok((model, residual))
+        Ok((
+            model,
+            residual,
+            MultiplePlan {
+                mode: report.settings.paths,
+                grids,
+                sites,
+                columns,
+                remaining_bytes,
+            },
+        ))
     }
 }

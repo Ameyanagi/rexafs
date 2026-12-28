@@ -1,8 +1,8 @@
 #![cfg(feature = "refeff-runner")]
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rexafs::prelude::{feffpath, run_feff, FeffExecutionMode, FeffFlavor, FeffRunRequest};
 use rexafs::xafs::fitting::FittingError;
@@ -12,17 +12,18 @@ struct TestWorkspace(PathBuf);
 
 impl TestWorkspace {
     fn new() -> Self {
-        let unique = format!(
-            "rexafs-refeff-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        );
-        let path = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&path).expect("create test workspace");
-        Self(path)
+        // Concurrent tests can see the same clock tick on Windows. Claim an
+        // empty directory atomically before either output mode writes files.
+        let root = std::env::temp_dir();
+        let mut slot = 0;
+        loop {
+            let path = root.join(format!("rexafs-refeff-{}-{slot}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => slot += 1,
+                Err(e) => panic!("create test workspace {}: {e}", path.display()),
+            }
+        }
     }
 }
 
@@ -30,6 +31,16 @@ impl Drop for TestWorkspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn concurrent_workspaces_cannot_share_or_remove_each_others_files() {
+    let first = TestWorkspace::new();
+    let second = TestWorkspace::new();
+    assert_ne!(first.0, second.0);
+    fs::write(second.0.join("chi.dat"), "kept").unwrap();
+    drop(first);
+    assert!(second.0.join("chi.dat").is_file());
 }
 
 #[test]
