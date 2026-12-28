@@ -74,12 +74,15 @@ impl PathScattering {
     }
 }
 
+pub(super) const FF2X_STEP: f64 = 0.05;
+
 fn output_grid(k: &[f64]) -> Result<Vec<f64>, RmcError> {
-    let start = (k[0] / 0.05).trunc() as i64 + i64::from(k[0] > 0.);
-    let count = ((k[k.len() - 1] - start as f64 * 0.05) / 0.05 + 1e-3).floor() as usize + 1;
+    let start = (k[0] / FF2X_STEP).trunc() as i64 + i64::from(k[0] > 0.);
+    let count =
+        ((k[k.len() - 1] - start as f64 * FF2X_STEP) / FF2X_STEP + 1e-3).floor() as usize + 1;
     require(count <= 10000, "path output grid exceeds 10000 points")?;
     Ok((0..count)
-        .map(|i| (start + i as i64) as f64 * 0.05)
+        .map(|i| (start + i as i64) as f64 * FF2X_STEP)
         .collect())
 }
 
@@ -116,7 +119,7 @@ impl OutputSampling {
                 lerp(&path.amplitude) * (2. * q * path.half_length + lerp(&path.phase)).sin()
             })
             .collect();
-        super::refeff::interpolate(&self.grid, &chi, k)
+        super::engine::interpolate(&self.grid, &chi, k)
     }
 }
 
@@ -153,7 +156,7 @@ impl PathTable {
                 Ok(a * (expansion.evaluate(q)?.sum * Complex64::from_polar(1., p)).im)
             })
             .collect::<Result<Vec<_>, RmcError>>()?;
-        super::refeff::interpolate(&self.grid, &chi, k)
+        super::engine::interpolate(&self.grid, &chi, k)
     }
     pub fn sample(&self, k: &[f64], length: f64) -> Result<Vec<f64>, RmcError> {
         validate_sampling(k, length)?;
@@ -164,7 +167,7 @@ impl PathTable {
             .zip(&self.phase)
             .map(|((&q, &a), &p)| a * (2. * q * length + p).sin())
             .collect();
-        super::refeff::interpolate(&self.grid, &chi, k)
+        super::engine::interpolate(&self.grid, &chi, k)
     }
 }
 
@@ -1577,7 +1580,7 @@ mod tests {
             .unwrap();
         let native = output.spectra.chi.as_ref().unwrap();
         let k: Vec<_> = (0..191).map(|i| 2.5 + i as f64 * 0.05).collect();
-        let reference = super::super::refeff::interpolate(
+        let reference = super::super::engine::interpolate(
             &native.wave_number.to_vec(),
             &native.chi.to_vec(),
             &k,

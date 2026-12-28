@@ -199,9 +199,10 @@ one child receives a checked gradient update from it. Choose **Off**
 for the ordinary population and its preview. Resuming skips the initial
 fits and continues from the saved population.
 
-Both evolutionary modes require fixed ΔE₀. Selecting them while energy refinement
-is enabled produces an explicit validation error; calibration values are not
-silently changed. Pause completes the current generation; Stop can interrupt a
+Both evolutionary modes require fixed ΔE₀. The unreleased desktop shows
+**Fixed** for these searches and restores the energy setting when you return
+to **RMC**. The Rust API rejects a population with variable shifts.
+Pause completes the current generation. Stop can interrupt a
 calculation and retain the last committed population. Generations commit
 transactionally. Preparation initializes the whole population, which can be
 slower than ordinary RMC initialization even with a sufficient cache.

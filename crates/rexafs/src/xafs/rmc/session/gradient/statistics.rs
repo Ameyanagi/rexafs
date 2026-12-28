@@ -25,6 +25,9 @@ pub struct GradientFitMetrics {
     pub seed: u64,
     /// Full objective including structural penalties.
     pub score: f64,
+    /// Retained theoretical energy shift in eV for this start when refined.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_e0: Option<f64>,
     /// Root-mean-square displacement of all atoms from the input in Å.
     pub rms_displacement: f64,
     /// Neighbors per absorber, including zero. Absent if no shell was requested.
@@ -186,7 +189,8 @@ pub fn gradient_statistics(
             start.report.refinement.is_none()
                 && start.report.ensemble.is_none()
                 && start.report.score_before == starts[0].report.score_before
-                && start.report.settings == starts[0].report.settings,
+                && start.report.settings == starts[0].report.settings
+                && start.report.energy_updates.first() == starts[0].report.energy_updates.first(),
             "expected individual starts with the same reference score and gradient settings",
         )?;
         require(
@@ -260,8 +264,14 @@ impl<'a> Measurements<'a> {
         };
         let score = state.evaluation.score;
         require(
-            state.delta_e0.is_empty()
-                && score.is_finite()
+            match start.report.energy_updates.last() {
+                Some(check) => {
+                    state.delta_e0.len() == 1
+                        && state.delta_e0 == check.after
+                        && check.score_after == score
+                }
+                None => state.delta_e0.is_empty(),
+            } && score.is_finite()
                 && start.report.trial_score == Some(score)
                 && score < start.report.score_before
                 && fit.name == self.data.exafs.name
@@ -277,6 +287,7 @@ impl<'a> Measurements<'a> {
             .transpose()?;
         self.fits.push(GradientFitMetrics {
             seed: start.seed,
+            delta_e0: state.delta_e0.first().copied(),
             score,
             rms_displacement: displacement.rms,
             coordination: neighbors.as_ref().map(|s| s.coordination),
@@ -378,6 +389,7 @@ mod tests {
                     skipped_multiple_paths: 0,
                     rejected_scores: Vec::new(),
                     score_before: 10.,
+                    energy_updates: Vec::new(),
                     proxy_loss: Some(1.),
                     trial_score: Some(score),
                 },

@@ -13,8 +13,9 @@ identify the atomic coordinates uniquely.
 ## Run a fit
 
 In the [desktop workflow](rmc-desktop-workflow.md), choose **RMC** with
-unpolarized scattering and fixed ΔE₀, the theoretical energy shift in eV.
-Set physically reasonable displacement limits and pair distances. In
+unpolarized scattering. New desktop drafts [refine the theoretical energy
+shift ΔE₀](#refine-the-energy-shift) by default. Choose **Fixed** to hold
+a known calibration. Set physically reasonable displacement limits and pair distances. In
 **3 · Fit settings**, choose **Gradient starts** and select **Gradient fit**.
 Use one start for the quickest result. With 8 or 32, the desktop perturbs
 the same input independently for each seed. The per-axis standard deviation
@@ -22,8 +23,8 @@ is 0.003 Å for one start and 0.015 Å for several, subject to the displacement
 cap below. The first start uses the RMC seed and each subsequent seed adds
 one. The calculator reuses its fixed electronic inputs, radial tables and
 initial path derivatives.
-Leave **Refinement passes** off for a quick first fit. Choose **4** for
-a short [refinement](#refine-the-best-start) or **32** for a longer one.
+New desktop fits allow **4** extra [structure passes](#refine-the-best-start).
+Choose **Off** for a quick first fit or **32** for a longer one.
 Watch the [live spectrum and scores](rmc-desktop-workflow.md#following-a-gradient-fit)
 in the unreleased desktop. Inspect the structure in **Results**. Choose
 **Fit plots → Start RMC** to continue if desired.
@@ -69,6 +70,49 @@ the current and best states and the starting trajectory frame. It consumes
 no RMC random numbers and adds no Metropolis acceptance events. Ordinary
 RMC skips the gradient search unless you explicitly request it.
 
+### Refine the energy shift
+
+The unreleased [gradient initializer](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+can alternate coordinate fitting and [bounded energy searches](../crates/rexafs/src/xafs/rmc/energy_refinement.rs).
+This schedule is a reXAFS choice. In Rust, use
+`settings.with_energy_refinement(-10.0..=10.0)` before creating the session,
+choosing bounds in eV that cover the expected calibration and retain the
+[measured window and taper](rmc.md#refine-theoretical-δe₀-with-fixed-s₀²-0211).
+The Rust default keeps ΔE₀ fixed.
+
+1. Calibrate the input geometry with S₀² fixed. All seeds use the same
+   calibrated spectrum and starting score. This is check 0. The original
+   spectrum and input energy shift remain in `session.initial()`.
+2. Hold ΔE₀ fixed during the inexpensive coordinate trials. The
+   [theoretical wave number](../crates/rexafs/src/xafs/rmc/engine.rs)
+   is `q = √(k² − ETOK × ΔE₀)`, where measured k and theoretical q
+   are in Å⁻¹ and ETOK is in Å⁻²/eV. A changed shift moves every
+   theoretical sample. The measured k grid and fit weights stay fixed.
+3. At each [full check](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs),
+   evaluate the candidate at the last retained ΔE₀. Search locally around
+   that shift, normally ±1 eV in 0.1 eV steps within the global bounds.
+   One [combined grid](../crates/rexafs/src/xafs/rmc/calibration.rs)
+   covers the candidate shifts. The [prepared calculator](rmc-acceleration.md#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+   can sum exact paths on the native knots before interpolation.
+   Verify a changed shift on its own grid and keep it only if the full
+   score decreases. An unchanged shift already has a full calculation
+   for this exact geometry.
+   Compare the resulting structure and shift together against the parent.
+   A shorter retry starts from the parent's shift again.
+4. If an accepted shift changes, rebuild the pair tables before another
+   pass. Recalculate the selected longer-path derivatives on the same
+   shifted grid. Each additional pass starts at the retained coordinates.
+   Displacement limits always refer to the original structure.
+
+`gradient-fit.json` records the initial calibration and each full check
+for the recorded start and passes in `energy_updates`. Each entry compares
+two shifts **on the same geometry**. Compare `trial_score` with the pass's
+`score_before` to judge the combined change. The `delta_e0` in each
+accepted start's statistics is in eV. The subsequent Monte Carlo update
+interval counts only RMC attempts. A fitted shift and bond distances
+can compensate for one another. Check the structure against an independent
+calibration before interpreting small changes as structural disorder.
+
 ### Observe full calculations in Rust
 
 The unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
@@ -83,7 +127,7 @@ calculator.set_gradient_observer(Some(Box::new(|state| {
 ```
 
 The [fit](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs) reports
-the input at preparation and each fully scored trial, including rejected
+the input after any energy calibration and each fully scored trial, including rejected
 trials and shorter retries. Approximate proposals and ordinary Monte Carlo
 moves do not invoke the callback. The state is borrowed and provisional.
 Copy only what the display needs. The callback runs on the calculation
@@ -158,7 +202,8 @@ and the original displacement limits. The app keeps a proposal only if
 it satisfies the constraints and strictly lowers the full score, including
 any structural penalties.
 
-The desktop default is **Off**. A setting of **4** or **32** sets a maximum.
+New desktop drafts default to **4** extra passes. Saved choices, including
+**Off**, are preserved. A setting of **4** or **32** sets a maximum.
 No pass runs if no start improves the input or if the target is already met.
 Refinement stops at the first pass without an improvement, at the target or
 at the pass limit. Each start and each pass has its own calculation timeout.
@@ -355,9 +400,10 @@ The approximation and acceptance rule below are choices made by rexafs.
    A fit with no active longer derivatives uses ReFEFF's radial solver.
    A step pointing outwards slows as a site approaches its displacement limit.
    Keep fixed atoms, mixture fractions, electronic inputs and energy shifts
-   unchanged. If the final approximate loss improves, check the hard
+   unchanged during the local trials. If the approximate loss improves, check the hard
    constraints and recalculate the entire candidate with the original path
-   orders and structural penalties. Only a lower **total** score replaces
+   orders and structural penalties. If enabled, refine ΔE₀ at this check.
+   Only a lower **total** score replaces
    the original state. After a rejection, a start or refinement that counted any
    varying longer paths may [halve the proposed move](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
    up to twice. This includes paths omitted from the derivative. Each attempt must satisfy the hard constraints and pass
@@ -370,7 +416,7 @@ For each dataset and absorber at each new starting structure, the
 [filter](../crates/rexafs/src/xafs/rmc/accelerated/multiple/importance.rs)
 assigns a varying longer path `p` the score
 `Iₚ = Σⱼ [kⱼʷ qⱼ χₚ(qⱼ) / σⱼ]²`. Here `kⱼ` is measured wave number,
-`qⱼ` is the theory wave number after the fixed energy shift (both in Å⁻¹),
+`qⱼ` is the theory wave number at this pass's energy shift (both in Å⁻¹),
 `w` is the dataset's k weight, `σⱼ` is the uncertainty of the measured
 sample and `χₚ` is the path's dimensionless signal. The factor `qⱼ` reflects
 the distance dependence of the propagation phase `2 qⱼ R_eff`. Only the

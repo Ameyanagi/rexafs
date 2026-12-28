@@ -22,6 +22,7 @@ pub(super) struct DerivativeSite {
 
 pub(in crate::xafs::rmc) struct MultiplePlan {
     pub(super) mode: GradientPaths,
+    pub(super) grids: Vec<Vec<f64>>,
     pub(super) sites: Vec<DerivativeSite>,
     pub(super) columns: Vec<Range<usize>>,
     pub(super) remaining_bytes: usize,
@@ -98,7 +99,7 @@ impl MultiplePlan {
                 .map_err(|e| RmcError::Calculator(e.to_string()))
         };
         for (d, data) in problem.datasets.iter().enumerate() {
-            let k = &prepared.grids[d];
+            let k = &self.grids[d];
             let grid = DerivativeGrid::new(k);
             let columns = &self.columns[d];
             // Bound the temporary path derivatives even for a long input

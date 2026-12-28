@@ -175,7 +175,8 @@ pub struct GradientReport {
     pub accepted_steps: usize,
     /// Distinct projected radial tables.
     pub tables: usize,
-    /// Two-leg GENFMT samples across all tables.
+    /// Two-leg GENFMT samples in the starting tables. Later passes may
+    /// rebuild the tables after an energy update. Those samples are excluded.
     pub radial_samples: usize,
     /// Directed pairs whose signals can change during this search.
     pub pairs: usize,
@@ -189,8 +190,15 @@ pub struct GradientReport {
     /// Single scattering alone does not enumerate longer paths.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub skipped_multiple_paths: usize,
-    /// Starting total score from the exact prepared calculation.
+    /// Starting total score after any initial ΔE₀ calibration.
     pub score_before: f64,
+    /// When energy refinement is enabled, the initial calibration followed
+    /// by one local update per full check, in order. This includes rejected
+    /// retries, the last trial of the recorded start, and further passes.
+    /// Each update describes one geometry. A rejected geometry's shift is
+    /// discarded with it. Fixed-energy reports omit this field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub energy_updates: Vec<EnergyUpdate>,
     /// Approximate spectral loss at the end of the local search, before
     /// full-score checks or any shortening. Excludes structural penalties.
     /// None if no search was needed.
@@ -348,10 +356,43 @@ impl GradientReport {
         settings: &SessionSettings,
     ) -> Result<(), RmcError> {
         self.validate_fields()?;
-        require(
-            settings.energy_refinement.is_none(),
-            "gradient initialization requires a fixed energy shift",
-        )?;
+        if let Some(policy) = &settings.energy_refinement {
+            let Some((initial, checks)) = self.energy_updates.split_first() else {
+                return Err(RmcError::Invalid(
+                    "missing initial gradient ΔE₀ calibration".into(),
+                ));
+            };
+            initial.validate(policy, problem.datasets.len())?;
+            require(
+                initial.score_after == self.score_before,
+                "gradient score differs from the initial ΔE₀ calibration",
+            )?;
+            let mut retained = initial;
+            let mut scores = self.rejected_scores.iter().chain(&self.trial_score).chain(
+                self.refinement
+                    .iter()
+                    .flat_map(|r| &r.passes)
+                    .flat_map(|p| p.rejected_scores.iter().chain(&p.trial_score)),
+            );
+            for update in checks {
+                update.validate(policy, problem.datasets.len())?;
+                require(
+                    update.calculator == initial.calculator
+                        && update.before == retained.after
+                        && scores.next() == Some(&update.score_after),
+                    "gradient ΔE₀ history differs from the full checks",
+                )?;
+                if update.score_after < retained.score_after {
+                    retained = update;
+                }
+            }
+            require(scores.next().is_none(), "missing gradient ΔE₀ update")?;
+        } else {
+            require(
+                self.energy_updates.is_empty(),
+                "fixed gradient fit contains ΔE₀ updates",
+            )?;
+        }
         if let Some(refinement) = &self.refinement {
             require(
                 problem.structures.len() == 1
@@ -429,11 +470,25 @@ impl GradientReport {
                             && fit.seed - batch.first_seed < s.attempted as u64
                             && fit.score.is_finite()
                             && fit.score < self.score_before
+                            && match (&settings.energy_refinement, fit.delta_e0) {
+                                (Some(policy), Some(v)) => {
+                                    (policy.bounds[0]..=policy.bounds[1]).contains(&v)
+                                }
+                                (None, None) => true,
+                                _ => false,
+                            }
                     })
                     && s.fits.windows(2).all(|w| w[0].seed < w[1].seed)
                     && best.is_some() == accepted
                     && best.map(|f| f.seed) == batch.selected_seed
-                    && best.is_none_or(|f| Some(f.score) == self.trial_score)
+                    && best.is_none_or(|f| {
+                        Some(f.score) == self.trial_score
+                            && f.delta_e0
+                                == self
+                                    .energy_updates
+                                    .get(1 + self.rejected_scores.len())
+                                    .map(|u| u.after[0])
+                    })
                     && (s.skipped == 0 || batch.total_steps == 0)
                     && batch.total_steps >= self.steps
                     && batch.total_steps <= self.settings.max_steps.saturating_mul(s.attempted),
@@ -446,10 +501,39 @@ impl GradientReport {
 
     pub(super) fn validate(&self, cp: &RmcCheckpoint) -> Result<(), RmcError> {
         self.validate_inputs(&cp.problem, &cp.settings)?;
+        require(
+            self.energy_updates.first() == cp.initial_energy.as_ref(),
+            "gradient calibration differs from the checkpoint",
+        )?;
         if cp.revisions.is_empty() {
             let start = self.best_score();
+            let baseline = cp
+                .initial_energy
+                .as_ref()
+                .map_or(cp.initial.evaluation.score, |u| u.score_after);
+            if let Some(initial) = &cp.initial_energy {
+                require(
+                    initial.calculator == cp.calculator
+                        && initial.before == cp.initial.delta_e0
+                        && initial.score_before == cp.initial.evaluation.score,
+                    "gradient energy input differs from the checkpoint",
+                )?;
+                let shifts = &self
+                    .energy_updates
+                    .iter()
+                    .min_by(|a, b| a.score_after.total_cmp(&b.score_after))
+                    .expect("validated initial calibration")
+                    .after;
+                require(
+                    (cp.completed > 0 || &cp.best.delta_e0 == shifts)
+                        && cp.trajectory.first().is_none_or(|frame| {
+                            frame.step != 0 || (&frame.delta_e0 == shifts && frame.score == start)
+                        }),
+                    "retained gradient ΔE₀ differs from the checkpoint",
+                )?;
+            }
             require(
-                self.score_before == cp.initial.evaluation.score
+                self.score_before == baseline
                     && cp.best.evaluation.score <= start
                     && (cp.completed > 0
                         || (cp.current == cp.best && cp.best.evaluation.score == start)),
@@ -463,8 +547,12 @@ impl GradientReport {
 #[cfg(feature = "refeff-runner")]
 impl RmcSession {
     /// Try a fast gradient fit before the first RMC attempt. Call once on a
-    /// fresh fixed-ΔE₀ session with an unpolarized, exact prepared calculator.
-    /// Return the report immediately. Call `step` separately to continue RMC.
+    /// fresh session with an unpolarized, exact prepared calculator.
+    /// With [EnergyRefinement], each start uses the same calibrated input.
+    /// ΔE₀ stays fixed during the approximate search and is refined locally
+    /// at every full check, including shorter retries. Coordinates and shifts
+    /// are retained together only if the total score decreases. Call `step`
+    /// separately to continue RMC.
     ///
     /// By default the gradient uses pairs and three-leg triangles within
     /// the path radius. The full EXAFS calculation at the candidate structure
@@ -516,7 +604,9 @@ impl RmcSession {
 
     /// In 0.2.18, fit one structure and spectrum, then improve the best
     /// accepted start before the first Monte Carlo move. Use a fresh
-    /// session with fixed ΔE₀ and an unpolarized, exact prepared calculator.
+    /// session with an unpolarized, exact prepared calculator. With
+    /// [EnergyRefinement], every full check also searches for a local ΔE₀
+    /// improvement. The next pass uses the accepted shift for all path orders.
     ///
     /// Begin with `count = 1`, `shell = None` and `pass_limit = 4`.
     /// For multiple starts use positive jitter in Å. The optional shell
@@ -550,7 +640,7 @@ impl RmcSession {
         let cp = &self.checkpoint;
         let mut best = seeds.states.pop();
         let mut passes = Vec::new();
-        if let (Some(search), Some(current)) = (seeds.search, &mut best) {
+        if let (Some(mut search), Some(current)) = (seeds.search, &mut best) {
             for _ in 0..pass_limit {
                 let score_before = current.evaluation.score;
                 if cp
@@ -562,6 +652,18 @@ impl RmcSession {
                     break;
                 }
                 let control = calculator.gradient_control(&cp.problem);
+                if search.delta_e0 != current.delta_e0 {
+                    // Release the old tables before allocating their replacements.
+                    drop(search);
+                    let mut work = seeds.report.clone();
+                    work.radial_samples = 0;
+                    search = Box::new(self.prepare_search(
+                        calculator,
+                        &mut work,
+                        current,
+                        control.deadline.expect("gradient passes have a deadline"),
+                    )?);
+                }
                 let GradientCorrection {
                     steps,
                     multiple_paths,
@@ -576,15 +678,16 @@ impl RmcSession {
                     &control,
                 )?;
                 let (candidate, rejected_scores) = if let Some(structures) = structures {
-                    let (checked, rejected) = self.check_gradient_trial(
+                    let checked = self.check_gradient_trial(
                         &cp.problem,
                         calculator,
                         control.deadline,
-                        (&current.structures, score_before),
+                        (current, score_before),
                         structures,
                         can_backtrack(multiple_paths, skipped_multiple_paths),
                     )?;
-                    (Some(checked), rejected)
+                    seeds.report.energy_updates.extend(checked.energy_updates);
+                    (Some(checked.state), checked.rejected_scores)
                 } else {
                     (None, Vec::new())
                 };
@@ -687,6 +790,7 @@ impl RmcSession {
             if let Some(frame) = cp.trajectory.first_mut() {
                 frame.structures.clone_from(&state.structures);
                 frame.score = state.evaluation.score;
+                frame.delta_e0.clone_from(&state.delta_e0);
             }
             cp.diagnostics.improvement_anchor = state.evaluation.score;
             cp.current = state.clone();

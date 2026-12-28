@@ -9,7 +9,10 @@
 //! New fits differentiate pairs and triangles. Before the input, use
 //! `--single` for the radial model used in 0.2.18, `--important-paths`
 //! for screening (95% estimated sensitivity), or `--all-paths` for all orders.
-//! The saved radius and leg limits still govern the full score.
+//! The saved radius and leg limits still govern the full score. With a saved
+//! energy policy, the session refines ΔE₀ before the first proposal and
+//! locally at each full gradient check. The checkpoint records both shifts
+//! and scores in `gradient.energy_updates`.
 mod rmc_input;
 use rexafs::rmc::{GradientSettings, PreparedRefeffCalculator, RmcSession};
 use rmc_input::Request;
@@ -28,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mut settings,
         calculator,
         mut acceleration,
-    } = Request::parse(input["request"].take())?;
+    } = Request::parse(input["request"].take(), true)?;
     let mut gradient = GradientSettings {
         paths: paths.unwrap_or_default(),
         ..Default::default()

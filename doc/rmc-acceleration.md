@@ -180,8 +180,29 @@ one batch. This lets later groups share newly computed curves. The reset
 keeps the allocated index storage and all spectra still owned by snapshots.
 The exact matching rules and the order of the path sum stay the same.
 
-The optional [gradient fit](rmc-gradient.md) requires exact prepared scattering,
-fixed ΔE₀ and unpolarized data. Independent starts at the same reference share
+During an energy scan, [exact prepared paths](../crates/rexafs/src/xafs/rmc/prepared.rs)
+use linear interpolation between native FF2X output samples spaced
+0.05 Å⁻¹ apart. The [calibration](../crates/rexafs/src/xafs/rmc/calibration.rs)
+keeps the two requested endpoints and every interior native sample when
+this uses fewer points. The interpolation weights depend only on the wave
+numbers, so the calculator can sum paths, absorbers and mixture components
+first and interpolate the result once. This reduces temporary curve storage.
+It preserves the support checks, path limits and weights. Rounding can
+change the order of nearly tied candidates. A shift change always requires
+a full evaluation on its own grid before the session retains it.
+
+During a [gradient check](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
+with one dataset, one structure and no saved path snapshots, the
+calculator samples the retained shift and the search grid in the same
+pass over the absorbers. The retained shift uses its original wave numbers
+directly. Other configurations evaluate the scan separately. When the
+shift stays fixed, the calculation at the retained shift already supplies
+the full score for the trial coordinates.
+
+The optional [gradient fit](rmc-gradient.md) requires exact prepared scattering
+and unpolarized data. With [energy refinement](rmc-gradient.md#refine-the-energy-shift),
+a change in ΔE₀ requires fresh tables on the new theoretical grid before
+the next pass. Independent starts at the same reference share
 [radial tables](../crates/rexafs/src/xafs/rmc/accelerated/radial.rs) and
 [derivatives](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs).
 New fits add three-leg derivatives to the two-leg model used in 0.2.18.
@@ -280,9 +301,12 @@ optimization policy, not equilibrium sampling at a physical temperature. The
 attempt index and diagnostic state are checkpointed; errors commit no move or RNG
 state. Default settings preserve the original random-draw sequence.
 
-`calibrate_dataset` keeps geometry and mixture fractions fixed, computes a union
-of requested theoretical k points once per absorber, searches an explicit ΔE₀ grid,
-and solves the bounded S₀² optimum at each energy. The result includes the full
+[`calibrate_dataset`](../crates/rexafs/src/xafs/rmc/calibration.rs) keeps geometry
+and mixture fractions fixed. It scans an explicit ΔE₀ grid and solves the
+bounded S₀² optimum at each energy. By default, one batch covers the union
+of all requested theoretical k points. Exact prepared paths can use fewer
+[interpolation knots](#curve-reuse-and-gradient-fits-in-the-unreleased-build)
+through `ExafsCalculator::calibration_grid`. The result includes the full
 candidate trace and calculator identity. `fit_report` reports χ RMSE and a
 noise-scaled, k-weighted normalized residual separately from the chosen objective.
 These are numerical measures, not reduced chi-square or confidence intervals.

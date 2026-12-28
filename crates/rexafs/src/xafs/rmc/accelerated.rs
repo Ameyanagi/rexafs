@@ -798,9 +798,10 @@ impl PreparedRefeffCalculator {
         self.monitor.clone()
     }
 
-    /// Unreleased. Observe the initial state when preparing a gradient fit and
+    /// Unreleased. Observe the starting state after any ΔE₀ calibration and
     /// every subsequent full trial, including rejected and shortened steps.
-    /// The score includes structural penalties. Local approximate steps and
+    /// The score includes structural penalties and any verified local
+    /// energy update for the trial geometry. Local approximate steps and
     /// ordinary Monte Carlo moves do not trigger the callback.
     ///
     /// The borrowed state is provisional until initialization succeeds. Copy
@@ -1242,6 +1243,33 @@ impl PreparedAbsorber {
 impl ExafsCalculator for PreparedRefeffCalculator {
     fn name(&self) -> &str {
         "ReFEFF (prepared explicit paths)"
+    }
+    fn calibration_grid(&self, union: &[f64]) -> Option<Vec<f64>> {
+        use super::prepared::FF2X_STEP;
+        if self.settings.basis != ScatteringBasis::Exact || self.settings.moments.is_some() {
+            return None;
+        }
+        let (&lo, &hi) = (union.first()?, union.last()?);
+        // Every exact path is linear between consecutive FF2X output knots.
+        // Keep the original endpoints even when they lie between knots. The
+        // normal calculator must reject a request outside electronic support.
+        if lo < 0. || hi > 30. || hi <= lo {
+            return None;
+        }
+        let first = (lo / FF2X_STEP).floor() as usize;
+        let last = (hi / FF2X_STEP).ceil() as usize;
+        if last - first >= union.len() {
+            return None;
+        }
+        let knots: Vec<_> = std::iter::once(lo)
+            .chain(
+                (first..=last)
+                    .map(|i| i as f64 * FF2X_STEP)
+                    .filter(|&k| lo < k && k < hi),
+            )
+            .chain(std::iter::once(hi))
+            .collect();
+        (knots.len() < union.len()).then_some(knots)
     }
     fn identity(&self) -> String {
         self.identity.clone()

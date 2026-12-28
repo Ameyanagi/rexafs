@@ -11,7 +11,10 @@ do not yet expose RMC.
 
 For a checked coordinate fit before any Monte Carlo moves, see
 [Gradient fit](rmc-gradient.md). This optional step requires unpolarized
-data, fixed ΔE₀ and an exact prepared calculator. Standard RMC starts
+data and an exact prepared calculator. New desktop fits refine the
+theoretical energy shift ΔE₀ on the starting structure and at each full
+[gradient check](rmc-gradient.md#refine-the-energy-shift). Choose **Fixed**
+for an independent calibration. Standard RMC starts
 from the input geometry unless you explicitly request a gradient fit.
 
 In the **unreleased build**, [`GradientSettings::default()`](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
@@ -40,8 +43,11 @@ parity or experimental accuracy.
 
 ## Refine theoretical ΔE₀ with fixed S₀² (0.2.11)
 
-Version 0.2.11 adds optional energy refinement to `RmcSession`. Existing
-jobs retain fixed energy shifts. For a new job:
+Version 0.2.11 introduced optional energy refinement in `RmcSession`.
+The Rust default keeps the supplied shifts. The unreleased desktop enables
+refinement on new RMC drafts, including **Gradient fit**. Saved projects
+retain the previous choice. Enable refinement in Rust when the measured
+grid and calculated scattering cover the requested bounds.
 
 ```rust
 use rexafs::rmc::SessionSettings;
@@ -73,8 +79,11 @@ between energy shift and bond distance and compare independently calibrated data
 
 The input problem is unchanged. `EnsembleState::energy_shifts` returns the shifts
 matching its coordinates, spectra and score. `initial()` retains the original
-pre-search state; `initial_energy()` records the initial search. Periodic updates
-appear in `SessionStep::energy`, and trajectory frames retain their shifts.
+pre-search state. `initial_energy()` records the initial search. When enabled,
+the [gradient report](../crates/rexafs/src/xafs/rmc/session/gradient.rs)
+includes this calibration and a local energy search for each recorded
+full check. Subsequent RMC updates appear in `SessionStep::energy`,
+and trajectory frames retain their shifts.
 Energy searches do not consume random draws or count as extra coordinate attempts.
 A failing periodic search rolls back its entire coordinate step, including RNG,
 current/best states and history. Resume and calculator rebase evaluate every state
@@ -257,7 +266,7 @@ rather than a fractional-rounding nearest-image shortcut, checks distances.
 
 Each `RmcDataset` wraps an `ExafsDataset` with increasing nonnegative k in Å⁻¹,
 unweighted dimensionless χ, positive noise scales σ, positive dataset weight,
-kweight 0–3, fixed positive S₀², and fixed ΔE₀ in eV. Theory is sampled at
+kweight 0–3, fixed positive S₀², and an initial ΔE₀ in eV. Theory is sampled at
 `sqrt(k² − ETOK ΔE₀)`, with ETOK in Å⁻²/eV. Negative arguments or extrapolation
 outside calculated support fail. No extra Debye–Waller factor is added: disorder
 comes from explicit coordinates and absorber averaging.

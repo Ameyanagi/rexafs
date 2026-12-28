@@ -65,9 +65,9 @@ def instrument(root):
     f = rmc / "session/gradient/starts.rs"
     replace_once(
         f,
-        "            let trial = evaluate_prepared_with(",
+        "            let mut trial = evaluate_prepared_with(",
         """            let probe = Instant::now();
-            let trial = evaluate_prepared_with(""",
+            let mut trial = evaluate_prepared_with(""",
     )
     replace_once(
         f,

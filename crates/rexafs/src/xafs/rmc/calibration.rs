@@ -99,10 +99,32 @@ pub fn fit_report(
     })
 }
 
+pub(super) fn shifted_grids(
+    k: &[f64],
+    shifts: &[f64],
+) -> Result<(Vec<Vec<f64>>, Vec<f64>), RmcError> {
+    require(
+        shifts.len().saturating_mul(k.len()) <= 1_000_000,
+        "calibration union grid exceeds one million points",
+    )?;
+    let mut shifted = Vec::with_capacity(shifts.len());
+    let mut grid = Vec::with_capacity(k.len() * shifts.len());
+    for &energy in shifts {
+        let q = super::engine::grid_at_shift(k, energy)?;
+        grid.extend_from_slice(&q);
+        shifted.push(q);
+    }
+    grid.sort_by(f64::total_cmp);
+    grid.dedup();
+    Ok((shifted, grid))
+}
+
 /// Calibrate one dataset using a copy of fixed structures and normalized mixture
-/// fractions. Calculates all requested shifted k values in one union-grid batch,
-/// so each absorber geometry is evaluated only once. The union is bounded to one
-/// million points. Backend support errors abort; there is no extrapolation.
+/// fractions. One batch covers the union of shifted k grids so each absorber
+/// geometry is evaluated once. With exact prepared ReFEFF paths, the calculator
+/// can return the same piecewise-linear signal on fewer knots. Interpolation
+/// after summation can change floating-point rounding for near-tied candidates.
+/// The union is limited to one million points. Support errors abort the scan.
 /// Returns owned results and leaves the problem unchanged. Apply `best.s02` and
 /// `best.delta_e0` explicitly to a new RMC problem and retain this trace as provenance.
 pub fn calibrate_dataset<C: ExafsCalculator + ?Sized>(
@@ -137,21 +159,9 @@ pub fn calibrate_dataset<C: ExafsCalculator + ?Sized>(
     super::session::prepare(&fixed, &session)?;
     let data = &fixed.datasets[0];
     let objective = data.objective.prepare(&data.exafs.k)?;
-    require(
-        settings.delta_e0.len().saturating_mul(data.exafs.k.len()) <= 1_000_000,
-        "calibration union grid exceeds one million points",
-    )?;
-    let mut shifted = Vec::new();
-    let mut grid = Vec::new();
-    for &energy in &settings.delta_e0 {
-        let mut candidate = data.exafs.clone();
-        candidate.delta_e0 = energy;
-        let q = super::engine::shifted_grid(&candidate)?;
-        grid.extend(&q);
-        shifted.push(q);
-    }
-    grid.sort_by(f64::total_cmp);
-    grid.dedup();
+    let (shifted, grid) = shifted_grids(&data.exafs.k, &settings.delta_e0)?;
+    let knots = calculator.calibration_grid(&grid);
+    let sampling = knots.as_deref().unwrap_or(&grid);
     let mut requests = Vec::new();
     let mut weights = Vec::new();
     for (s, structure) in fixed.structures.iter().enumerate() {
@@ -166,7 +176,7 @@ pub fn calibrate_dataset<C: ExafsCalculator + ?Sized>(
                 configuration: &structure.configuration,
                 absorber,
                 edge: data.exafs.edge,
-                k: &grid,
+                k: sampling,
                 options: data.refeff.as_ref(),
                 paths: false,
             });
@@ -178,15 +188,20 @@ pub fn calibrate_dataset<C: ExafsCalculator + ?Sized>(
         spectra.len() == requests.len(),
         "calibration backend returned wrong batch size",
     )?;
-    let mut theory = vec![0.; grid.len()];
+    let mut theory = vec![0.; sampling.len()];
     for (spectrum, weight) in spectra.into_iter().zip(weights) {
         require(
-            spectrum.chi.len() == grid.len() && spectrum.chi.iter().all(|v| v.is_finite()),
+            spectrum.chi.len() == sampling.len() && spectrum.chi.iter().all(|v| v.is_finite()),
             "calibration backend returned invalid spectrum",
         )?;
         for (v, x) in theory.iter_mut().zip(spectrum.chi) {
             *v += weight * x;
         }
+    }
+    // Interpolation and the weighted sum are linear. Do the interpolation
+    // once for the complete signal instead of once per path and absorber.
+    if knots.is_some() {
+        theory = super::engine::interpolate(sampling, &theory, &grid)?;
     }
     let zero = vec![0.; data.exafs.k.len()];
     let f0 = objective.score(&data.exafs, &zero)?;
@@ -221,16 +236,22 @@ pub fn calibrate_dataset<C: ExafsCalculator + ?Sized>(
             balance.is_finite() && balance > 0.,
             "calibration normalization is numerically unresolved",
         )?;
-        let mut balanced = data.exafs.clone();
-        for v in &mut balanced.chi {
-            *v *= balance;
-        }
-        let fp = objective.score(&balanced, &raw)?;
-        let negative: Vec<_> = raw.iter().map(|v| -v).collect();
-        let fm = objective.score(&balanced, &negative)?;
-        let linear = (fp - fm) / 4.;
-        let s02 =
-            (-linear / quadratic / balance).clamp(settings.s02_bounds[0], settings.s02_bounds[1]);
+        let [lower, upper] = settings.s02_bounds;
+        let s02 = if lower == upper {
+            // Energy refinement holds the amplitude fixed. Its value does
+            // not need two more transforms to fit a linear coefficient.
+            lower
+        } else {
+            let mut balanced = data.exafs.clone();
+            for v in &mut balanced.chi {
+                *v *= balance;
+            }
+            let fp = objective.score(&balanced, &raw)?;
+            let negative: Vec<_> = raw.iter().map(|v| -v).collect();
+            let fm = objective.score(&balanced, &negative)?;
+            let linear = (fp - fm) / 4.;
+            (-linear / quadratic / balance).clamp(lower, upper)
+        };
         let model: Vec<_> = raw.iter().map(|v| s02 * v).collect();
         let score = objective.score(&data.exafs, &model)?;
         candidates.push(CalibrationPoint {

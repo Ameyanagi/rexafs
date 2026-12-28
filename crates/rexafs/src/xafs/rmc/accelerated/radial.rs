@@ -14,16 +14,14 @@ struct Response {
 impl PreparedRefeffCalculator {
     pub(in crate::xafs::rmc) fn radial_model(
         &mut self,
-        checkpoint: &RmcCheckpoint,
-        prepared: &PreparedEnsemble,
+        session: &RmcSession,
+        anchor: &EnsembleState,
         movable: &mut [bool],
         limits: &[f64],
         report: &mut GradientReport,
         deadline: Instant,
     ) -> Result<(SingleScatteringModel, Vec<f64>, MultiplePlan), RmcError> {
-        let problem = checkpoint.problem();
-        let initial = checkpoint.initial();
-        let settings = checkpoint.settings();
+        let (problem, settings, prepared, _) = session.audit_context();
         require(
             self.settings.basis == ScatteringBasis::Exact
                 && self.settings.moments.is_none()
@@ -37,6 +35,18 @@ impl PreparedRefeffCalculator {
             "the gradient and prepared calculator need the same reference coordinates",
         )?;
         let cutoff = self.settings.catalogue.radius;
+        // Pairs and triangles must use the same theoretical k. The measured
+        // grid, Fourier projection and displacement reference never change.
+        let grids = if anchor.delta_e0.is_empty() {
+            prepared.grids.clone()
+        } else {
+            problem
+                .datasets
+                .iter()
+                .zip(&anchor.delta_e0)
+                .map(|(data, &shift)| engine::grid_at_shift(&data.exafs.k, shift))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let mut residual = Vec::new();
         let mut columns: Vec<Range<usize>> = Vec::new();
         let mut responses: Vec<Response> = Vec::new();
@@ -63,7 +73,7 @@ impl PreparedRefeffCalculator {
             let first = residual.len();
             residual.extend(
                 prepared.objectives[d]
-                    .gradient_residual(&data.exafs, &initial.evaluation.datasets[d].chi)?,
+                    .gradient_residual(&data.exafs, &anchor.evaluation.datasets[d].chi)?,
             );
             columns.push(first..residual.len());
             let mut first_atom = 0;
@@ -78,7 +88,7 @@ impl PreparedRefeffCalculator {
                         configuration: c,
                         absorber,
                         edge: data.exafs.edge,
-                        k: &prepared.grids[d],
+                        k: &grids[d],
                         options: data.refeff.as_ref(),
                         paths: false,
                     };
@@ -205,7 +215,7 @@ impl PreparedRefeffCalculator {
                     .map(|i| {
                         check_control(Some((&self.cancellation, deadline)))?;
                         let radius = lower + (upper - lower) * (i as f64 / intervals as f64);
-                        let chi = context.sample_radial(element, radius, &prepared.grids[d])?;
+                        let chi = context.sample_radial(element, radius, &grids[d])?;
                         let row = prepared.objectives[d]
                             .gradient_projection(&problem.datasets[d].exafs, &chi)?;
                         work.advance(1);
@@ -226,6 +236,7 @@ impl PreparedRefeffCalculator {
             residual,
             MultiplePlan {
                 mode: report.settings.paths,
+                grids,
                 sites,
                 columns,
                 remaining_bytes,

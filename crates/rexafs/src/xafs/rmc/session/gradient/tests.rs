@@ -1,6 +1,7 @@
 use super::*;
 use crate::xafs::{fitting::FeffFitTransform, rmc::geometry::distance};
 
+mod energy;
 mod long_paths;
 mod replay;
 
@@ -75,7 +76,8 @@ fn observation(
 
 // Generate the target with the same pinned potentials, shifted grid and
 // amplitude as the fit. Only the Cu–Cu distance changes, from 2.5 to 2.524 Å.
-fn dimer() -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator), RmcError> {
+pub(super) fn dimer(
+) -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator), RmcError> {
     dimer_at(3., 2)
 }
 
@@ -1344,7 +1346,7 @@ fn skew_cell_gradient_checks_all_paths_and_leaves_isolated_sites_still() -> Resu
 }
 
 #[test]
-fn gradient_honors_nonzero_target_and_rejects_energy_refinement() -> Result<(), RmcError> {
+fn gradient_honors_nonzero_target() -> Result<(), RmcError> {
     let (problem, mut settings, mut calc) = dimer()?;
     let score = evaluate_ensemble(&problem, &settings, &mut calc)?
         .evaluation
@@ -1363,16 +1365,6 @@ fn gradient_honors_nonzero_target_and_rejects_energy_refinement() -> Result<(), 
     );
     assert_eq!(calc.stats().requests, requests);
 
-    settings.stopping.target_score = None;
-    let refining = settings.with_energy_refinement(1.9..=2.1);
-    let mut session = RmcSession::new(&problem, &refining, &mut calc)?;
-    let requests = calc.stats().requests;
-    assert!(matches!(
-        session.initialize_gradient(&gradient, &mut calc),
-        Err(RmcError::Invalid(_))
-    ));
-    assert!(session.gradient_report().is_none());
-    assert_eq!(calc.stats().requests, requests);
     Ok(())
 }
 
@@ -1415,14 +1407,16 @@ fn all_paths_gradient_can_recover_a_rejected_step_without_changing_the_reference
             &problem,
             &mut calc,
             None,
-            (&problem.structures, before),
+            (session.current(), before),
             proposed.clone(),
             backtrack,
         )
     };
-    let (full, retries) = check(false)?;
-    assert!(retries.is_empty() && full.evaluation.score > before);
-    let (short, rejected) = check(true)?;
+    let full_check = check(false)?;
+    let full = full_check.state;
+    assert!(full_check.rejected_scores.is_empty() && full.evaluation.score > before);
+    let shorter = check(true)?;
+    let (short, rejected) = (shorter.state, shorter.rejected_scores);
     assert_eq!(rejected.len(), 2);
     let expected = [0, 0, 1, 2].map(|retry| {
         Some(GradientActivity::FullCheck {

@@ -30,14 +30,16 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn parse(mut value: Value) -> Result<Self, Box<dyn Error>> {
+    pub fn parse(mut value: Value, allow_energy_refinement: bool) -> Result<Self, Box<dyn Error>> {
         let fields = value.as_object_mut().ok_or("missing request")?;
         let mut take = |key: &str| fields.remove(key).unwrap_or_default();
         let problem: EnsembleProblem = from_value(take("problem"))?;
         let settings: SessionSettings = from_value(take("settings"))?;
         let calculator: RefeffOptions = from_value(take("calculator"))?;
-        if settings.energy_refinement.is_some()
-            || !take("evolution").is_null()
+        if settings.energy_refinement.is_some() && !allow_energy_refinement {
+            return Err("this example requires a fixed ΔE₀. Choose Fixed in the desktop or use rmc_gradient for energy refinement".into());
+        }
+        if !take("evolution").is_null()
             || problem.datasets.iter().any(|d| {
                 d.refeff
                     .as_ref()
@@ -46,7 +48,7 @@ impl Request {
                     .is_some()
             })
         {
-            return Err("expected fixed-energy, unpolarized RMC".into());
+            return Err("expected unpolarized RMC without a population search".into());
         }
         // Desktop provenance and structural sampling do not enter a gradient fit.
         take("source");

@@ -219,7 +219,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         demo(args[0] == "--demo-four-legs")?
     } else {
         let mut input: Value = serde_json::from_slice(&fs::read(&args[0])?)?;
-        (Request::parse(input["request"].take())?, Value::Null)
+        (Request::parse(input["request"].take(), false)?, Value::Null)
     };
     let Request {
         mut problem,

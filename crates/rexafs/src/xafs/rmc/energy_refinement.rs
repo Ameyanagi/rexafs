@@ -9,6 +9,11 @@ use super::*;
 /// smaller theoretical k. Bounds must retain valid theoretical k over the entire
 /// input grid, including the Fourier taper; unavailable backend support is an error.
 ///
+/// In a gradient fit, all starts use the same initial energy calibration.
+/// The shift stays fixed during local coordinate trials. Each full check,
+/// including a shorter retry, searches within `radius` of the parent shift.
+/// Only the retained shift is used to prepare the next gradient pass.
+///
 /// The initial search covers `bounds` and then refines near its minimum. Subsequent
 /// searches cover `radius` around the current shift. The current value is always
 /// included. Only a decrease verified with the full objective is accepted. This
@@ -21,6 +26,7 @@ pub struct EnergyRefinement {
     pub bounds: [f64; 2],
     /// Coordinate/weight attempts between updates, including rejected attempts;
     /// default 250. Initial refinement also runs before the first attempt.
+    /// This interval does not control the full checks in a gradient fit.
     pub interval: usize,
     /// Broad initial grid spacing in eV; default 0.5.
     pub initial_step: f64,
@@ -73,7 +79,7 @@ impl EnergyRefinement {
         }
         Ok(())
     }
-    fn grid(&self, center: f64, initial: bool) -> Vec<f64> {
+    pub(super) fn grid(&self, center: f64, initial: bool) -> Vec<f64> {
         let [lo, hi] = if initial {
             self.bounds
         } else {
@@ -151,12 +157,20 @@ impl EnergyUpdate {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Search {
+    Initial,
+    Periodic,
+    #[cfg(feature = "refeff-runner")]
+    Gradient,
+}
+
 pub(super) fn refine_energy<C: ExafsCalculator + ?Sized>(
     problem: &EnsembleProblem,
     settings: &SessionSettings,
     prepared: &super::session::PreparedEnsemble,
     start: &EnsembleState,
-    initial: bool,
+    search: Search,
     calculator: &mut C,
 ) -> Result<(EnsembleState, EnergyUpdate), RmcError> {
     let identity = calculator.identity();
@@ -174,7 +188,10 @@ pub(super) fn refine_energy<C: ExafsCalculator + ?Sized>(
         let mut best_shift = center;
         let mut best_score = start.evaluation.datasets[index].score;
         let mut count = 0;
-        for broad in [true, false].into_iter().filter(|broad| initial || !broad) {
+        for broad in [true, false]
+            .into_iter()
+            .filter(|broad| matches!(search, Search::Initial) || !broad)
+        {
             let grid = policy.grid(best_shift, broad);
             count += grid.len();
             let result = calibrate_dataset(
@@ -194,19 +211,30 @@ pub(super) fn refine_energy<C: ExafsCalculator + ?Sized>(
         shifts[index] = best_shift;
         counts.push(count);
     }
-    // Recompute component arrays and optional paths at the selected grids. Never
-    // reuse arrays sampled at an older shift, or trust the union-grid score alone.
-    let verified = super::session::evaluate_at_shifts(
-        problem,
-        settings,
-        prepared,
-        start.structures.clone(),
-        &shifts,
-        None,
-        calculator,
-    )?;
-    let best = if verified.evaluation.score < start.evaluation.score {
-        verified
+    // A gradient trial has just evaluated this exact geometry at the parent
+    // shifts. If all shifts stay put, its arrays and paths are already final.
+    // RMC also needs the native-grid cache restored before local moves.
+    let verify = match search {
+        Search::Initial | Search::Periodic => true,
+        #[cfg(feature = "refeff-runner")]
+        Search::Gradient => shifts != before,
+    };
+    let best = if verify {
+        // Always check a changed shift on its own grid with all paths.
+        let verified = super::session::evaluate_at_shifts(
+            problem,
+            settings,
+            prepared,
+            start.structures.clone(),
+            &shifts,
+            None,
+            calculator,
+        )?;
+        if verified.evaluation.score < start.evaluation.score {
+            verified
+        } else {
+            start.clone()
+        }
     } else {
         start.clone()
     };

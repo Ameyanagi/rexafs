@@ -62,7 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mut settings,
         calculator,
         mut acceleration,
-    } = Request::parse(input["request"].take())?;
+    } = Request::parse(input["request"].take(), false)?;
     let ([structure], [dataset]) = (problem.structures.as_slice(), problem.datasets.as_slice())
     else {
         return Err("expected one structure and one dataset".into());

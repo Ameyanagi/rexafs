@@ -79,7 +79,7 @@ fn hypotheses(input: &mut Value) -> Result<Vec<Hypothesis>, Box<dyn Error>> {
             settings,
             calculator,
             mut acceleration,
-        } = Request::parse(row["request"].take()).map_err(|e| format!("{label}: {e}"))?;
+        } = Request::parse(row["request"].take(), false).map_err(|e| format!("{label}: {e}"))?;
         let ([structure], [data]) = (problem.structures.as_slice(), problem.datasets.as_slice())
         else {
             return Err(format!("{label}: expected one structure and one spectrum").into());

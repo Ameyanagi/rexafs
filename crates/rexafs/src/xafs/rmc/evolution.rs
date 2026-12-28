@@ -449,6 +449,10 @@ impl EvolutionSession {
     ) -> Result<Self, RmcError> {
         validate(settings)?;
         let (problem, session, _, _) = baseline.audit_context();
+        require(
+            session.energy_refinement.is_none(),
+            "gradient-seeded evolution requires a fixed energy shift",
+        )?;
         let mut seeds =
             baseline.gradient_starts(gradient, calculator, count, shell, settings.population)?;
         if seeds.states.len() < settings.population {

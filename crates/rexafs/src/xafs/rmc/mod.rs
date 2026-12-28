@@ -26,7 +26,10 @@
 //!
 //! For an optional coordinate fit before the first Monte Carlo move, call
 //! `RmcSession::initialize_gradient` with [`GradientSettings::default()`] on a
-//! fresh session with fixed ΔE₀, unpolarized data and exact prepared paths.
+//! fresh session with unpolarized data and exact prepared paths.
+//! Use [SessionSettings::with_energy_refinement] to calibrate the theoretical
+//! shift ΔE₀ initially and refine it locally at every full gradient check.
+//! The Rust default keeps ΔE₀ fixed. New desktop RMC drafts refine it.
 //! In the unreleased build, [`GradientPaths::SingleAndDouble`] is the default.
 //! Two-leg paths provide distance information and three-leg paths add angular
 //! sensitivity. Acceptance requires a lower full score, including structural
@@ -175,6 +178,18 @@ pub trait ExafsCalculator {
     /// Custom backends should include versions and all settings affecting χ.
     fn identity(&self) -> String {
         self.name().to_owned()
+    }
+
+    /// Unreleased. Optional knots for a fixed-structure calibration in Å⁻¹.
+    ///
+    /// The default evaluates every wave number in the increasing union of
+    /// shifted grids. Return a shorter increasing grid only when linear
+    /// interpolation of the unscaled spectrum on those knots reproduces
+    /// every requested value up to rounding, for all supported structures
+    /// and dataset settings. Preserve both endpoints and all support checks.
+    /// This optimization never changes the grid for full fit evaluations.
+    fn calibration_grid(&self, _union: &[f64]) -> Option<Vec<f64>> {
+        None
     }
 
     /// Extended calculation with per-dataset settings and optional path output.

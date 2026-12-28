@@ -63,6 +63,11 @@ pub enum GradientActivity {
         limit: usize,
         improved: usize,
     },
+    /// Local energy search at a fully checked geometry. The first `total`
+    /// site spectra cover the candidate shifts together. This count starts
+    /// at `total` if the full geometry batch already supplied the scan.
+    /// A changed shift adds `total` verification spectra on its own grid.
+    Energy { sites: usize, total: usize },
     /// Absorber spectra assembled for this trial across all datasets and
     /// structures. A shorter retry starts a new count. The first try is 0.
     FullCheck {
@@ -192,7 +197,10 @@ impl PreparedRefeffMonitor {
         if self.0.observed.load(Ordering::Relaxed) {
             let mut reading = self.0.progress.lock().unwrap_or_else(|p| p.into_inner());
             let previous = reading.calculation.stats.requests;
-            if let Some(GradientActivity::FullCheck { sites, .. }) = &mut reading.gradient {
+            if let Some(
+                GradientActivity::FullCheck { sites, .. } | GradientActivity::Energy { sites, .. },
+            ) = &mut reading.gradient
+            {
                 *sites += (stats.requests - previous) as usize;
             }
             reading.calculation.stats = stats;
