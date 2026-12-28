@@ -4,12 +4,12 @@ description: "Generated signatures and source documentation for stable and upcom
 audience: user
 ---
 
-The tutorials and stable reference target **published 0.2.16**. Choose Next only
+The tutorials and stable reference cover **rexafs 0.2.18**. Choose Next
 when working from the source checkout.
 
 ## Choose your language
 
-These links describe **stable 0.2.16**:
+Use the table to find the relevant classes and modules in **Stable**.
 
 | Task | Python | TypeScript | Rust |
 |---|---|---|---|
@@ -22,8 +22,15 @@ These links describe **stable 0.2.16**:
 | Fit XANES peaks | [PeakFit](/docs/reference/stable/python/peakfit/) | [PeakFit](/docs/reference/stable/typescript/peakfit/) | [PeakFit](/api/rust/rexafs/xafs/analysis/peakfit/struct.PeakFit.html) |
 | Match atomic normalization | [MBack](/docs/reference/stable/python/mback/) | [MBack](/docs/reference/stable/typescript/mback/) | [MBACK](/api/rust/rexafs/xafs/mback/index.html) |
 | Compute a Cauchy wavelet map | [Wavelet](/docs/reference/stable/python/wavelet/) | [Wavelet](/docs/reference/stable/typescript/wavelet/) | [Wavelet](/api/rust/rexafs/xafs/wavelet/index.html) |
-| Refine a periodic structure by RMC | — | — | [RMC](/api/rust/rexafs/xafs/rmc/index.html) |
+| Refine atomic coordinates by reverse Monte Carlo (RMC) | — | — | [RMC](/api/rust/rexafs/xafs/rmc/index.html) |
 | Initialize WebAssembly | — | [Browser init](/docs/reference/stable/typescript/init-browser/) · [Node init](/docs/reference/stable/typescript/init-node/) | — |
+
+For TypeScript import in 0.2.18, use
+[`preview()`](/docs/reference/stable/typescript/measurement/#preview) to inspect
+samples or [`diagnostics(0)`](/docs/reference/stable/typescript/measurement/#diagnostics)
+to read the format and first scan's warnings. For a Rust
+[gradient fit](/docs/libraries/rust/#gradient-fits), enable `refeff-runner`
+and call `RmcSession::initialize_gradient` before the first RMC attempt.
 
 The [full Rust reference](/api/rust/rexafs/index.html) also covers groups, data
 treatment, analysis, structures, fitting and optional plotting.

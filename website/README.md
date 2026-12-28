@@ -78,13 +78,17 @@ removing a public member's help fails generation.
 
 `/app/` runs spectrum processing locally in a module Worker, using this checkout's
 WASM bindings. It is labeled as an unreleased preview. It supports numeric
-text/CSV, beamline, HDF5, Athena and XTUNES import through the shared Rust
-reader, explicit scan/detector/dataset roles and energy calibration, normalization, AUTOBK,
-forward Fourier transforms and CSV/JSON export.
+text/CSV, beamline, HDF5, Athena, Larix and XTUNES import through the shared
+Rust reader, explicit scan/detector/dataset roles and energy calibration,
+normalization, AUTOBK, forward Fourier transforms and CSV/JSON export.
+The [Worker](src/browser/analysis.worker.ts) uses the 0.2.18 reader's
+`preview()` for inspection and `diagnostics(scan)` for export warnings.
 
 `/app/scattering/` runs the published ReFEFF 0.6.0 WASI engine through its browser
 Worker. It accepts a FEFF input, displays calculated EXAFS and offers generated
-files and a provenance record for download. Native rexafs 0.2.16 and
+files and a provenance record for download. Native rexafs 0.2.18
+[pins ReFEFF 0.6.0](../Cargo.toml) independently of the
+[browser archive](src/data/refeff-release.json). Native rexafs 0.2.16 and
 [0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178)
 shipped with ReFEFF 0.4.0. The two browser engines have separate manifests.
 
@@ -156,10 +160,12 @@ follow the vendor README and preserve the original notice bytes.
 - `src/content/docs/` owns the curated public manual. Every page requires
   `audience: user`; the collection schema rejects any other audience.
 - `doc/` retains source-checkout guides and historical records. Website guides
-  target published 0.2.16; source-checkout additions belong in Next. Desktop
+  target stable 0.2.18. Source-checkout additions belong in Next. Desktop
   screenshot captions preserve their actual build and capture provenance. Keep shared
   scientific explanations synchronized when the underlying method changes. Do not import `doc/` recursively.
-- `src/content/docs/docs/reference/{stable,next}/` is generated. Edit Python
+- The `python/` and `typescript/` directories under
+  `src/content/docs/docs/reference/{stable,next}/` are generated. Maintain
+  the sibling `measurement-reading.md` guides by hand. Edit Python
   stubs/native docstrings or TypeScript declarations, then regenerate. Stable
   membership and signatures come from the release tag; Next uses the checkout.
   Both use maintained checkout docstrings/JSDoc for explanations. Help for shared
@@ -184,7 +190,12 @@ follow the vendor README and preserve the original notice bytes.
   Extraction includes the Python declarations/native help, every TypeScript
   entry-point declaration, Wasm help and the Rust core's public documentation.
 - `public/` contains only selected public assets. Application screenshots are
-  full, unedited captures made through native GUI interaction. `screenshots/0.2.14/`
+  full windows captured through native GUI interaction. The two indexed PNGs
+  in `screenshots/0.2.18/` show measured copper fits in packaged development
+  builds. Their [source record](../doc/validation/2026-12-28-gradient/README.md#desktop-walkthrough)
+  explains each calculation. `capture.json` identifies the source files and
+  hashes. The images do not document the signed installer.
+  `screenshots/0.2.14/`
   contains eight signed-release Live, Series-fit, axis-range and Assistant windows.
   Its manifest records the native Accessibility fallback after the Computer Use
   connector's authentication error, original dimensions and all artifact/input

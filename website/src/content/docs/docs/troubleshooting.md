@@ -22,7 +22,10 @@ see the [glossary](/docs/concepts/).
 | Constructor arguments are rejected | Keyword/options constructors require 0.2.5 or later. In 0.2.4, construct settings with no arguments, then assign their fields. |
 | Browser objects fail during construction | Await Wasm initialization and make sure the bundler serves the `.wasm` asset. |
 | A TypeScript object fails after cleanup | `free()` ends its lifetime. Create a new object before using the API again. |
-| A linked project cannot find data | Restore the relative folder layout, or use an embedded project when sharing. |
+| A linked project cannot find a spectrum | Restore the original folder layout relative to the `.rxs` file. Once the spectra are available, save with **Include source files** to share a portable copy. |
+| An older app rejects a linked project | rexafs 0.2.16 and earlier reject linked projects with embedded FEFF files. Open the project in its original release or a newer one. See [project compatibility](/docs/desktop/projects/#raw-data-paths-or-embedded-originals). |
+| **Paths** shows **FEFF files missing** | Select **Recalculate** on the affected source. If its `feff.inp` is unavailable, choose the structure again. [Check the restored paths](/docs/desktop/structures/#recover-a-missing-calculation) before fitting. |
+| **Compare** or its CSV omits marked spectra | Choose **Plot all** for up to 2,048 spectra. Wait for loading to finish and check the plot for missing curves. [Export smaller selections](/docs/desktop/processing/#exporting-a-displayed-plot) if necessary. |
 | A fit converges with implausible parameters | Inspect ranges, model paths, constraints, residuals, bounds and parameter correlations. |
 | Linux does not open a window | Use a graphical session and the required GTK/font/Vulkan runtime and driver. |
 

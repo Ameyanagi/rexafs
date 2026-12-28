@@ -9,11 +9,11 @@ audience: user
 Install with [Bun](https://bun.sh/docs/installation):
 
 ```sh
-bun add rexafs@0.2.16
+bun add rexafs@0.2.18
 ```
 
 The package runs in Node 22+ and browsers with WebAssembly support. You can also
-install it with `npm install rexafs@0.2.16` or `pnpm add rexafs@0.2.16`.
+install it with `npm install rexafs@0.2.18` or `pnpm add rexafs@0.2.18`.
 Use ECMAScript modules and TypeScript `moduleResolution: "NodeNext"` for Node or
 `"Bundler"` for browser bundlers. Typed declarations are included; see the
 [stable API reference](/docs/reference/stable/typescript/spectrum/).
@@ -23,8 +23,9 @@ The package exposes spectrum processing and selected analysis APIs. See
 
 ## Node: load and transform a spectrum
 
-Download [cu_150k.xmu](/examples/cu_150k.xmu). This example reads its first two
-columns, energy in eV and absorption:
+Download [cu_150k.xmu](/examples/cu_150k.xmu). Save this script beside it as
+`analyze.mjs` and run `node analyze.mjs`. The first two columns contain
+energy in eV and absorption.
 
 ```javascript
 import { readFileSync } from "node:fs";
@@ -57,13 +58,30 @@ import { read_measurement } from "rexafs/node";
 
 const measurement = read_measurement(readFileSync("measurement.dat"));
 try {
-  console.log(measurement.document.scans[0].signals);
-  const { energy, mu } = measurement.arrays();
-  console.log(energy, mu);
+  const { document, rowCounts } = measurement.preview();
+  const scan = document.scans[0];
+  if (scan) {
+    console.log(rowCounts[0], scan.signals, measurement.diagnostics(0));
+    if (scan.signals.length === 1) {
+      const { energy, mu } = measurement.arrays();
+      console.log(energy, mu);
+    }
+  } else {
+    console.log(document.warnings, document.datasets);
+  }
 } finally {
   measurement.free();
 }
 ```
+
+In 0.2.18, [`preview()` and `diagnostics()`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/js-rexafs/types.d.ts#L1452-L1468)
+let you inspect a file without copying every sample into JavaScript.
+`preview()` returns original scan row counts and up to three samples per
+column or dataset vector. It limits each header, metadata value and
+attribute value to 32 KiB. Use `measurement.document` for a full copy.
+`diagnostics(0)` returns the format and combined file and first-scan warnings
+without samples. An invalid scan index throws. If there are only datasets,
+use `select_datasets()` to create a scan from matching real vectors.
 
 Automatic conversion requires exactly one detected signal. Select ambiguous
 columns by name or index, for example
@@ -97,8 +115,9 @@ malformed input throws an error. Array getters return independent copies, or
 
 ## Configure processing
 
-Use options constructors and pass settings directly. Apply this configuration
-before freeing the spectrum in the Node example above:
+Add the import at the top of the Node script. Replace the contents of its
+`try` block with the remaining lines, keeping the outer `finally` block
+that frees the spectrum.
 
 ```typescript
 import { AUTOBK, XrayFFTF, XrayFFTR } from "rexafs/node";

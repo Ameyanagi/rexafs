@@ -4,10 +4,10 @@ description: "Use normalization, AUTOBK, forward and inverse transforms."
 audience: user
 ---
 
-This guide describes **rexafs 0.2.16**. Screenshots identify the version that produced them and use public
-Cu measurements; those made before the Process stage show the separate
-Normalize, Background and Transform stages of 0.2.14 and earlier. They are
-full, unedited windows; select an image for full resolution. See
+This guide describes **rexafs 0.2.18**. Screenshots use public Cu measurements
+and identify the version that produced them. Captures from 0.2.14 and earlier
+show separate Normalize, Background and Transform stages. Select an image
+for the full, unedited window. See
 [capture provenance](/licenses/#desktop-0211-workflow-captures) and
 [available downloads](/docs/getting-started/install/).
 
@@ -30,8 +30,11 @@ units, so the full value or range description remains readable. Invalid numeric
 input stays editable and shows an explanation beside the field. The last
 committed value remains in use until a valid entry is committed. Choose
 **Restore previous value** to cancel the edit, or **Use Auto** when an automatic
-value is available. This behavior is shared by the
-[numeric field widget](https://github.com/Ameyanagi/rexafs/blob/v0.2.13/crates/rexafs-gui/src/widgets/numeric_field.rs).
+value is available.
+
+In 0.2.18, [numeric fields](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/widgets/numeric_field.rs)
+accept full-width digits such as `２７` and the minus sign `−` copied from a
+plot. Enter the number alone, without a unit or thousands separator.
 
 [![Normalization controls with full automatic values displayed below their fields](/screenshots/0.2.12/numeric-auto.jpg)](/screenshots/0.2.12/numeric-auto.jpg)
 
@@ -358,6 +361,13 @@ refines the displayed R grid without increasing experimental resolution. For
 Kaiser–Bessel, $dk$ also affects the window shape, so it is not only a taper width.
 The [processing equations](/docs/science/processing/) define the units and scaling.
 
+In 0.2.18, a [Kaiser–Bessel window](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fourier_window.rs)
+with zero width gives every sample inside the selected interval, including
+its endpoints, a weight of one. Samples outside receive zero weight. This
+applies to the forward width $dk$ in Å⁻¹ and the inverse width $dR$ in Å.
+Leave the second width automatic or set it to zero too. A sharp cutoff
+can increase ringing. Keep the smooth default for a first forward transform.
+
 **Advanced → Larch grid** selects an explicit alternative sampling convention.
 It does not change the physical model. See
 [Fourier compatibility](/docs/science/fourier-compatibility/).
@@ -414,9 +424,9 @@ labels and independent x/y coordinates. Different grids are not interpolated to
 a shared grid. Zoom does not trim the exported curves. A sampled preview exports
 only its plotted subset. For a complete comparison, choose **Plot all**, wait for
 loading to finish and check that every requested spectrum appears on that plot.
-The unreleased source checkout applies [comparison limits](/docs/desktop/import/).
-If the plot reports missing curves, inspect the reported reasons and export
-smaller selections as needed.
+In 0.2.18, [comparison limits](/docs/desktop/import/) cap **Plot all** at
+2,048 spectra. If a plot reports missing curves, inspect the reasons and
+export smaller selections as needed.
 CSV uses a long table (`series_index`, `series`, `point`, `x_label`, `y_label`, `x`, `y`), with blank
 cells for missing values. Display offsets in waterfall and residual plots are
 retained. PCA and MCR diagnostic values retain true zeros rather than the small
