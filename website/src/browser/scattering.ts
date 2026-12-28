@@ -1,5 +1,6 @@
 import release from '../data/refeff-release.json';
 import { renderPlot } from './plot';
+import { bindFilePicker, countLabel } from './workspace';
 import { parseScatteringChi, SCATTERING_LIMITS as limits, validateWorkspacePath } from './scattering-input';
 
 interface EngineManifest {
@@ -206,10 +207,15 @@ async function loadManifest(signal: AbortSignal): Promise<EngineManifest> {
   return manifest;
 }
 
-editor.addEventListener('input', () => { invalidate(); get<HTMLElement>('#feff-source-name').textContent = `${sourceName} · edited`; });
-inputFile.addEventListener('change', async () => {
-  const file = inputFile.files?.[0];
-  if (!file) return;
+editor.addEventListener('input', () => {
+  invalidate();
+  const hasInput = Boolean(editor.value.trim());
+  if (!hasInput) sourceName = 'feff.inp';
+  const source = get<HTMLElement>('#feff-source-name');
+  const label = hasInput ? `${sourceName} · edited` : 'No input loaded';
+  if (source.textContent !== label) source.textContent = label;
+});
+bindFilePicker(get<HTMLButtonElement>('#open-feff'), inputFile, async ([file]) => {
   const { id, signal } = beginLoading('Reading FEFF input…');
   try {
     if (file.size > limits.inputBytes) throw new Error('The FEFF input exceeds 1 MiB.');
@@ -218,7 +224,6 @@ inputFile.addEventListener('change', async () => {
     setSource(file.name, new TextDecoder('utf-8', { fatal: true }).decode(bytes));
     finishLoading(id);
   } catch (cause) { finishLoading(id, cause); }
-  finally { inputFile.value = ''; }
 });
 exampleButton.addEventListener('click', async () => {
   const { id, signal } = beginLoading('Loading the ZnSe test input…');
@@ -233,9 +238,7 @@ exampleButton.addEventListener('click', async () => {
     finishLoading(id);
   } catch (cause) { finishLoading(id, cause); }
 });
-auxiliaryInput.addEventListener('change', async () => {
-  const files = Array.from(auxiliaryInput.files ?? []);
-  if (!files.length) return;
+bindFilePicker(get<HTMLButtonElement>('#open-aux'), auxiliaryInput, async files => {
   const { id, signal } = beginLoading('Reading auxiliary files…');
   try {
     const next: Record<string, Uint8Array> = Object.assign(Object.create(null), auxiliaryFiles);
@@ -256,7 +259,6 @@ auxiliaryInput.addEventListener('change', async () => {
     showAuxiliaries();
     finishLoading(id);
   } catch (cause) { finishLoading(id, cause); }
-  finally { auxiliaryInput.value = ''; }
 });
 clearAuxButton.addEventListener('click', () => { invalidate(); auxiliaryFiles = Object.create(null); showAuxiliaries(); });
 cancelButton.addEventListener('click', () => { stop(); status.textContent = 'Cancelled. Edit the input or run again.'; sync(); });
@@ -370,7 +372,10 @@ async function calculate(): Promise<void> {
       return order(left) - order(right) || left.localeCompare(right);
     });
     outputSelect.replaceChildren(...(names.length ? names.map(name => new Option(`${name} · ${calculated.files[name].byteLength.toLocaleString()} bytes`, name)) : [new Option('No generated files', '')]));
-    get<HTMLElement>('#scattering-summary').textContent = `${calculated.report.data?.atoms === undefined ? '' : `${calculated.report.data.atoms} atoms · `}${names.length} files · ${elapsedSeconds.toFixed(1)} s`;
+    const atoms = calculated.report.data?.atoms;
+    get<HTMLElement>('#scattering-summary').textContent = [
+      atoms === undefined ? '' : countLabel(atoms, 'atom'), countLabel(names.length, 'file'), `${elapsedSeconds.toFixed(1)} s`,
+    ].filter(Boolean).join(' · ');
     get<HTMLElement>('#scattering-log-summary').textContent = logTruncated ? 'latest 32,768 characters' : receivedLogBytes ? 'complete' : 'no progress text';
     if (calculated.exitCode !== 0) {
       status.textContent = 'Calculation failed. The report and any partial files are available below.';

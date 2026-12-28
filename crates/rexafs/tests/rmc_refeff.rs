@@ -129,11 +129,17 @@ fn absorber_and_path_parallelism_preserve_exact_sums_and_rejected_trial_recovery
     assert!(!legacy.parallel_paths);
     let restored = PreparedRefeffCalculator::new(options, vec![original], legacy).unwrap();
     assert_eq!(restored.identity(), serial.identity());
+    assert!(restored
+        .identity()
+        .starts_with(&format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/")));
 }
 
 #[test]
 fn real_refeff_changes_with_geometry_and_returns_to_original() {
     let mut calc = calculator();
+    assert!(calc
+        .identity()
+        .starts_with(&format!("rexafs-rmc-v2/refeff-{REFEFF_VERSION}/")));
     let mut config = dimer();
     let k: Vec<_> = (0..21).map(|i| 3.0 + i as f64 * 0.3).collect();
     let first = calc.calculate(&config, 0, Edge::K, &k).unwrap();
@@ -449,6 +455,24 @@ fn common_curves_survive_a_site_miss_only_on_the_matching_grid() {
     let moved = calculator.calculate_batch(&mixed).unwrap();
     assert_eq!(moved[0], expected[0]);
     assert_ne!(moved[1], expected[1]);
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+
+    // A run of hits spans two worker groups. A changed site must retain
+    // its position even when cached neighbours finish first.
+    let mut batch = vec![requests[0]; 130];
+    batch[64] = mixed[1];
+    let before = calculator.stats();
+    let spectra = calculator.calculate_batch(&batch).unwrap();
+    assert_eq!(spectra.len(), batch.len());
+    for (i, spectrum) in spectra.iter().enumerate() {
+        assert_eq!(spectrum, if i == 64 { &moved[1] } else { &expected[0] });
+    }
+    let after = calculator.stats();
+    assert_eq!(after.snapshot_hits - before.snapshot_hits, 130);
+    assert_eq!(
+        after.identical_geometry_hits - before.identical_geometry_hits,
+        129
+    );
     assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
 
     // Both sites use the same curve but the payload is charged per site.

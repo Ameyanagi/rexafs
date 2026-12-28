@@ -796,7 +796,7 @@ pub struct FeffFitTransform {
     pub window: FTWindow,
     /// FFT length; default 2048, minimum 16. Use at least the input sample count.
     pub nfft: usize,
-    /// Uniform k spacing in Å⁻¹. The unreleased default, `None`, infers each
+    /// Uniform k spacing in Å⁻¹. As of 0.2.18, the default `None` infers each
     /// dataset's spacing for Fourier coordinates, masks and noise scaling.
     /// An explicit value must agree with the prepared grid within one part
     /// per million. The fit never resamples the data.
@@ -1265,7 +1265,7 @@ pub struct FeffFitResult {
     /// Absent in results saved before optimizer diagnostics were recorded.
     pub solver_report: Option<FitSolverReport>,
     /// Fitted values, including fixed parameters and evaluated expressions.
-    /// In the unreleased implementation, an expression retains its formula and
+    /// In rexafs 0.2.18, an expression retains its formula and
     /// stores its final value. Its standard error is absent because the solver
     /// estimates covariance only for independent variables.
     pub variables: FitVariables,

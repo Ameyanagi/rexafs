@@ -20,14 +20,20 @@ impl AtomImage {
             c.cell.is_some() || self.image == [0; 3],
             "finite cluster has a lattice image",
         )?;
+        let shift = self.offset(c);
         Ok(std::array::from_fn(|axis| {
-            c.atoms[self.atom].position[axis]
-                + c.cell.map_or(0., |cell| {
-                    (0..3)
-                        .map(|i| cell[i][axis] * self.image[i] as f64)
-                        .sum::<f64>()
-                })
+            c.atoms[self.atom].position[axis] + shift[axis]
         }))
+    }
+
+    pub(super) fn offset(&self, c: &Configuration) -> [f64; 3] {
+        c.cell.map_or([0.; 3], |cell| {
+            std::array::from_fn(|axis| {
+                (0..3)
+                    .map(|i| cell[i][axis] * f64::from(self.image[i]))
+                    .sum()
+            })
+        })
     }
 }
 

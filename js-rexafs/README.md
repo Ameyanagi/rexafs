@@ -171,10 +171,10 @@ npm --prefix js-rexafs test
 cd js-rexafs
 npm pack
 # From your application directory, install the resulting file:
-# npm install /path/to/rexafs/js-rexafs/rexafs-0.2.5.tgz
+# npm install /path/to/rexafs/js-rexafs/rexafs-0.2.18.tgz
 ```
 
-In the unreleased checkout, packing checks that both engines match the latest
+Starting in 0.2.18, packing checks that both engines match the latest
 build and its Rust sources. Rebuild after changing the sources or generated files.
 
 The package includes Node/browser Wasm and declarations. Filesystem reading,
@@ -200,7 +200,7 @@ Larix 1.0 session import is available in the shared reader since 0.2.6, includin
 stored absorption, complex saved arrays and inert session metadata. See the
 [Larix import guide](../doc/larix-import.md).
 
-In the unreleased checkout, use `measurement.preview()` to inspect column names,
+In 0.2.18 and later, use `measurement.preview()` to inspect column names,
 units, mappings, original row counts and the first three samples per vector.
 Headers and metadata values are limited to 32 KiB each. Use
 `measurement.diagnostics(scan)` for the format and warnings. Neither operation

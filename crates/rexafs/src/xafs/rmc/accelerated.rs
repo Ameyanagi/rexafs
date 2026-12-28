@@ -4,6 +4,7 @@ mod adaptive_basis;
 mod adaptive_control;
 #[path = "prepared_monitor.rs"]
 mod prepared_monitor;
+mod radial;
 use super::geometry::distance;
 use super::prepared::{CurveIndex, PathTable};
 use super::*;
@@ -138,6 +139,14 @@ impl Default for AccelerationSettings {
 /// from scientific checkpoint identity and may change after resume.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PreparedRefeffStats {
+    /// Completed independent gradient starts with this calculator, including
+    /// those that kept the original coordinates. Since 0.2.18.
+    #[serde(default)]
+    pub gradient_starts: usize,
+    /// Completed additional standalone gradient passes, including unsuccessful
+    /// checks. Evolutionary updates are counted separately. Since 0.2.18.
+    #[serde(default)]
+    pub gradient_passes: usize,
     /// Electronic contexts prepared, each containing fixed POT/XSPH results.
     pub contexts: usize,
     /// Fresh electronic preparations in this calculator (since 0.2.10).
@@ -319,6 +328,17 @@ impl SiteUpdate {
     }
 }
 
+// Keep one output slot per request. Only sites with changed paths need a
+// pool task. All results enter the snapshot cache in the original order.
+struct SiteJob<'a> {
+    key: String,
+    request: CalculationRequest<'a>,
+    update: SiteUpdate,
+    cached: bool,
+    repeat_miss: bool,
+    output: Option<Work>,
+}
+
 struct Work {
     snapshot: Snapshot,
     spectrum: CalculatedSpectrum,
@@ -356,6 +376,8 @@ pub struct PreparedRefeffCalculator {
     stats: PreparedRefeffStats,
     tick: u64,
     cancellation: CancellationToken,
+    #[cfg(test)]
+    pub(super) cancel_after_gradient_pass: bool,
     monitor: PreparedRefeffMonitor,
 }
 impl PreparedRefeffCalculator {
@@ -444,7 +466,7 @@ impl PreparedRefeffCalculator {
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        let identity = format!("rexafs-prepared-refeff-0.4.0-v1/{hash}");
+        let identity = format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/{hash}");
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(settings.workers)
             .build()
@@ -465,6 +487,8 @@ impl PreparedRefeffCalculator {
             stats: Default::default(),
             tick: 0,
             cancellation: CancellationToken::default(),
+            #[cfg(test)]
+            cancel_after_gradient_pass: false,
         };
         calculator.validate_options(&calculator.options)?;
         Ok(calculator)
@@ -761,6 +785,18 @@ impl PreparedRefeffCalculator {
         self.monitor.publish(self.stats());
         self.monitor.clone()
     }
+    pub(super) fn finished_gradient_start(&mut self) {
+        self.stats.gradient_starts += 1;
+        self.monitor.publish(self.stats());
+    }
+    pub(super) fn finished_gradient_pass(&mut self) {
+        self.stats.gradient_passes += 1;
+        self.monitor.publish(self.stats());
+        #[cfg(test)]
+        if self.cancel_after_gradient_pass {
+            self.cancellation.cancel();
+        }
+    }
     fn evict_oldest(&mut self, protect_recent: u64) -> bool {
         let Some((key, i, tick)) = self
             .snapshots
@@ -796,6 +832,27 @@ impl PreparedRefeffCalculator {
         let catalogue = &self.contexts[&key].catalogue;
         catalogue.validate(request.configuration)?;
         Ok(catalogue)
+    }
+    pub(super) fn gradient_displacement(&self) -> f64 {
+        self.settings.catalogue.displacement
+    }
+    pub(super) fn gradient_deadline(&self, problem: &EnsembleProblem) -> Instant {
+        let seconds = problem
+            .datasets
+            .iter()
+            .map(|d| d.refeff.as_ref().unwrap_or(&self.options).timeout_seconds)
+            .fold(f64::INFINITY, f64::min);
+        Instant::now() + Duration::from_secs_f64(seconds)
+    }
+
+    pub(super) fn gradient_control(
+        &self,
+        problem: &EnsembleProblem,
+    ) -> ::refeff::core::execution::Control {
+        ::refeff::core::execution::Control {
+            cancellation: self.cancellation_token(),
+            deadline: Some(self.gradient_deadline(problem)),
+        }
     }
     /// Drop last-geometry caches, preserving fixed contexts and representatives.
     pub fn clear_cache(&mut self) {
@@ -1189,6 +1246,16 @@ impl ExafsCalculator for PreparedRefeffCalculator {
         &mut self,
         requests: &[CalculationRequest<'_>],
     ) -> Result<Vec<CalculatedSpectrum>, RmcError> {
+        self.calculate_batch_until(requests, None)
+    }
+}
+
+impl PreparedRefeffCalculator {
+    pub(super) fn calculate_batch_until(
+        &mut self,
+        requests: &[CalculationRequest<'_>],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<CalculatedSpectrum>, RmcError> {
         let mut spectra = Vec::with_capacity(requests.len());
         // Different electronic contexts always have different keys. Even a
         // single absorber can have multiple identical GENFMT inputs.
@@ -1199,12 +1266,15 @@ impl ExafsCalculator for PreparedRefeffCalculator {
         .then(|| CurveIndex::for_grid(requests[0].k, prior));
         let mut current: Option<(usize, &Configuration, Arc<Configuration>)> = None;
         let mut changes: Option<(Arc<Configuration>, Arc<[usize]>)> = None;
+        let mut group = Vec::with_capacity(requests.len().min(MAX_WORKERS));
         while spectra.len() < requests.len() {
+            if let Some(limit) = deadline {
+                check_control(Some((&self.cancellation, limit)))?;
+            }
             let budget = self.monitor.cache_bytes();
             while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
             let setup_before = self.stats.setup_seconds;
-            let mut group = Vec::with_capacity(self.settings.workers);
             let mut busy = 0;
             // Even a sweep of pure hits must return to the cancellation and
             // budget checks within one maximum-sized worker group.
@@ -1256,46 +1326,67 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                 };
                 // Charge a slot for a new geometry even on a hit. Alternating
                 // population members must not collect a long list of copies.
-                busy += usize::from(
-                    new_geometry || update.reusable_sum(site, r, &self.settings).is_none(),
-                );
-                group.push((key, r, update));
+                let cached = update.reusable_sum(site, r, &self.settings).is_some();
+                busy += usize::from(new_geometry || !cached);
+                let repeat_miss = update.previous.is_none()
+                    && self
+                        .snapshot_demand
+                        .get(&key)
+                        .is_some_and(|(k, _)| k.as_ref() == r.k);
+                group.push(SiteJob {
+                    key,
+                    request: r,
+                    update,
+                    cached,
+                    repeat_miss,
+                    output: None,
+                });
                 if busy == self.settings.workers {
                     break;
                 }
             }
             self.monitor.stage(PreparedStage::Scattering, None);
-            let work = self.pool.install(|| {
-                group
-                    .par_iter()
-                    .map(|(key, r, update)| {
-                        let result = self.contexts[key].evaluate(
-                            *r,
-                            update,
-                            &self.settings,
-                            curves.as_ref(),
-                            Some((
-                                &self.cancellation,
-                                Instant::now()
-                                    + Duration::from_secs_f64(
-                                        r.options.unwrap_or(&self.options).timeout_seconds,
-                                    ),
-                            )),
-                            &self.monitor,
-                        )?;
-                        let repeat_miss = update.previous.is_none()
-                            && self
-                                .snapshot_demand
-                                .get(key)
-                                .is_some_and(|(k, _)| k.as_ref() == r.k);
-                        Ok((result, update.previous.is_some(), repeat_miss))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?;
+            let evaluate = |job: &mut SiteJob<'_>| -> Result<(), RmcError> {
+                let timeout = Instant::now()
+                    + Duration::from_secs_f64(
+                        job.request.options.unwrap_or(&self.options).timeout_seconds,
+                    );
+                job.output = Some(self.contexts[&job.key].evaluate(
+                    job.request,
+                    &job.update,
+                    &self.settings,
+                    curves.as_ref(),
+                    Some((
+                        &self.cancellation,
+                        deadline.map_or(timeout, |t| t.min(timeout)),
+                    )),
+                    &self.monitor,
+                )?);
+                Ok(())
+            };
+            // A cached sum needs only an owned copy for the consumer. Allocate
+            // it on that thread and skip the pool entirely for a group of hits.
+            let mut changed = Vec::with_capacity(busy);
+            for job in &mut group {
+                if job.cached {
+                    evaluate(job)?;
+                } else {
+                    changed.push(job);
+                }
+            }
+            if !changed.is_empty() {
+                self.pool
+                    .install(|| changed.into_par_iter().try_for_each(evaluate))?;
+            }
             let setup = self.stats.setup_seconds - setup_before;
             self.stats.evaluation_seconds += start.elapsed().as_secs_f64() - setup;
-            for ((key, _, _), (mut result, hit, repeat_miss)) in group.into_iter().zip(work) {
-                if hit {
+            for job in group.drain(..) {
+                let key = job.key;
+                let mut result = job
+                    .output
+                    .expect("every site completed before cache admission");
+                let repeat_miss = job.repeat_miss;
+                if job.update.previous.is_some() {
                     self.stats.snapshot_hits += 1;
                 } else if repeat_miss {
                     self.stats.repeat_misses += 1;

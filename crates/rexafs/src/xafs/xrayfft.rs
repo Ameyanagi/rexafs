@@ -52,7 +52,7 @@ pub struct XrayFFTF {
     /// Low-side window parameter; default 1.0. Usually a taper width in Å⁻¹;
     /// Kaiser–Bessel also uses its numerical value as a shape parameter. Gaussian
     /// uses it as the width, and fractional Hanning uses fractional taper geometry.
-    /// In the unreleased implementation, zero selects a hard edge for Kaiser–Bessel.
+    /// In rexafs 0.2.18, zero selects a hard edge for Kaiser–Bessel.
     /// Leave `dk2` unset or set it to zero as well.
     pub dk: Option<f64>,
     /// High-side window parameter; `None` uses `dk`. Interpretation depends on
@@ -471,7 +471,7 @@ pub struct XrayFFTR {
     pub window: Option<FTWindow>,
     /// Low-side R-window parameter; default 1.0. Usually a width in Å; Kaiser–Bessel
     /// also uses its numerical value for shape, and fractional Hanning uses fractions.
-    /// In the unreleased implementation, zero selects a hard edge for Kaiser–Bessel.
+    /// In rexafs 0.2.18, zero selects a hard edge for Kaiser–Bessel.
     /// Leave `dr2` unset or set it to zero as well.
     pub dr: Option<f64>,
     /// High-side R-window parameter; `None` uses `dr`. Its meaning depends on the family.

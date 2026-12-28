@@ -389,7 +389,7 @@ fn run(
     write(out.join("distances.json"), &distributions)?;
     write(
         out.join("summary.json"),
-        &json!({"backend":calc.identity(),"refeff_version":"0.4.0","setup_seconds":setup_seconds,"sampling_seconds":sampling_start.elapsed().as_secs_f64(),"completed_before":completed_before,"attempts_this_invocation":session.completed()-completed_before,"stop_reason":session.stop_reason(),"steps":session.completed(),"initial_score":session.initial().evaluation.score,"best_score":session.best().evaluation.score,"final_score":session.current().evaluation.score,"accepted":accepted,"uphill_accepted":uphill,"seconds":start.elapsed().as_secs_f64(),"stats":calc.stats(),"diagnostics":calc.diagnostics()}),
+        &json!({"backend":calc.identity(),"refeff_version":REFEFF_VERSION,"setup_seconds":setup_seconds,"sampling_seconds":sampling_start.elapsed().as_secs_f64(),"completed_before":completed_before,"attempts_this_invocation":session.completed()-completed_before,"stop_reason":session.stop_reason(),"steps":session.completed(),"initial_score":session.initial().evaluation.score,"best_score":session.best().evaluation.score,"final_score":session.current().evaluation.score,"accepted":accepted,"uphill_accepted":uphill,"seconds":start.elapsed().as_secs_f64(),"stats":calc.stats(),"diagnostics":calc.diagnostics()}),
     )?;
     Ok(())
 }

@@ -2,6 +2,7 @@ import type { SpectrumMapping } from '../../../js-rexafs/types';
 import { MAX_SOURCE_BYTES, validateSettings } from './input';
 import type { AnalysisRequest, AnalysisResponse, AnalysisResult, AnalysisSettings, InspectionRequest, InspectionResponse, MeasurementPreview } from './protocol';
 import { renderPlot } from './plot';
+import { bindFilePicker, countLabel } from './workspace';
 
 function get<T extends Element>(selector: string): T {
   const node = document.querySelector<T>(selector);
@@ -24,6 +25,9 @@ const scanSelect = get<HTMLSelectElement>('#source-scan');
 const signalSelect = get<HTMLSelectElement>('#source-signal');
 const detectorColumns = get<HTMLSelectElement>('#detector-columns');
 const datasetPaths = get<HTMLSelectElement>('#dataset-paths');
+const datasetReview = get<HTMLDetailsElement>('#dataset-review');
+const useDatasets = get<HTMLButtonElement>('#use-datasets');
+const restoreDatasets = get<HTMLButtonElement>('#restore-datasets');
 const customMapping = get<HTMLDetailsElement>('#custom-mapping');
 let mappingConfirmed = false;
 const processButton = get<HTMLButtonElement>('#process');
@@ -64,7 +68,15 @@ function showError(message: string): void { error.textContent = message; error.h
 function message(cause: unknown): string { return cause instanceof Error ? cause.message : String(cause); }
 
 function syncControls(): void {
-  processButton.disabled = !source || columnCount < 2 || !mappingConfirmed || loading || processing;
+  const vectors = datasetPaths.selectedOptions;
+  const pending = vectors.length !== (selectedPaths?.length ?? 0)
+    || [...vectors].some((option, index) => option.value !== selectedPaths?.[index]);
+  datasetPaths.disabled = loading;
+  useDatasets.disabled = loading || !pending || vectors.length < 2;
+  restoreDatasets.hidden = !pending;
+  restoreDatasets.disabled = loading;
+  const needsDetector = quantity.value === 'ratio' && !detectorColumns.selectedOptions.length;
+  processButton.disabled = !source || columnCount < 2 || !mappingConfirmed || needsDetector || pending || loading || processing;
   cancelButton.disabled = !loading && !processing;
   exampleButton.disabled = loading;
   workspace.setAttribute('aria-busy', String(loading || processing));
@@ -92,6 +104,7 @@ function markChanged(): void {
 function updateQuantity(suggestColumns = false): void {
   const transmission = quantity.value !== 'mu';
   get<HTMLElement>('#detector-fields').hidden = quantity.value !== 'ratio';
+  get<HTMLElement>('#signal-field').hidden = quantity.value === 'ratio';
   get<HTMLElement>('#bragg-fields').hidden = energyUnit.value !== 'bragg';
   get<HTMLElement>('#energy-origin-field').hidden = energyUnit.value !== 'offset_ev';
   get<HTMLElement>('#reference-field').hidden = !transmission;
@@ -117,7 +130,6 @@ function configureColumns(count: number): void {
   const transmission = quantity.querySelector<HTMLOptionElement>('option[value="transmission"]');
   if (transmission) transmission.disabled = count < 3;
   updateQuantity();
-  mapping.disabled = false;
 }
 
 function beginSourceLoad(): number {
@@ -137,6 +149,7 @@ function beginSourceLoad(): number {
   completedRequest = undefined;
   revision++;
   mapping.disabled = true;
+  mapping.hidden = true;
   clearError();
   get<HTMLElement>('#source-name').textContent = 'Loading spectrum…';
   get<HTMLElement>('#source-details').textContent = '';
@@ -158,8 +171,6 @@ async function acceptSource(name: string, bytes: Uint8Array, operation: number):
   configureScans();
   loading = false;
   get<HTMLElement>('#source-name').textContent = name;
-  get<HTMLElement>('#source-details').textContent = `${info.document.format} · ${info.document.scans.length} scans · ${info.document.datasets.length} datasets`;
-  status.textContent = columnCount ? 'Ready. Review the scan, signal and units, then process.' : 'No absorption channels selected. Inspect the datasets and diagnostics.';
   syncControls();
 }
 
@@ -181,14 +192,37 @@ function inspectMeasurement(input: AnalysisRequest['source'], operation: number,
 
 function configureScans(): void {
   if (!preview) return;
-  scanSelect.replaceChildren(...preview.document.scans.map((scan,index)=>new Option(`${index+1}: ${scan.label} (${preview!.rowCounts[index]} points)`,String(index))));
-  if (selectedPaths?.length) scanSelect.value=String(preview.document.scans.length-1);
-  datasetPaths.replaceChildren(...preview.document.datasets.map(d=>{
-    const option=new Option(`${d.path} [${d.shape.join(' × ')}]${d.imaginary != null ? ' · complex' : ''}`,d.path);
-    option.disabled=d.shape.length!==1 || d.imaginary != null; option.selected=selectedPaths?.includes(d.path) ?? false;return option;
+  const { document: { scans, datasets, format }, rowCounts } = preview;
+  get<HTMLElement>('#source-details').textContent = [
+    format,
+    scans.length && countLabel(scans.length, 'scan'),
+    scans.length === 1 && countLabel(rowCounts[0], 'point'),
+    datasets.length && countLabel(datasets.length, 'dataset'),
+  ].filter(Boolean).join(' · ');
+  scanSelect.replaceChildren(...scans.map((scan, index) =>
+    new Option(`${index + 1}: ${scan.label} (${countLabel(rowCounts[index], 'point')})`, String(index))));
+  if (selectedPaths?.length) scanSelect.value = String(scans.length - 1);
+  datasetPaths.replaceChildren(...datasets.map(d => {
+    const option = new Option(`${d.path} [${d.shape.join(' × ')}]${d.imaginary != null ? ' · complex' : ''}`, d.path);
+    option.disabled = d.shape.length !== 1 || d.imaginary != null;
+    option.selected = selectedPaths?.includes(d.path) ?? false;
+    return option;
   }));
-  get<HTMLElement>('#dataset-review').hidden=!preview.document.datasets.length;
+  mapping.hidden = false;
+  mapping.disabled = false;
+  datasetReview.hidden = !datasets.length;
+  datasetReview.open = Boolean(datasets.length && !scans.length);
+  get<HTMLElement>('#scan-controls').hidden = !scans.length;
+  customMapping.hidden = !scans.length;
   selectScan();
+  if (columnCount) {
+    status.textContent = mappingConfirmed ? 'Ready. Review the scan, signal and units, then process.'
+      : 'Choose a signal or confirm the columns and units before processing.';
+  } else {
+    status.textContent = datasetPaths.querySelectorAll('option:enabled').length >= 2
+      ? 'Select matching energy and signal vectors, then apply the selection.'
+      : 'No spectrum detected. This file has no suitable energy and signal pair.';
+  }
 }
 
 function selectScan(): void {
@@ -198,18 +232,27 @@ function selectScan(): void {
   mappingConfirmed = scan?.signals.length === 1;
   customMapping.open = !mappingConfirmed;
   if (scan?.signals.length===1) {signalSelect.value='0';applySignal(scan.signals[0].mapping);}
-  get<HTMLElement>('#reader-warnings').textContent=[...(preview?.document.warnings ?? []),...(scan?.warnings ?? []),...(scan?.signals.length!==1 ? ['Review the original header and select the intended signal explicitly.'] : [])].join(' ');
+  get<HTMLElement>('#reader-warnings').textContent = [...(preview?.document.warnings ?? []), ...(scan?.warnings ?? [])].join(' ');
   get<HTMLElement>('#reader-header').textContent=(scan?.header ?? '')+'\n'+(preview?.document.datasets.map(d=>`${d.path}: ${d.shape.join(' × ')} ${d.attributes.quantity ?? ''}`).join('\n') ?? '');
-  mapping.disabled=false;
   updateMappingSummary();
   syncControls();
 }
 
 function updateMappingSummary(): void {
   const name = (select: HTMLSelectElement) => select.selectedOptions[0]?.textContent ?? 'Select a column';
-  get<HTMLElement>('#mapping-summary').textContent = mappingConfirmed
-    ? `Energy: ${name(energyColumn)} → eV. Signal: ${quantity.selectedOptions[0]?.textContent}.`
-    : 'Choose a detected signal, or review and confirm the custom columns and units.';
+  const summary = get<HTMLElement>('#mapping-summary');
+  if (!mappingConfirmed) {
+    summary.textContent = 'Review the header, then select a signal or confirm the custom columns and units.';
+    return;
+  }
+  let signal = name(signalColumn);
+  if (quantity.value === 'transmission') signal = `ln(I₀ / Iₜ) from columns ${referenceColumn.selectedIndex + 1} and ${signalColumn.selectedIndex + 1}`;
+  if (quantity.value === 'ratio') {
+    const detectors = [...detectorColumns.selectedOptions].map(option => option.index + 1);
+    const numerator = detectors.length === 1 ? `Detector column ${detectors[0]}` : `Sum of detector columns ${detectors.join(', ')}`;
+    signal = detectors.length ? `${numerator} divided by I₀ in column ${referenceColumn.selectedIndex + 1}` : 'Select one or more detector columns to sum';
+  }
+  summary.textContent = `Energy: ${name(energyColumn)} → eV. Signal: ${signal}.`;
 }
 
 function applySignal(m: SpectrumMapping<number>): void {
@@ -246,22 +289,51 @@ signalSelect.addEventListener('change',()=>{
   updateMappingSummary(); syncControls();
 });
 energyUnit.addEventListener('change',()=>updateQuantity());
+quantity.addEventListener('change', () => updateQuantity(true));
 for(const control of [energyColumn,signalColumn,referenceColumn,quantity,energyUnit,detectorColumns,
   get<HTMLInputElement>('#crystal-spacing'),get<HTMLInputElement>('#angle-scale'),get<HTMLInputElement>('#energy-origin')]) control.addEventListener('change',()=>{
   signalSelect.value='manual'; mappingConfirmed=true; updateMappingSummary(); syncControls();
 });
 get<HTMLButtonElement>('#confirm-mapping').addEventListener('click',()=>{
   signalSelect.value='manual'; mappingConfirmed=true; updateMappingSummary(); markChanged();
+  if (!processButton.disabled) {
+    customMapping.open = false;
+    customMapping.querySelector('summary')!.focus();
+  }
 });
-get<HTMLButtonElement>('#use-datasets').addEventListener('click',async()=>{
+restoreDatasets.addEventListener('click', () => {
+  for (const option of datasetPaths.options) option.selected = selectedPaths?.includes(option.value) ?? false;
+  clearError();
+  syncControls();
+  status.textContent = columnCount ? 'Selection restored. Review the scan and signal.' : 'Choose matching energy and signal vectors.';
+  datasetPaths.focus();
+});
+useDatasets.addEventListener('click', async () => {
   if (!source) return;
-  const operation=sourceOperation;
-  const paths=[...datasetPaths.selectedOptions].map(o=>o.value);
-  if(paths.length<2){showError('Select at least two equal-length dataset vectors.');return;}
-  loading=true;syncControls();
-  try {const info=await inspectMeasurement(source,operation,paths);if(operation===sourceOperation){preview=info;selectedPaths=paths;configureScans();}}
-  catch(cause){if(operation===sourceOperation)showError(message(cause));}
-  finally{if(operation===sourceOperation){loading=false;syncControls();}}
+  const operation = sourceOperation;
+  const paths = [...datasetPaths.selectedOptions].map(option => option.value);
+  loading = true;
+  clearError();
+  status.textContent = 'Checking the selected vectors…';
+  syncControls();
+  try {
+    const info = await inspectMeasurement(source, operation, paths);
+    if (operation !== sourceOperation) return;
+    preview = info;
+    selectedPaths = paths;
+    configureScans();
+    scanSelect.focus();
+  } catch (cause) {
+    if (operation === sourceOperation) {
+      status.textContent = 'Choose matching vectors or restore the previous selection.';
+      showError(message(cause));
+    }
+  } finally {
+    if (operation === sourceOperation) {
+      loading = false;
+      syncControls();
+    }
+  }
 });
 
 function sourceFailed(cause: unknown, operation: number): void {
@@ -273,9 +345,7 @@ function sourceFailed(cause: unknown, operation: number): void {
   syncControls();
 }
 
-fileInput.addEventListener('change', async () => {
-  const file = fileInput.files?.[0];
-  if (!file) return;
+bindFilePicker(get<HTMLButtonElement>('#open-source'), fileInput, async ([file]) => {
   const operation = beginSourceLoad();
   try {
     if (file.size > MAX_SOURCE_BYTES) throw new Error('This browser preview accepts files up to 8 MiB.');
@@ -293,13 +363,16 @@ exampleButton.addEventListener('click', async () => {
     if (!response.ok) throw new Error(`The Cu example could not be downloaded (HTTP ${response.status}).`);
     const text = await response.text();
     if (operation !== sourceOperation) return;
-    fileInput.value = '';
     await acceptSource('cu_150k.xmu', new TextEncoder().encode(text), operation);
   } catch (cause) { sourceFailed(cause, operation); }
 });
 
-form.addEventListener('input', () => markChanged());
-quantity.addEventListener('change', () => updateQuantity(true));
+form.addEventListener('input', event => {
+  markChanged();
+  if (event.target === datasetPaths && !restoreDatasets.hidden) {
+    status.textContent = 'Apply your selection with Use selected vectors or restore the previous selection.';
+  }
+});
 
 function readSettings(): AnalysisSettings {
   const value = (id: string) => Number(get<HTMLInputElement | HTMLSelectElement>(`#setting-${id}`).value);
@@ -314,7 +387,7 @@ function readSettings(): AnalysisSettings {
 
 form.addEventListener('submit', event => {
   event.preventDefault();
-  if (!source || !mappingConfirmed || processing || loading || !form.reportValidity()) return;
+  if (!source || processButton.disabled || !form.reportValidity()) return;
   clearError();
   try {
     const settings = readSettings();

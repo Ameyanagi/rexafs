@@ -5,7 +5,9 @@ controls replace the library/setup panel temporarily; **Back** returns to the
 normal panel while keeping the visual effect. In Paths, they temporarily replace
 the path table.
 
-## Candidate cluster radius (unreleased)
+<a id="candidate-cluster-radius-unreleased"></a>
+
+## Candidate cluster radius (since 0.2.15)
 
 In **Fit → Structure → Structure display**, **Cluster radius** is the distance
 from the absorber in ångströms (Å). It shares Calculate's 8 Å default and finite

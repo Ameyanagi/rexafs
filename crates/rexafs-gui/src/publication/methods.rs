@@ -197,21 +197,26 @@ fn path_engine(file: &Path) -> String {
 }
 
 fn engine_text(engine: &str, cite: &mut BTreeSet<Citation>) -> String {
-    let version = env!("CARGO_PKG_VERSION");
+    // The exporting application can be newer than the saved paths.
+    let versioned_refeff = engine
+        .strip_prefix("ReFEFF ")
+        .is_some_and(|v| semver::Version::parse(v).is_ok());
     match engine {
-        "ReFEFF" => {
+        _ if engine == "ReFEFF" || versioned_refeff => {
             cite.insert(FEFF10);
+            let name = if versioned_refeff {
+                engine
+            } else {
+                "ReFEFF (version unrecorded)"
+            };
             format!(
-                "ReFEFF, the Rust port of FEFF10 bundled with rexafs {version} ({}; https://github.com/Ameyanagi/refeff)",
+                "{name}, the Rust port of FEFF10 ({}, https://github.com/Ameyanagi/refeff)",
                 FEFF10.inline
             )
         }
         "FEFF-RS / FEFF10" => {
             cite.insert(FEFF10);
-            format!(
-                "FEFF10 through the FEFF-RS wrapper bundled with rexafs {version} ({})",
-                FEFF10.inline
-            )
+            format!("FEFF10 through the FEFF-RS wrapper ({})", FEFF10.inline)
         }
         other => format!("{other}; cite the FEFF version that produced them"),
     }
@@ -511,6 +516,20 @@ mod tests {
     }
 
     #[test]
+    fn methods_keep_the_engine_version_stored_with_the_paths() {
+        let dir = scratch("versioned-refeff");
+        let s = snapshot(
+            vec![spectrum(PipelineParams::default())],
+            vec![fit(&dir, "ReFEFF 0.4.0")],
+        );
+        let md = markdown(&s);
+        assert!(md.contains("1 scattering path with ReFEFF 0.4.0, the Rust port of FEFF10"));
+        assert!(md.contains("RevModPhys.72.621"));
+        assert!(!md.contains("bundled with rexafs"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn single_fit_describes_ranges_engine_and_statistics_basis() {
         let dir = scratch("single");
         let s = snapshot(
@@ -529,7 +548,9 @@ mod tests {
         assert!(md.contains("k-weight(s) 2"), "{md}");
         assert!(md.contains("Kaiser–Bessel k window"), "{md}");
         assert!(
-            md.contains("1 scattering path with ReFEFF, the Rust port of FEFF10"),
+            md.contains(
+                "1 scattering path with ReFEFF (version unrecorded), the Rust port of FEFF10"
+            ),
             "{md}"
         );
         assert!(

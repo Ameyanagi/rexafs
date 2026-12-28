@@ -1,5 +1,10 @@
 # ReFEFF WASI dependency notices
 
+This directory preserves the historical 0.4.0 distribution. Run the commands
+below from [rexafs v0.2.16](https://github.com/Ameyanagi/rexafs/tree/v0.2.16)
+to reproduce it. The [current generator](../../scripts/generate-refeff-notices.py)
+follows the website's pinned release.
+
 `RUST-NOTICES.txt` preserves 163 license, COPYING and NOTICE files for the 96
 packages selected by ReFEFF's `refeff-cli` normal/build dependency graph for
 `wasm32-wasip1`. Identical file bytes appear once in 55 sections. The accompanying

@@ -152,7 +152,7 @@ series. **Follow latest** automatically shows the newest spectrum. Turn it off
 to hold the current spectrum and use **Previous** and **Next** to step through
 the selected channel. **Last 5 scans** ends at the selected frame.
 
-In the unreleased [monitor](../crates/rexafs-gui/src/app/shell/live/monitor.rs),
+In the 0.2.18 [monitor](../crates/rexafs-gui/src/app/shell/live/monitor.rs),
 **Held 3/10 · 7 newer** means you are looking at the third of ten spectra
 on this channel. The arrows stop at the first and last spectra. **Average
 updated** means new data changed the running average while its displayed

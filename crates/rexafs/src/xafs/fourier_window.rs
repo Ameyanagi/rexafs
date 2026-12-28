@@ -29,7 +29,7 @@ pub enum FTWindow {
     /// A single sine arch across the selected domain.
     Sine,
     /// Modified Bessel window. `dx` controls both the domain and the numerical
-    /// shape parameter. The unreleased rexafs implementation treats zero width
+    /// shape parameter. Since 0.2.18, rexafs treats zero width
     /// as a rectangular window with both boundary samples included.
     KaiserBessel,
     /// Cosine-squared window with fractional taper geometry. Use dimensionless
@@ -60,7 +60,7 @@ impl FTWindow {
 /// shape parameter, and fractional Hanning uses fractions for taper geometry.
 /// No division by area or by the sum of the samples is performed.
 ///
-/// Use a uniformly increasing axis. In the unreleased implementation, indices
+/// Use a uniformly increasing axis. In rexafs 0.2.18, indices
 /// are relative to the first coordinate. The outer taper limits are clipped to
 /// the grid. An unrepresentable inner endpoint returns an error. Empty input
 /// returns an empty window and a single sample returns `[1]`. Input is unchanged.

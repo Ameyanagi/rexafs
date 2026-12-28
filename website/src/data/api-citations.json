@@ -171,6 +171,25 @@
     ]
   },
   {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/evolution.rs",
+      "crates/rexafs/src/xafs/rmc/session/gradient.rs"
+    ]
+  },
+  {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability.rs"
+    ]
+  },
+  {
+    "url": "https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md#start-a-genetic-search-with-gradient-fits",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/evolution.rs"
+    ]
+  },
+  {
     "url": "https://github.com/Ameyanagi/rexafs/blob/main/crates/rexafs/src/xafs/background/fixed.rs",
     "sources": [
       "crates/rexafs-wasm/src/lib.rs",
@@ -343,6 +362,12 @@
       "js-rexafs/types.d.ts",
       "crates/rexafs/src/lib.rs",
       "crates/rexafs/src/plot/mod.rs"
+    ]
+  },
+  {
+    "url": "https://sites.stat.washington.edu/www/research/online/hoeting1999.pdf",
+    "sources": [
+      "crates/rexafs/src/xafs/rmc/phase_probability.rs"
     ]
   },
   {

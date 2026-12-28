@@ -199,6 +199,8 @@ pub fn run_feff10(workspace: &Path) -> Result<Vec<PathBuf>, String> {
     run_backend(workspace, mode)
 }
 
+/// Calculate paths from `feff.inp` and record their origin in `engine.txt`.
+/// Projects keep this marker with the paths, even when reopened by another build.
 pub fn run_backend(workspace: &Path, mode: FeffExecutionMode) -> Result<Vec<PathBuf>, String> {
     let request = FeffRunRequest {
         executable_path: PathBuf::new(),
@@ -209,9 +211,15 @@ pub fn run_backend(workspace: &Path, mode: FeffExecutionMode) -> Result<Vec<Path
         use_sfconv: false,
         keep_all_outputs: false,
     };
-    run_feff(&request)
-        .map(|result| result.path_files)
-        .map_err(|e| e.to_string())
+    let result = run_feff(&request).map_err(|e| e.to_string())?;
+    let engine = match mode {
+        #[cfg(feature = "refeff-runner")]
+        FeffExecutionMode::RefeffPipeline => format!("ReFEFF {}", rexafs::rmc::REFEFF_VERSION),
+        _ => backend_name(mode).to_owned(),
+    };
+    std::fs::write(workspace.join("engine.txt"), engine)
+        .map_err(|e| format!("Could not record the scattering engine in engine.txt. {e}"))?;
+    Ok(result.path_files)
 }
 
 pub fn backend_name(mode: FeffExecutionMode) -> &'static str {
@@ -549,6 +557,14 @@ mod tests {
         let ws = new_workspace().expect("workspace");
         let paths = run_feff10(&ws).expect("feff10 run");
         assert!(!paths.is_empty());
+        let engine = std::fs::read_to_string(ws.join("engine.txt")).unwrap();
+        match selected_feff_mode().unwrap() {
+            #[cfg(feature = "refeff-runner")]
+            FeffExecutionMode::RefeffPipeline => {
+                assert_eq!(engine, format!("ReFEFF {}", rexafs::rmc::REFEFF_VERSION));
+            }
+            mode => assert_eq!(engine, backend_name(mode)),
+        }
         println!("generated {} path files in {}", paths.len(), ws.display());
     }
 }

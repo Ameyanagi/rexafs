@@ -124,9 +124,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!(
         "{}",
-        serde_json::to_string_pretty(
-            &json!({"benchmark_version":1,"rexafs_version":env!("CARGO_PKG_VERSION"),"refeff_facade_version":"0.3.0","refeff_engine_version":"0.2.0","profile":"run with --release","trial_count":steps,"options":options,"problem":problem,"results":rows})
-        )?
+        serde_json::to_string_pretty(&json!({
+            "benchmark_version": 1,
+            "rexafs_version": env!("CARGO_PKG_VERSION"),
+            "refeff_facade_version": REFEFF_VERSION,
+            "refeff_engine_version": "0.5.0",
+            "profile": "run with --release",
+            "trial_count": steps,
+            "options": options,
+            "problem": problem,
+            "results": rows,
+        }))?
     );
     Ok(())
 }

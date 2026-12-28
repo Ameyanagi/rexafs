@@ -1,4 +1,15 @@
 path,audience,website_action,proposed_route,notes
+doc/release-notes-0.2.18.md,user,adapt,/releases/,Publish download links after verifying the release artifacts.
+doc/validation/2026-12-28-release-0.2.18/review.md,developer,exclude,,Source and distribution qualification for version 0.2.18.
+doc/validation/2026-12-28-gradient/README.md,developer,exclude,,Copper timing and geometry controls for gradient fits and phase uncertainty.
+doc/validation/2026-12-28-gradient/refinement.md,developer,exclude,,Paired spectral and structural errors at three limits on gradient refinement.
+doc/validation/2026-12-28-desktop/README.md,developer,exclude,,Keyboard and desktop workflow evidence from the application audit.
+doc/validation/2026-12-28-rmc/README.md,developer,exclude,,Matched experimental copper trajectories before the ReFEFF upgrade.
+doc/validation/2026-12-27-rmc/README.md,developer,exclude,,Desktop RMC recovery and export checks.
+doc/validation/2026-12-27-app-audit/README.md,developer,exclude,,Scope of the December 2026 application audit.
+doc/validation/2026-12-27-app-audit/fixes.md,developer,exclude,,Application audit fixes and regression checks.
+doc/validation/2026-12-27-app-audit/probes.md,developer,exclude,,Reproduction steps for the application audit.
+doc/validation/2026-12-28-refeff/README.md,developer,exclude,,Release timings and native and browser checks for ReFEFF 0.5.0 including saved RMC results.
 doc/release-notes-0.2.17.md,user,adapt,/releases/,0.2.17 preparation notes; publish release claims only after artifact verification.
 doc/validation/2026-11-02-release-0.2.17/review.md,developer,exclude,,0.2.17 source and artifact qualification record; preserve pending gates.
 doc/release-notes-0.2.16.md,user,adapt,/releases/,Published 0.2.16 changes and links to completed artifact qualification.
@@ -20,7 +31,7 @@ doc/desktop-storage.md,user,adapt,/docs/desktop/storage/,Published 0.2.13 manage
 crates/rexafs-gui/data/examples/README.md,developer,exclude,,Bundled example provenance and regeneration instructions.
 doc/rmc-cu2o-demo.md,developer,exclude,,Unreleased experimental Cu2O RMC run recipe and interpretation limits; local user measurement is not redistributed.
 doc/rmc-desktop-followup-plan.md,developer,exclude,,Unreleased implementation acceptance criteria and local performance evidence.
-doc/rmc-structural-evolution.md,mixed,exclude,,Unreleased adaptive memory and structural evolution conventions; keep outside the stable manual.
+doc/rmc-structural-evolution.md,mixed,exclude,,Adaptive cache and structural evolution conventions with historical measurements.
 doc/validation/2026-09-20-rmc-followup/review.md,developer,exclude,,Local RMC qualification and unedited computer-use evidence; not experimental convergence evidence.
 .github/pull_request_template.md,developer,exclude,,Contribution review template.
 AGENTS.md,developer,exclude,,Repository assistant instructions.
@@ -72,8 +83,11 @@ doc/migration.md,mixed,split,/docs/libraries/migration/,Keep user-facing package
 doc/plots/feff10_card_comparison_2026-03-03/report.md,developer,exclude,,Historical FEFF comparisons and raw plots; not a user workflow guide.
 doc/plots/feff_vs_larch_index.md,developer,exclude,,Historical FEFF comparisons and raw plots; not a user workflow guide.
 doc/processing-theory.md,user,adapt,/docs/science/processing/,"Retain equations, units, assumptions, citations and version-pinned implementation links."
+doc/mback-normalization.md,user,adapt,/docs/desktop/processing/,Explain how to choose the absorber and edge and check the atomic reference fit.
 doc/profiling.md,developer,exclude,,Historical performance investigation.
-doc/rmc.md,mixed,exclude,,Unreleased ReFEFF-backed RMC guide; keep out of stable documentation until qualification.
+doc/rmc.md,mixed,exclude,,ReFEFF-backed RMC guide for the desktop and Rust workflows.
+doc/rmc-desktop-workflow.md,mixed,adapt,/docs/desktop/rmc/,Separate current fitting and recovery instructions from historical workflows.
+doc/rmc-gradient.md,mixed,adapt,/docs/desktop/rmc/,Keep population fitting instructions separate from Rust phase statistics and experiments.
 doc/rmc-validation.md,developer,exclude,,Dated synthetic RMC validation record; not experimental evidence.
 doc/rmc-evax-gap-analysis.md,developer,exclude,,Source-based EVAX comparison and prioritized native RMC gaps.
 doc/project-compatibility.md,mixed,split,/docs/desktop/projects/,"Keep sharing, recovery and compatibility guarantees; move schema internals and Every-release regression record to developer docs."
@@ -217,6 +231,8 @@ doc/validation/2026-09-13-release-0.2.5/review.md,developer,exclude,,Release sou
 doc/validation/2026-09-13-browser-refeff/review.md,developer,exclude,,Pinned browser/native comparison and deployment evidence; distinguish tested workflows from broader physical accuracy.
 doc/validation/2026-09-13-python-abi3/review.md,developer,exclude,,Local unpublished ABI3 wheel pilot; preserve source identity and tested interpreter/NumPy scope without treating it as release qualification.
 website/vendor/refeff-0.4.0/README.md,developer,exclude,,Instructions and scope for retained upstream dependency notices; public attribution links to the exact distributed texts.
+website/vendor/refeff-0.5.0/README.md,developer,exclude,,Historical dependency and toolchain notices for the ReFEFF 0.5.0 browser engine.
+website/vendor/refeff-0.6.0/README.md,developer,exclude,,Instructions for verifying the dependency and toolchain notices distributed with the ReFEFF 0.6.0 browser engine.
 website/third-party/refeff/NOTICE.md,user,asset,/refeff/NOTICE.md,Exact upstream ReFEFF provenance notice; preserve its bytes and attribution.
 website/src/content/docs/docs/reference/stable/python/xrayfftr.md,user,generated,/docs/reference/stable/python/xrayfftr/,Generated from source-owned API help; preserve Stable/Next channel rules.
 website/src/content/docs/docs/reference/stable/typescript/autobkoptions.md,user,generated,/docs/reference/stable/typescript/autobkoptions/,Generated from source-owned API help; preserve Stable/Next channel rules.
@@ -254,11 +270,11 @@ doc/validation/2026-09-14-release-0.2.6/import-capture.md,developer,exclude,,Sig
 doc/release-notes-0.2.7.md,developer,exclude,,Coordinated 0.2.7 release notes; publication status is explicit.
 doc/validation/2026-09-15-release-0.2.7/review.md,developer,exclude,,Versioned release preparation and exact-build publication evidence.
 doc/rmc-performance.md,developer,exclude,,Unreleased RMC extension validation and measured full/cache/pinned-potential performance.
-doc/rmc-acceleration.md,developer,exclude,,Unreleased prepared ReFEFF API and numerical conventions; not stable release behavior.
+doc/rmc-acceleration.md,developer,exclude,,Prepared ReFEFF calculations and versioned numerical conventions.
 doc/rmc-implementation-progress.md,developer,exclude,,Unreleased implementation and dated local validation evidence.
 doc/rmc-search-upgrade.md,developer,exclude,,Unreleased hybrid search and adaptive basis APIs; cache benchmark and scientific limits.
-doc/rmc-adaptive-audits.md,developer,exclude,,Unreleased automatic basis audit and checkpoint APIs; numerical limits and synthetic validation.
-doc/rmc-spectrum-input.md,developer,exclude,,Unreleased Spectrum input and preprocessing snapshots; Rust API usage and resume validation.
+doc/rmc-adaptive-audits.md,developer,exclude,,Experimental basis audits and checkpoint APIs with numerical limits and synthetic validation.
+doc/rmc-spectrum-input.md,developer,exclude,,Spectrum input and preprocessing snapshots with Rust usage and resume validation.
 doc/rmc-cu2o-adaptive-qualification.md,developer,exclude,,Dated experimental Cu2O adaptive qualification; fixed-potential accuracy and matched wall-time measurements.
 doc/validation/2026-09-24-release-0.2.14/signed-workflow.md,developer,exclude,,"Signed 0.2.14 native GUI qualification, numerical checks and capture provenance."
 doc/validation/2026-09-24-release-0.2.14/published-artifacts.md,developer,exclude,,Verified public 0.2.14 artifact URLs and hashes.

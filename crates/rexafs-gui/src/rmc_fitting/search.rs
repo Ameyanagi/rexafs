@@ -69,22 +69,80 @@ impl Session {
     pub fn new(
         request: &Request,
         calculator: &mut PreparedRefeffCalculator,
+        action: Action,
     ) -> Result<Self, RmcError> {
-        let baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
+        let gradient = match action {
+            Action::Gradient { starts, .. } | Action::SeedEvolution { starts } => {
+                if request.evolution.is_some() != matches!(action, Action::SeedEvolution { .. }) {
+                    return Err(RmcError::Invalid(
+                        "Choose Gradient fit for RMC or gradient seeding for a population.".into(),
+                    ));
+                }
+                if let Action::Gradient { passes, .. } = action
+                    && !GRADIENT_PASSES.contains(&passes)
+                {
+                    return Err(RmcError::Invalid(
+                        "Choose Off, 4 or 32 refinement passes.".into(),
+                    ));
+                }
+                if request.problem.structures.len() != 1
+                    || request.problem.datasets.len() != 1
+                    || request.settings.energy_refinement.is_some()
+                    || request.problem.datasets[0]
+                        .refeff
+                        .as_ref()
+                        .unwrap_or(&request.calculator)
+                        .polarization
+                        .is_some()
+                {
+                    return Err(RmcError::Invalid(
+                        "Gradient fitting requires one structure and one unpolarized spectrum with fixed ΔE₀.".into(),
+                    ));
+                }
+                let mut settings = GradientSettings::default();
+                match starts {
+                    1 => {}
+                    8 | 32 => settings.jitter = 0.015,
+                    _ => {
+                        return Err(RmcError::Invalid(
+                            "Choose 1, 8 or 32 gradient starts.".into(),
+                        ));
+                    }
+                }
+                Some((
+                    settings,
+                    starts,
+                    request.structural.as_ref().map(|s| s.range),
+                ))
+            }
+            Action::Preview | Action::Optimize => None,
+        };
+        let mut baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
         Ok(if let Some(settings) = &request.evolution {
             let initial = Arc::new(baseline.initial().clone());
-            // The second initial evaluation reuses exact cached scattering. The
-            // baseline remains the user's input, not the best randomized member.
-            Self::Evolution {
-                session: EvolutionSession::new(
-                    &request.problem,
-                    &request.settings,
-                    settings,
-                    calculator,
-                )?,
-                initial,
-            }
+            let session = if let Some((options, starts, shell)) = gradient {
+                EvolutionSession::new_with_gradient(
+                    &baseline, settings, &options, starts, shell, calculator,
+                )?
+            } else {
+                EvolutionSession::new(&request.problem, &request.settings, settings, calculator)?
+            };
+            Self::Evolution { session, initial }
         } else {
+            if let (Some((options, starts, shell)), Action::Gradient { passes, .. }) =
+                (gradient, action)
+            {
+                if passes > 0 {
+                    // The desktop shows shell statistics across independent starts.
+                    let shell = if starts == 1 { None } else { shell };
+                    baseline
+                        .initialize_refined_gradient(&options, calculator, starts, shell, passes)?;
+                } else if starts == 1 {
+                    baseline.initialize_gradient(&options, calculator)?;
+                } else {
+                    baseline.initialize_gradient_ensemble(&options, calculator, starts, shell)?;
+                }
+            }
             Self::Rmc(baseline)
         })
     }
@@ -92,6 +150,11 @@ impl Session {
         saved: SavedRun,
         calculator: &mut PreparedRefeffCalculator,
     ) -> Result<Self, RmcError> {
+        if let Some(version) = saved.incompatible_refeff() {
+            return Err(RmcError::Invalid(format!(
+                "This run used ReFEFF {version}. Use the original app version to resume or refine it."
+            )));
+        }
         // A live session needs mutable state. Move a uniquely owned snapshot
         // and copy only when another owner retains the recovery checkpoint.
         Ok(match Arc::unwrap_or_clone(saved.checkpoint) {
@@ -195,7 +258,7 @@ impl Session {
                 .step(calculator)?
                 .map(|s| (usize::from(s.accepted), usize::from(s.constraint_rejected)))),
             Self::Evolution { session, .. } => Ok(session
-                .step(calculator)?
+                .step_with_gradient(calculator)?
                 .map(|s| (s.local_accepted, s.local_constraint_rejected))),
         }
     }

@@ -1,8 +1,8 @@
 # RMC from a processed Spectrum
 
-This API is **unreleased**, added after rexafs 0.2.9. `Spectrum` is the public
-alias of `XASSpectrum`. Use a processed spectrum directly; keep its background
-and fitting settings visible rather than copying χ(k) into an unrelated job.
+Since 0.2.10, `RmcDataset::from_spectrum` accepts a processed `Spectrum`,
+the public alias of `XASSpectrum`. This keeps the background and fitting
+settings with the experimental χ(k) samples.
 
 ```rust,ignore
 use rexafs::{fitting::FeffFitTransform, rmc::*, structure::Edge};

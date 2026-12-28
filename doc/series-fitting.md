@@ -6,7 +6,7 @@ select a reviewed single-spectrum fit, and choose **Fit all frames**. The
 with a parameter trend. Frame navigation also changes the numerical readout.
 The fit runs in the background when another stage or window is selected.
 
-**Unreleased.** A progress bar tracks completed frames, including unsuccessful
+Since 0.2.18, a progress bar tracks completed frames, including unsuccessful
 attempts. Once the run ends, **Next issue** jumps to the next missing, failed
 or unconverged fit and wraps to the first issue. The button shows the target
 frame number and disappears when no other issue remains. Inspect the selected

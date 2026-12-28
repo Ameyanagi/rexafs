@@ -302,11 +302,12 @@ was not promoted. Version 0.2.9 includes those updater and import-discovery chan
 
 - [Spectrum processing](/app/): local text/CSV import, processing, plots and
   CSV/provenance exports using the source-checkout engine.
-- [Scattering calculations](/app/scattering/): ReFEFF 0.4.0 in a cancellable
+- [Scattering calculations](/app/scattering/): ReFEFF 0.6.0 in a cancellable
   browser Worker, with generated FEFF files and a provenance record.
 
-These follow website deployment, separately from the versioned npm API. Native
-rexafs 0.2.14 also uses ReFEFF 0.4.0. See [WASM scope](/docs/libraries/webassembly/).
+These previews follow website deployment, separately from the versioned npm API.
+The original scattering preview and native rexafs 0.2.14 used ReFEFF 0.4.0.
+See [WASM scope](/docs/libraries/webassembly/).
 
 ## Earlier releases
 

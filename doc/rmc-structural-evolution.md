@@ -49,7 +49,7 @@ estimate exceeds the limit. Recent repeated misses also produce a warning; it
 clears after 30 seconds without another miss or after a budget increase. A
 population search can benefit from additional snapshots beyond this minimum.
 
-In the unreleased [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs),
+In the 0.2.18 [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs),
 the usual one-snapshot setting protects recently visited sites on a repeated
 miss for up to one sweep of the current batch. If the new snapshot cannot fit
 without displacing those sites, the calculator returns its result without
@@ -190,6 +190,14 @@ cache pressure automatically. See the
 [engine description](rmc.md#evolutionary-search) and
 [implementation](../crates/rexafs/src/xafs/rmc/evolution.rs) for mutation, diversity,
 hypermutation and algorithmic scope. These are rexafs choices, not an EVAX replica.
+
+In 0.2.18, switch on [**Use gradients**](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+to start a new population with checked fits of a single unpolarized spectrum.
+Choose 1, 8 or 32 starts. The run button initializes the population and
+begins the first generation automatically. When a new best member appears,
+one child receives a checked gradient update from it. Choose **Off**
+for the ordinary population and its preview. Resuming skips the initial
+fits and continues from the saved population.
 
 Both evolutionary modes require fixed ΔE₀. Selecting them while energy refinement
 is enabled produces an explicit validation error; calibration values are not

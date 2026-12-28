@@ -80,13 +80,17 @@ review failures and the reported per-frame uncertainties. Use
 choices and model inadequacy can create apparent trends; a smooth trend alone
 does not validate a model.
 
-## Live acquisition (unreleased)
+<a id="live-acquisition-unreleased"></a>
+
+## Live acquisition (since 0.2.10)
 
 **Live…** watches completed files and applies a frozen processing and trend recipe.
 See [Live acquisition](live-acquisition.md) for the configurable quiet-file check,
 include-existing preview, review, pause/resume and recovery workflow.
 
-## Frame navigation and smaller windows (unreleased)
+<a id="frame-navigation-and-smaller-windows-unreleased"></a>
+
+## Frame navigation and smaller windows (since 0.2.12)
 
 The Series overview uses frame numbers starting at **1** in its heatmap, trend,
 cursor readout and trend CSV export. Internal array indices and saved project

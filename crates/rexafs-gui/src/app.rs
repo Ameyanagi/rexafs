@@ -9208,15 +9208,9 @@ impl StudioApp {
         self.status = "Calculating FEFF paths…".into();
         cx.notify();
         let mode = self.structure.backend;
-        let job = cx.background_executor().spawn(async move {
-            let paths = crate::feffgen::run_backend(&workspace, mode)?;
-            std::fs::write(
-                workspace.join("engine.txt"),
-                crate::feffgen::backend_name(mode),
-            )
-            .map_err(|e| e.to_string())?;
-            Ok::<_, String>(paths)
-        });
+        let job = cx
+            .background_executor()
+            .spawn(async move { crate::feffgen::run_backend(&workspace, mode) });
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |app, cx| {

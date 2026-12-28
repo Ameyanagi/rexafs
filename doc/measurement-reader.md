@@ -26,18 +26,18 @@ They are not included in the 0.2.6 packages.
 
 ## Read first, select a spectrum second
 
-The unreleased desktop scan selector can import all selected scans in one
+Since 0.2.9, the desktop scan selector can import all selected scans in one
 operation, with separate mapping drafts for each scan. See the
-[whole-project workflow](../website/src/content/docs/docs/desktop/import.md#import-a-whole-project-unreleased).
+[whole-project workflow](../website/src/content/docs/docs/desktop/import.md#import-a-whole-project).
 It uses the existing core scan conversions; the public reader APIs are unchanged.
 XTUNES `.xts` checkpoints are also included in desktop folder discovery.
 
-The unreleased desktop **Pending** list supports skipping one file with its ×,
-or a filename extension/all pending entries through **Skip ▾**. **Undo skip**
+Since 0.2.11, choose **×** beside one file in the desktop **Pending** list
+or use **Skip ▾** for a file extension or all pending entries. **Undo skip**
 restores the latest selection during the session. This affects only that intake,
 not future imports or the files on disk. The import ledger retains the original
 review evidence and skipped status when saved in a project. See the
-[desktop workflow](../website/src/content/docs/docs/desktop/import.md#skip-unwanted-pending-files-development-version)
+[desktop workflow](../website/src/content/docs/docs/desktop/import.md#skip-unwanted-pending-files)
 and [`IntakeState::skip_pending`](../crates/rexafs-gui/src/app/import_state.rs).
 
 Reading returns an owned `Measurement`: scans, original numeric channels,
@@ -392,7 +392,7 @@ applicable archived result tables, so loading the spectrum does not depend on
 the old source path. Desktop review accepts inputs up to 256 MiB. Released
 versions through 0.2.7 require importing containers as single files.
 
-In the next desktop build (unreleased), folders and multiple-file selections
+Starting in 0.2.8, folders and multiple-file selections in the desktop app
 also retain core-format sources for the shared measurement preview. Select a
 source under **Pending import**, choose its scan and signals, then import. Plain
 text/XDI batches retain the saved-recipe workflow. Folder discovery includes
@@ -447,9 +447,9 @@ than installed as rexafs processing state.
 
 ## Japanese Quick-XAFS extensions
 
-The [current desktop screenshots and capture record](validation/2026-09-14-measurement-import-ui/README.md)
+The [14 September 2026 screenshots and capture record](validation/2026-09-14-measurement-import-ui/README.md)
 show the plotted EX3 preview, expandable source header and KEK angle conversion
-in the unreleased source build. Released-version screenshots remain versioned
+in that development build. Released-version screenshots remain versioned
 separately in the public manual.
 
 Angles are supported independently of file extensions. Actual KEK-PF `.qd`

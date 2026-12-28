@@ -63,7 +63,7 @@ async function fixture(t, options = {}) {
     wasmBytes: Buffer.byteLength(files['wasm/dist/refeff.wasm']),
   };
   // Bind the retained toolchain provenance to this tiny test module, without
-  // requiring the 13 MB production binary for archive failure-path checks.
+  // requiring the production binary for archive failure-path checks.
   const toolchainNoticesDirectory = resolve(directory, 'toolchain-notices');
   await mkdir(toolchainNoticesDirectory);
   release.toolchainNotices = { ...pinnedRelease.toolchainNotices };

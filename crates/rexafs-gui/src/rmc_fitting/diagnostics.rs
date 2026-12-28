@@ -13,6 +13,21 @@ pub struct CalibrationPreview {
     pub result: CalibrationResult,
 }
 
+impl CalibrationPreview {
+    pub fn refeff_version(&self) -> Option<&str> {
+        prepared_refeff_version(&self.result.calculator)
+    }
+
+    pub fn needs_refresh(&self) -> bool {
+        #[cfg(feature = "refeff-runner")]
+        {
+            self.refeff_version() != Some(REFEFF_VERSION)
+        }
+        #[cfg(not(feature = "refeff-runner"))]
+        true
+    }
+}
+
 /// Scientific input identity used to reject stale calibration after form/source edits.
 pub fn input_key(request: &Request) -> Result<String, String> {
     let mut scientific = request.clone();
@@ -203,12 +218,19 @@ fn calculate_calibration(
     let mut options = request.calculator.clone();
     // Cover every energy candidate before electronic preparation. Never clip
     // a candidate or extrapolate scattering tables beyond their supported k.
-    for &shift in &settings.delta_e0 {
-        let mut data = request.problem.datasets[0].exafs.clone();
+    let mut data = request.problem.datasets[0].exafs.clone();
+    for (index, &shift) in settings.delta_e0.iter().enumerate() {
         data.delta_e0 = shift;
-        let grid = data
-            .theoretical_k()
-            .map_err(|e| format!("Calibration ΔE₀={shift:.1} eV: {e}"))?;
+        let grid = data.theoretical_k().map_err(|error| {
+            if shift > 0. && index > 0 {
+                let last = settings.delta_e0[index - 1];
+                format!(
+                    "The ΔE₀ scan exceeds the k window at {shift:+.2} eV. In Advanced settings, set the upper limit to {last:+.2} eV or less, or increase k min."
+                )
+            } else {
+                format!("Check the ΔE₀ scan in Advanced settings. At {shift:+} eV, {error}.")
+            }
+        })?;
         options.kmax = options.kmax.max(grid.last().unwrap().ceil());
     }
     options.validate().map_err(|e| e.to_string())?;

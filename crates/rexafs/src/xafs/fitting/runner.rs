@@ -537,10 +537,8 @@ fn run_refeff_pipeline(request: &FeffRunRequest) -> Result<FeffRunResult, Fittin
         })?;
     let prepared_input = prepare_refeff_input(&original_input, request.use_sfconv);
 
-    // Refeff executes in-process and does not bundle or spawn FEFF executables.
-    // Its memory facade uses a private temporary compatibility workspace; only
-    // the path files needed by rexafs are materialized for the caller.
-    // ReFEFF 0.3 checks a cooperative deadline throughout the calculation.
+    // ReFEFF 0.5 keeps intermediate artifacts in memory and checks its
+    // deadline cooperatively. The caller chooses which outputs to write.
     let mut runner = refeff::Runner::new();
     if let Some(seconds) = request.timeout_sec {
         let deadline = Instant::now()

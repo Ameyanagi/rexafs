@@ -74,7 +74,7 @@ expansion is a truncated description of disorder, not an arbitrary distance
 distribution; large corrections can invalidate the reference-path model.
 
 The code interpolates FEFF columns with cubic splines and extrapolates the
-end polynomial pieces outside tabulated coverage. The unreleased solver
+end polynomial pieces outside tabulated coverage. The 0.2.18 solver
 prepares the spline coefficients once per enabled path and evaluates them at
 the shifted wave numbers for each set of trial parameters. Use the available FEFF k
 range when possible. Near zero, numerical guards regularize the energy,
@@ -107,7 +107,7 @@ The implementation is in
 [transform.rs](../crates/rexafs/src/xafs/fitting/transform.rs); the
 [multiple-spectrum guide](joint-fitting.md) describes the user controls.
 
-In the unreleased source, the solver evaluates dependent parameters at the
+In 0.2.18 and later, the solver evaluates dependent parameters at the
 final fitted values. Each expression variable retains its formula in `expr`
 and stores the result in `value`. Its `stderr` is absent because the
 solver computes covariance for the independently varied parameters only.
@@ -134,7 +134,7 @@ processing FFT floors its weight to an integer. Set the ranges to the usable
 measured interval. Multiple weights add residual blocks but do not multiply
 the independent-information estimate.
 
-In the unreleased source, leave `kstep` at its default of `None` to use the
+In 0.2.18 and later, leave `kstep` at its default of `None` to use the
 spacing of each prepared dataset, including in a joint fit. The
 [fit transform](../crates/rexafs/src/xafs/fitting/transform.rs) takes the
 endpoint difference divided by the number of intervals. Samples must be
