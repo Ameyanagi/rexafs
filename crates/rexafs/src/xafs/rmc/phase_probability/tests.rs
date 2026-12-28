@@ -379,19 +379,34 @@ fn library_evidence_matches_direct_correlated_gaussian_sum() -> Result<(), RmcEr
     let mut alt = 0.;
     let mut histogram = [0.; 5];
     let mut mean_y = 0.;
-    for (x, slope, prior) in [(0., 1., 1.), (1., -2., 3.)] {
+    let mut joint = [[0.; 2]; 2];
+    for (row, (x, slope, prior)) in joint.iter_mut().zip([(0., 1., 1.), (1., -2., 3.)]) {
         for (units, bin) in histogram.iter_mut().enumerate() {
             let a: f64 = x - 1.;
             let b = slope * units as f64 / 4.;
             let weight =
                 prior * if units == 0 { 2. } else { 1. } * (-(a * a - a * b + b * b) / 3.).exp();
             *bin += weight;
+            row[0] += weight * (4 - units) as f64 / 4.;
+            row[1] += weight * units as f64 / 4.;
             mass += weight;
             alt += weight * x;
             mean_y += weight * b;
         }
     }
     let c = &pooled.components[1];
+    for (variant, expected) in result.variants.iter().zip(joint) {
+        assert!(variant.model_fit.as_ref().unwrap().candidates.is_empty());
+        let row = &variant.joint_edge_means;
+        assert!((row.iter().sum::<f64>() - variant.posterior).abs() < 1e-13);
+        for (actual, weight) in row.iter().zip(expected) {
+            assert!((actual - weight / mass).abs() < 1e-13);
+        }
+    }
+    for (i, component) in pooled.components.iter().enumerate() {
+        let mean: f64 = result.variants.iter().map(|v| v.joint_edge_means[i]).sum();
+        assert!((mean - component.mean).abs() < 1e-13);
+    }
     assert!((result.variants[1].posterior - alt / mass).abs() < 1e-13);
     assert!((pooled.mean_chi[0] - alt / mass).abs() < 1e-13);
     assert!((pooled.mean_chi[1] - mean_y / mass).abs() < 1e-13);
@@ -400,6 +415,89 @@ fn library_evidence_matches_direct_correlated_gaussian_sum() -> Result<(), RmcEr
     );
     assert!((c.p_present - histogram[1..].iter().sum::<f64>() / mass).abs() < 1e-13);
     assert!((c.p_at_least_threshold - histogram[2..].iter().sum::<f64>() / mass).abs() < 1e-13);
+    Ok(())
+}
+
+#[test]
+fn model_fit_detects_mismatch_within_the_mixture_span() -> Result<(), RmcError> {
+    let mut case = example();
+    case.chi = vec![0.1, 0.];
+    case.noise = PhaseNoise::StandardErrors(vec![1.; 2]);
+    case.spectra = vec![vec![-10., 0.], vec![10., 0.], case.chi.clone()];
+    case.models.truncate(2);
+    case.models[0].prior_weight = 1000.;
+    case.models.reverse();
+    let baseline = case.compare_variants(&[])?;
+    let v = &baseline.variants[0];
+    // The omitted third candidate fits perfectly. The first two can fit
+    // together but either alone misses by roughly ten standard deviations.
+    assert!(v.confidence.residual_chi_square < 1e-20);
+    assert!(v.confidence.admits_unit_sum);
+    assert_eq!(v.joint_edge_means[2], 0.);
+    assert!(v.joint_edge_means[0] > 0.99);
+    let fit = v.model_fit.as_ref().unwrap();
+    assert_eq!(fit.df, 2);
+    assert_eq!(fit.test_chi_square, v.min_chi_square);
+    assert_eq!(fit.candidates.len(), 2);
+    for (candidate, (phase, score)) in fit.candidates.iter().zip([(1, 98.01), (0, 102.01)]) {
+        assert_eq!(candidate.phase, phase);
+        assert!((candidate.chi_square - score).abs() < 1e-12);
+        assert!((candidate.p_value / (-0.5 * score).exp() - 1.).abs() < 1e-12);
+    }
+    assert_eq!(fit.best_p_value, fit.candidates[0].p_value);
+    assert!(fit.best_p_value < 1e-20);
+    let alternative = PhaseVariant {
+        spectra: vec![case.chi.clone(), vec![0., 1.], vec![0., 0.]],
+        prior_weight: 2.,
+    };
+    let result = case.compare_variants(&[alternative])?;
+    let best = |v: &PhaseVariantProbability| v.model_fit.as_ref().unwrap().best_p_value;
+    assert_eq!(best(&result.variants[0]), fit.best_p_value);
+    assert_eq!(best(&result.variants[1]), 1.);
+    Ok(())
+}
+
+#[test]
+fn model_fit_checks_only_allowed_mixtures_and_accounts_for_rounding() -> Result<(), RmcError> {
+    let mut case = example();
+    case.noise = PhaseNoise::StandardErrors(vec![1.; 2]);
+    case.spectra = vec![vec![0., 0.], vec![20., 0.], vec![0., 20.]];
+    case.chi = case.spectra[2].clone();
+    case.denominator = 200;
+    let result = case.compare_variants(&[])?;
+    let v = &result.variants[0];
+    // Spectrum 2 explains all the data, but no allowed model includes it.
+    assert!(v.confidence.admits_unit_sum);
+    assert!(v.confidence.residual_chi_square < 1e-20);
+    let fit = v.model_fit.as_ref().unwrap();
+    assert!(fit.candidates.is_empty());
+    assert!((v.min_chi_square - 400.).abs() < 1e-10);
+    assert!((fit.test_chi_square - (400.01_f64.sqrt() - 0.1).powi(2)).abs() < 1e-10);
+    assert!(fit.best_p_value < 1e-20);
+
+    // An allowed 99.9/0.1 mixture sits near an excluded endpoint. The
+    // closest strictly positive grid point has 50% of each component.
+    case.spectra.pop();
+    case.models.drain(..2);
+    case.denominator = 2;
+    case.chi = vec![0.02, 0.];
+    let result = case.compare_variants(&[])?;
+    let v = &result.variants[0];
+    assert!(v.min_chi_square > 99.);
+    assert_eq!(v.model_fit.as_ref().unwrap().best_p_value, 1.);
+    Ok(())
+}
+
+#[test]
+fn legacy_library_result_does_not_fabricate_joint_weights() -> Result<(), RmcError> {
+    let baseline = example().compare_variants(&[])?;
+    let mut old = serde_json::to_value(&baseline.variants[0]).unwrap();
+    let object = old.as_object_mut().unwrap();
+    object.remove("joint_edge_means");
+    object.remove("model_fit");
+    let restored: PhaseVariantProbability = serde_json::from_value(old).unwrap();
+    assert!(restored.joint_edge_means.is_empty());
+    assert!(restored.model_fit.is_none());
     Ok(())
 }
 
@@ -503,4 +601,180 @@ fn invalid_library_inputs_and_oversized_joint_grids_are_rejected() {
     alternative.spectra.clone_from(&case.spectra);
     case.denominator = 1_000_000;
     assert!(case.compare_variants(&[alternative]).is_err());
+}
+
+#[test]
+fn particles_transform_each_allocation_before_averaging() -> Result<(), RmcError> {
+    let mut case = example();
+    case.chi.fill(0.);
+    case.spectra[1].fill(0.);
+    case.models = vec![case.models.pop().unwrap()];
+    case.denominator = 4;
+    case.threshold = 19. / 32.;
+    let result = case.compare_particles(&[], &[13, 19])?;
+    assert_eq!(result.comparison.variants.len(), 1);
+    assert_eq!(result.comparison.posterior.components[0].mean, 0.5);
+    // The three equally probable edge shares of 1/4, 1/2 and 3/4 imply
+    // different particle counts. Converting the mean alone gives 19/32.
+    let x = [19. / 58., 19. / 32., 57. / 70.];
+    let first = &result.particles.structures[0];
+    assert_eq!(first.quantiles, x);
+    assert!((first.mean - x.iter().sum::<f64>() / 3.).abs() < 1e-13);
+    assert!((first.p_at_least_threshold - 2. / 3.).abs() < 1e-13);
+    assert_eq!(first.p_present, 1.);
+    assert!((first.mean + result.particles.structures[1].mean - 1.).abs() < 1e-13);
+    Ok(())
+}
+
+#[test]
+fn particle_grid_can_be_coarse_with_identical_spectra() -> Result<(), RmcError> {
+    let mut case = example();
+    case.chi.fill(0.);
+    case.spectra[1].fill(0.);
+    case.denominator = 100;
+    let result = case.compare_particles(&[], &[13, 1300])?;
+    assert_eq!(result.comparison.posterior.max_whitened_grid_step, 0.);
+    let p = &result.particles;
+    // The first edge step from all large to 1% small contributes 100
+    // small particles per 99 large particles, despite identical spectra.
+    assert_eq!(p.max_number_grid_step, 100. / 199.);
+    let mixed: f64 = (1..100)
+        .map(|u| {
+            let small = 100. * u as f64;
+            small / (small + (100 - u) as f64)
+        })
+        .sum();
+    let expected = (1. + mixed / 99.) / 3.;
+    assert!((p.prior_structure_means[0] - expected).abs() < 1e-13);
+    assert!((p.structures[0].mean - expected).abs() < 1e-13);
+    assert!((p.prior_structure_means.iter().sum::<f64>() - 1.).abs() < 1e-13);
+    assert_eq!(p.prior_structure_means, p.prior_size_means);
+
+    // A size that only appears alone cannot enlarge the mixture step.
+    case.spectra.push(vec![0.; 2]);
+    case.models.push(PhaseModel {
+        phases: vec![2],
+        prior_weight: 1.,
+    });
+    let result = case.compare_particles(&[], &[13, 13, 1300])?;
+    assert_eq!(result.particles.max_number_grid_step, 0.01);
+    case.models.remove(2);
+    let result = case.compare_particles(&[], &[13, 13, 1300])?;
+    assert_eq!(result.particles.max_number_grid_step, 0.);
+    Ok(())
+}
+
+#[test]
+fn particle_sizes_pool_shapes_within_each_model() -> Result<(), RmcError> {
+    let mut case = example();
+    case.chi.fill(0.);
+    case.spectra = vec![vec![0.; 2]; 4];
+    case.models[1].phases = vec![1, 2];
+    case.models[1].prior_weight = 2.;
+    case.models[2].phases = vec![0, 1, 2];
+    case.denominator = 3;
+    case.threshold = 0.75;
+    let result = case.compare_particles(&[], &[19, 13, 13, 55])?;
+    let sizes = &result.particles.sizes;
+    assert_eq!(
+        sizes.iter().map(|s| s.atoms).collect::<Vec<_>>(),
+        [13, 19, 55]
+    );
+    // At size 13, neither shape contributes in the first model. Together
+    // they make up all particles in the second and 38/51 in the third.
+    let small = &sizes[0].contribution;
+    assert_eq!(small.prior_present, 0.75);
+    assert!((small.p_present - 0.75).abs() < 1e-13);
+    assert!((small.p_at_least_threshold - 0.5).abs() < 1e-13);
+    assert!((small.mean - (0.5 + 0.25 * 38. / 51.)).abs() < 1e-13);
+    let prior = &result.particles.prior_size_means;
+    assert!((prior[0] - small.mean).abs() < 1e-13);
+    assert!((prior[0] + prior[1] - 1.).abs() < 1e-13);
+    assert_eq!(prior[2], 0.);
+    assert_eq!(small.quantiles, [0., 38. / 51., 1.]);
+    assert!((small.mean + sizes[1].contribution.mean - 1.).abs() < 1e-13);
+    assert_eq!(sizes[2].contribution.quantiles, [0.; 3]);
+    assert_eq!(sizes[2].contribution.p_present, 0.);
+    let encoded = serde_json::to_value(&result.particles).unwrap();
+    assert_eq!(encoded["sizes"][0]["atoms"], 13);
+    assert_eq!(encoded["sizes"][0]["mean"], small.mean);
+    Ok(())
+}
+
+#[test]
+fn particle_quantiles_pool_libraries_and_retain_geometry_weights() -> Result<(), RmcError> {
+    let mut case = example();
+    case.chi.fill(0.);
+    case.noise = PhaseNoise::StandardErrors(vec![0.001; 2]);
+    case.denominator = 4;
+    let alternatives = [PhaseVariant {
+        spectra: vec![vec![0., -0.75], vec![0., 0.25]],
+        prior_weight: 2.,
+    }];
+    let result = case.compare_particles(&alternatives, &[13, 19])?;
+    assert_eq!(
+        serde_json::to_value(&result.comparison).unwrap(),
+        serde_json::to_value(case.compare_variants(&alternatives)?).unwrap()
+    );
+    // The baseline supports only structure 0. The alternative supports a
+    // 1:3 edge mixture with one third of its model's prior mass.
+    let second = &result.particles.structures[1];
+    let prior = &result.particles.prior_structure_means;
+    let mixed_prior = (13. / 70. + 13. / 32. + 39. / 58.) / 3.;
+    assert!((prior[1] - (1. + mixed_prior) / 3.).abs() < 1e-13);
+    assert_eq!(second.quantiles, [0., 0., 39. / 58.]);
+    assert!((second.mean - 0.4 * 39. / 58.).abs() < 1e-13);
+    assert!((second.p_present - 0.4).abs() < 1e-13);
+    let rows = &result.particles.variant_structure_means;
+    assert_eq!(rows[0][1], 0.);
+    assert!((rows[1][1] - second.mean).abs() < 1e-13);
+    for (row, variant) in rows.iter().zip(&result.comparison.variants) {
+        assert!((row.iter().sum::<f64>() - variant.posterior).abs() < 1e-13);
+    }
+    for (i, structure) in result.particles.structures.iter().enumerate() {
+        assert!((rows[0][i] + rows[1][i] - structure.mean).abs() < 1e-13);
+    }
+    Ok(())
+}
+
+#[test]
+fn exclusive_particle_models_link_probability_to_the_correct_geometry() -> Result<(), RmcError> {
+    let mut case = example();
+    case.models.truncate(2);
+    case.chi.fill(0.);
+    case.noise = PhaseNoise::StandardErrors(vec![1.; 2]);
+    let alternative = PhaseVariant {
+        spectra: vec![case.spectra[1].clone(), case.spectra[0].clone()],
+        prior_weight: 2.,
+    };
+    let result = case.compare_particles(&[alternative], &[13, 13])?;
+    let relative = (-0.5_f64).exp();
+    let normalizer = 3. * (1. + relative);
+    let expected = [[1., relative], [2. * relative, 2.]];
+    for (row, target) in result
+        .particles
+        .variant_structure_means
+        .iter()
+        .zip(expected)
+    {
+        for (actual, weight) in row.iter().zip(target) {
+            assert!((actual - weight / normalizer).abs() < 1e-13);
+        }
+    }
+    assert_eq!(result.particles.sizes[0].contribution.quantiles, [1.; 3]);
+    Ok(())
+}
+
+#[test]
+fn particles_require_positive_matching_counts_and_respect_grid_limits() {
+    let mut case = example();
+    for counts in [vec![], vec![13], vec![13, 0], vec![13, 19, 55]] {
+        assert!(case.compare_particles(&[], &counts).is_err());
+    }
+    case.denominator = 1_000_000;
+    let alternative = PhaseVariant {
+        spectra: case.spectra.clone(),
+        prior_weight: 1.,
+    };
+    assert!(case.compare_particles(&[alternative], &[13, 19]).is_err());
 }
