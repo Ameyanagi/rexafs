@@ -31,6 +31,10 @@ impl LocalSpectrumTransform {
         self.0.transform(values).map_err(legacy_error)
     }
 
+    pub(super) fn mask(&self) -> &[f64] {
+        self.0.mask()
+    }
+
     pub(super) fn score(&self, residual: &[f64]) -> Result<f64, RmcError> {
         self.0.score(residual).map_err(legacy_error)
     }

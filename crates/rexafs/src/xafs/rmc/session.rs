@@ -4,6 +4,9 @@ use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashSet;
 
+mod gradient;
+pub use gradient::*;
+
 /// Extended session settings. The default is coordinate-only RMC, with bounded
 /// history and no coordinate/path output. All values are copied into checkpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -195,6 +198,8 @@ pub struct CalculatorRevision {
 #[serde(deny_unknown_fields)]
 pub struct RmcCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    gradient: Option<GradientReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     initial_energy: Option<EnergyUpdate>,
     version: u32,
     #[serde(default)]
@@ -219,6 +224,21 @@ pub struct RmcCheckpoint {
 /// arrays or running calculations. Use [`RmcSession::resume`] to validate the
 /// checkpoint against its calculator before continuing a run.
 impl RmcCheckpoint {
+    /// Audit of the optional gradient search before the first RMC attempt.
+    pub fn gradient_report(&self) -> Option<&GradientReport> {
+        self.gradient.as_ref()
+    }
+
+    /// Check the optional initialization record before displaying or exporting
+    /// saved results. This uses only the checkpoint. To verify spectra against
+    /// the calculator before continuing, use [`RmcSession::resume`].
+    pub fn validate_gradient_report(&self) -> Result<(), RmcError> {
+        if let Some(report) = &self.gradient {
+            report.validate(self)?;
+        }
+        Ok(())
+    }
+
     /// Borrow the identity of the calculator that scored the saved states.
     pub fn calculator_identity(&self) -> &str {
         &self.calculator
@@ -265,9 +285,9 @@ pub struct RmcSession {
 }
 
 pub(super) struct PreparedEnsemble {
-    objectives: Vec<PreparedObjective>,
-    grids: Vec<Vec<f64>>,
-    absorbers: Vec<Vec<Vec<usize>>>,
+    pub(super) objectives: Vec<PreparedObjective>,
+    pub(super) grids: Vec<Vec<f64>>,
+    pub(super) absorbers: Vec<Vec<Vec<usize>>>,
     pub(super) movable: Vec<(usize, usize)>,
 }
 
@@ -797,6 +817,7 @@ impl RmcSession {
         Ok(Self {
             checkpoint: RmcCheckpoint {
                 version: 1,
+                gradient: None,
                 initial_energy,
                 adaptation: StepAdaptationState::default(),
                 revisions: Vec::new(),
@@ -836,6 +857,7 @@ impl RmcSession {
             &checkpoint.calculator,
         )?;
         let prepared = prepare(&checkpoint.problem, &checkpoint.settings)?;
+        checkpoint.validate_gradient_report()?;
         if checkpoint.diagnostics.attempts == 0 && checkpoint.completed > 0 {
             checkpoint.diagnostics.last_improvement = checkpoint.completed;
             checkpoint.diagnostics.improvement_anchor = checkpoint.best.evaluation.score;
@@ -932,7 +954,7 @@ impl RmcSession {
             _ => {
                 return Err(RmcError::Invalid(
                     "checkpoint initial energy audit is missing or unexpected".into(),
-                ))
+                ));
             }
         }
         for state in [&checkpoint.initial, &checkpoint.current, &checkpoint.best] {
@@ -1058,6 +1080,10 @@ impl RmcSession {
     /// Since 0.2.11: initial fixed-geometry energy-search audit, when enabled.
     pub fn initial_energy(&self) -> Option<&EnergyUpdate> {
         self.checkpoint.initial_energy.as_ref()
+    }
+    /// Inspect the optional gradient initialization without cloning the checkpoint.
+    pub fn gradient_report(&self) -> Option<&GradientReport> {
+        self.checkpoint.gradient_report()
     }
     /// Initial state before optional energy refinement, and normalized fractions.
     pub fn initial(&self) -> &EnsembleState {

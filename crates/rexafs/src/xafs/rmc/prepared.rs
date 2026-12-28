@@ -2,8 +2,7 @@
 //! physics; this module avoids repeated file handoffs after electronic setup.
 use super::*;
 use ::refeff::{core, io, ArtifactSelection};
-use core::{GenfmtDriverSetup, TransitionBMatrix};
-use ndarray::{Array1, Array2, Array3};
+use ndarray::{Array1, Array2};
 use num_complex::Complex64;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -39,7 +38,7 @@ impl PathScattering {
     pub(super) fn sample_length(&self, k: &[f64], length: f64) -> Result<Vec<f64>, RmcError> {
         self.table()?.sample(k, length)
     }
-    pub(super) fn table(&self) -> Result<PathTable, RmcError> {
+    fn validate(&self) -> Result<(), RmcError> {
         require(
             self.k.len() >= 2
                 && self.k.len() == self.amplitude.len()
@@ -54,14 +53,11 @@ impl PathScattering {
                 && self.half_length.is_finite()
                 && self.half_length > 0.,
             "invalid path scattering table",
-        )?;
-        let start = (self.k[0] / 0.05).trunc() as i64 + i64::from(self.k[0] > 0.);
-        let count =
-            ((self.k.last().unwrap() - start as f64 * 0.05) / 0.05 + 1e-3).floor() as usize + 1;
-        require(count <= 10000, "path output grid exceeds 10000 points")?;
-        let grid: Vec<f64> = (0..count)
-            .map(|i| (start + i as i64) as f64 * 0.05)
-            .collect();
+        )
+    }
+    pub(super) fn table(&self) -> Result<PathTable, RmcError> {
+        self.validate()?;
+        let grid = output_grid(&self.k)?;
         let amplitude = grid
             .iter()
             .map(|&q| core::terp1(&self.k, &self.amplitude, q).map_err(backend))
@@ -76,6 +72,63 @@ impl PathScattering {
             phase,
         })
     }
+}
+
+fn output_grid(k: &[f64]) -> Result<Vec<f64>, RmcError> {
+    let start = (k[0] / 0.05).trunc() as i64 + i64::from(k[0] > 0.);
+    let count = ((k[k.len() - 1] - start as f64 * 0.05) / 0.05 + 1e-3).floor() as usize + 1;
+    require(count <= 10000, "path output grid exceeds 10000 points")?;
+    Ok((0..count)
+        .map(|i| (start + i as i64) as f64 * 0.05)
+        .collect())
+}
+
+// The electronic state fixes both the GENFMT grid and the 0.05 Å⁻¹ FF2X
+// grid. Share the interval search across paths, keeping the multiplication
+// before the division exactly as in refeff::core::terp1.
+struct OutputSampling {
+    grid: Vec<f64>,
+    intervals: Vec<(usize, f64, f64)>,
+}
+
+impl OutputSampling {
+    fn new(k: &[f64]) -> Result<Self, RmcError> {
+        let grid = output_grid(k)?;
+        let intervals = grid
+            .iter()
+            .map(|&q| {
+                let i = core::locate_below(q, k).saturating_sub(1).min(k.len() - 2);
+                (i, q - k[i], k[i + 1] - k[i])
+            })
+            .collect();
+        Ok(Self { grid, intervals })
+    }
+
+    fn sample(&self, path: &PathScattering, k: &[f64]) -> Result<Vec<f64>, RmcError> {
+        path.validate()?;
+        validate_sampling(k, path.half_length)?;
+        let chi: Vec<_> = self
+            .grid
+            .iter()
+            .zip(&self.intervals)
+            .map(|(&q, &(i, dx, width))| {
+                let lerp = |y: &[f64]| y[i] + dx * (y[i + 1] - y[i]) / width;
+                lerp(&path.amplitude) * (2. * q * path.half_length + lerp(&path.phase)).sin()
+            })
+            .collect();
+        super::refeff::interpolate(&self.grid, &chi, k)
+    }
+}
+
+fn validate_sampling(k: &[f64], length: f64) -> Result<(), RmcError> {
+    require(
+        k.len() >= 2
+            && k.iter().all(|v| v.is_finite())
+            && k.windows(2).all(|v| v[1] > v[0])
+            && length.is_finite()
+            && length > 0.,
+        "invalid path sampling grid or length",
+    )
 }
 
 pub(super) struct PathTable {
@@ -103,14 +156,7 @@ impl PathTable {
         super::refeff::interpolate(&self.grid, &chi, k)
     }
     pub fn sample(&self, k: &[f64], length: f64) -> Result<Vec<f64>, RmcError> {
-        require(
-            k.len() >= 2
-                && k.iter().all(|v| v.is_finite())
-                && k.windows(2).all(|v| v[1] > v[0])
-                && length.is_finite()
-                && length > 0.,
-            "invalid path sampling grid or length",
-        )?;
+        validate_sampling(k, length)?;
         let chi: Vec<_> = self
             .grid
             .iter()
@@ -136,26 +182,50 @@ pub struct PreparedRefeffContext {
     electronic: Arc<ElectronicContext>,
 }
 struct ElectronicContext {
+    #[cfg(test)]
     genfmt: io::GenfmtInput,
-    global: io::GlobalInput,
+    #[cfg(test)]
     phase: io::PhaseBinData,
-    tables: io::PhaseBinGenfmtData,
-    setup: GenfmtDriverSetup,
+    global: io::GlobalInput,
+    spin: i32,
+    main_energies: usize,
     output_k: Vec<f64>,
-    bmatrix: TransitionBMatrix,
-    angular_momenta: Array1<i32>,
-    radial: Array3<Complex64>,
-    legendre: Array2<f64>,
+    sampling: OutputSampling,
+    path_plan: io::GenfmtOrdinaryPathPlan,
+    evaluator: core::GenfmtOrdinaryPathEvaluator,
     edge_start: usize,
     potentials: BTreeMap<u8, usize>,
     identity: String,
     stats: RefeffCacheStats,
 }
 
+fn prepare_evaluator(
+    setup: &core::GenfmtDriverSetup,
+    phase: &io::PhaseBinData,
+    plan: &io::GenfmtOrdinaryPathPlan,
+    tables: &io::PhaseBinGenfmtData,
+) -> Result<core::GenfmtOrdinaryPathEvaluator, RmcError> {
+    let radial = io::genfmt_ordinary_spin_radial_factors_from_phase(phase).map_err(backend)?;
+    let legendre = io::genfmt_core_legendre_normalization_from_feff_dims().map_err(backend)?;
+    core::GenfmtOrdinaryPathEvaluator::new(core::GenfmtOrdinaryPathEvaluatorInput {
+        driver_setup: setup,
+        angular_limits: tables.angular_limits.view(),
+        spin_phase_shifts: tables.spin_phase_shifts.view(),
+        signed_angular_offset: tables.signed_angular_offset,
+        momentum_zero_epsilon: 1e-16,
+        xnlm: legendre.view(),
+        transition_angular_momenta: ndarray::ArrayView1::from(
+            &plan.transition_b_matrix().orbital_momenta[..],
+        ),
+        spin_radial_factors: radial.view(),
+    })
+    .map_err(backend)
+}
+
 // All lookups use one sampling grid and the calculator keeps each electronic
 // context alive. Weak entries never retain an evicted curve. Only workers
 // evaluating the same key wait for one another's serial GENFMT calculation.
-const MAX_SHARED_CURVES: usize = 8192;
+const MAX_SHARED_CURVES: usize = 16_384;
 type CurveSlot = Arc<Mutex<Weak<Vec<f64>>>>;
 pub(super) struct CurveIndex {
     pub k: Arc<[f64]>,
@@ -248,7 +318,11 @@ impl PreparedRefeffContext {
         if let Some(chi) = entry.as_ref().and_then(|weak| weak.upgrade()) {
             return Ok((chi, true));
         }
-        let chi = Arc::new(self.scattering_data(data)?.sample(k)?);
+        let chi = Arc::new(
+            self.electronic
+                .sampling
+                .sample(&self.scattering_data(data)?, k)?,
+        );
         if let Some(mut weak) = entry {
             *weak = Arc::downgrade(&chi);
         }
@@ -387,7 +461,7 @@ impl PreparedRefeffContext {
             .position(|w| w[1] <= w[0])
             .map_or(grid.len(), |i| i + 1);
         require(n >= 2, "prepared phase has no increasing EXAFS grid")?;
-        let output_k = grid
+        let output_k: Vec<_> = grid
             .iter()
             .take(n)
             .map(|v| v / core::FEFF_BOHR_ANGSTROM)
@@ -403,11 +477,16 @@ impl PreparedRefeffContext {
             spin.wave_numbers
                 .slice_axis_inplace(ndarray::Axis(0), prefix);
         }
-        let bmatrix = io::genfmt_ordinary_transition_b_matrix_from_handoffs(&global, &phase)
-            .map_err(backend)?;
-        let angular_momenta = Array1::from_vec(bmatrix.orbital_momenta.to_vec());
-        let radial = io::genfmt_ordinary_spin_radial_factors_from_phase(&phase).map_err(backend)?;
-        let legendre = io::genfmt_core_legendre_normalization_from_feff_dims().map_err(backend)?;
+        // Angular limits and transition parameters depend on the pinned
+        // electronic inputs. Only the path geometry changes in a trial.
+        let path_plan =
+            io::GenfmtOrdinaryPathPlan::new(&genfmt, &global, &phase).map_err(backend)?;
+        let evaluator = prepare_evaluator(&setup, &phase, &path_plan, &tables)?;
+        let spin = if phase.spin_count > 1 {
+            global.control.ispin.abs()
+        } else {
+            global.control.ispin
+        };
         let edge_start = io::genfmt_edge_start_index_from_phase(&phase).map_err(backend)?;
         let potentials = tables
             .atomic_numbers
@@ -433,16 +512,17 @@ impl PreparedRefeffContext {
             absorber,
             options,
             electronic: Arc::new(ElectronicContext {
+                #[cfg(test)]
                 genfmt,
                 global,
+                spin,
+                main_energies: phase.main_energy_count,
+                #[cfg(test)]
                 phase,
-                tables,
-                setup,
+                sampling: OutputSampling::new(&output_k)?,
                 output_k,
-                bmatrix,
-                angular_momenta,
-                radial,
-                legendre,
+                path_plan,
+                evaluator,
                 edge_start,
                 potentials,
                 identity,
@@ -465,6 +545,31 @@ impl PreparedRefeffContext {
     /// Borrow the options used for electronic setup.
     pub fn options(&self) -> &RefeffOptions {
         &self.options
+    }
+    // For an orientational average the direction of a two-leg path is immaterial.
+    // Construct it on the x axis without modifying an atom or its periodic images.
+    pub(super) fn sample_radial(
+        &self,
+        element: u8,
+        distance: f64,
+        k: &[f64],
+    ) -> Result<Vec<f64>, RmcError> {
+        let potential = *self
+            .electronic
+            .potentials
+            .get(&element)
+            .ok_or_else(|| backend(format!(
+                "no reference potential for scatterer Z={element} in the gradient displacement envelope. Increase cluster_radius to cover path_radius plus twice the displacement limit"
+            )))?;
+        let r = distance / core::FEFF_BOHR_ANGSTROM;
+        let path = self.scattering_data(io::PathsDatGenfmtPath {
+            index: 1,
+            degeneracy: 1.,
+            effective_half_path_length_bohr: r,
+            potential_indices: Array1::from_vec(vec![potential, 0]),
+            positions_bohr: ndarray::arr2(&[[r, 0., 0.], [0., 0., 0.]]),
+        })?;
+        self.electronic.sampling.sample(&path, k)
     }
     /// Evaluate an explicit path's scattering table using current geometry and
     /// the prepared phase shifts. This operation is thread-safe and independent
@@ -564,11 +669,7 @@ impl PreparedRefeffContext {
                 path_indices: &indices,
                 atom_potentials: &potentials,
                 polarization: self.electronic.global.control.ipol,
-                spin: if self.electronic.phase.spin_count > 1 {
-                    self.electronic.global.control.ispin.abs()
-                } else {
-                    self.electronic.global.control.ispin
-                },
+                spin: self.electronic.spin,
                 electric_vector: self.electronic.global.evec,
                 incident_vector: self.electronic.global.xivec,
                 symmetry_case_override: None,
@@ -590,49 +691,30 @@ impl PreparedRefeffContext {
         &self,
         path_data: io::PathsDatGenfmtPath,
     ) -> Result<PathScattering, RmcError> {
-        let paths = [path_data];
-        let setups = io::genfmt_ordinary_path_setups_from_handoffs(
-            &self.electronic.genfmt,
-            &self.electronic.global,
-            &self.electronic.phase,
-            &paths,
-        )
-        .map_err(backend)?;
-        let transitions = io::genfmt_ordinary_transition_matrices_from_handoff_setups(
-            &self.electronic.global,
-            &self.electronic.phase,
-            &setups,
-            &self.electronic.bmatrix,
-        )
-        .map_err(backend)?;
-        let output = core::genfmt_ordinary_path_evaluation_from_driver_setup(
-            core::GenfmtOrdinaryPathEvaluationFromDriverSetupInput {
-                energy_grid: core::GenfmtOrdinaryPathEnergyGridFromDriverSetupInput {
-                    driver_setup: &self.electronic.setup,
-                    path_setup: &setups[0],
-                    path_potential_indices: paths[0].potential_indices.view(),
-                    angular_limits: self.electronic.tables.angular_limits.view(),
-                    spin_phase_shifts: self.electronic.tables.spin_phase_shifts.view(),
-                    signed_angular_offset: self.electronic.tables.signed_angular_offset,
-                    momentum_zero_epsilon: 1e-16,
-                    xnlm: self.electronic.legendre.view(),
-                    transition_angular_momenta: self.electronic.angular_momenta.view(),
-                    spin_radial_factors: self.electronic.radial.view(),
-                    transition_matrices: transitions[0].matrices.view(),
-                    transition_magnetic_offset: (transitions[0].matrices.shape()[1] - 1) / 2,
-                },
+        let plan = &self.electronic.path_plan;
+        let setup = plan
+            .path_setup(path_data.positions_bohr.view())
+            .map_err(backend)?;
+        let transitions = plan.transition_matrices(&setup).map_err(backend)?;
+        let output = self
+            .electronic
+            .evaluator
+            .evaluate(core::GenfmtOrdinaryPathInput {
+                path_setup: &setup,
+                path_potential_indices: path_data.potential_indices.view(),
+                transition_matrices: transitions.matrices.view(),
+                transition_magnetic_offset: (transitions.matrices.shape()[1] - 1) / 2,
                 path_index: 1,
                 print_level: 0,
                 curved_wave_criterion_percent: 0.,
                 edge_start_index: self.electronic.edge_start,
-                active_energy_count: self.electronic.phase.main_energy_count,
+                active_energy_count: self.electronic.main_energies,
                 degeneracy: 1.,
                 current_normalization: -1.,
-                positions: paths[0].positions_bohr.view(),
+                positions: path_data.positions_bohr.view(),
                 phase_epsilon: 1e-16,
-            },
-        )
-        .map_err(backend)?;
+            })
+            .map_err(backend)?;
         let retained = output
             .finalization
             .output_decision
@@ -655,6 +737,37 @@ impl PreparedRefeffContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_sampling_preserves_terp1_rounding_and_support() {
+        let path = PathScattering {
+            k: vec![-0.16, 0., 0.13, 0.25, 0.6, 0.85],
+            amplitude: vec![0., 0.33, 0.531, 0.59, -0.121, 0.098],
+            phase: vec![0.1, -0.4, -2.12, 1.3, 1.95, -0.2],
+            half_length: 2.542,
+        };
+        let prepared = OutputSampling::new(&path.k).unwrap();
+        let k = [
+            0.,
+            0.018,
+            0.25_f64.next_down(),
+            0.25,
+            0.25_f64.next_up(),
+            0.544,
+            0.85,
+        ];
+        for grid in [&k[..], &prepared.grid] {
+            let actual = prepared.sample(&path, grid).unwrap();
+            let direct = path.sample(grid).unwrap();
+            assert!(actual
+                .iter()
+                .zip(&direct)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+        for bad in [[0., 1.], [0., f64::NAN], [0.2, 0.2]] {
+            assert!(prepared.sample(&path, &bad).is_err());
+        }
+    }
+
     #[test]
     fn shared_curves_match_full_energy_grid_for_directed_paths() {
         // Compare every sampled value with an independent calculation on the
@@ -737,9 +850,15 @@ mod tests {
             .unwrap();
             assert!(
                 full.spin_momentum_grid.complex_momenta.nrows()
-                    > electronic.setup.spin_momentum_grid.complex_momenta.nrows()
+                    > electronic.output_k.len().max(electronic.main_energies)
             );
-            electronic.setup = full;
+            electronic.evaluator = prepare_evaluator(
+                &full,
+                &electronic.phase,
+                &electronic.path_plan,
+                &electronic.phase.to_genfmt_data().unwrap(),
+            )
+            .unwrap();
             for (geometry, path, chi) in sampled {
                 let expected = context
                     .scattering(path, geometry)

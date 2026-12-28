@@ -691,6 +691,7 @@ pub(super) fn interpolate(
         "ReFEFF returned invalid chi arrays",
     )?;
     let mut result = Vec::with_capacity(query.len());
+    let mut high = 1;
     for &q in query {
         if !(grid[0]..=grid[grid.len() - 1]).contains(&q) {
             return Err(RmcError::Invalid(format!(
@@ -699,7 +700,15 @@ pub(super) fn interpolate(
                 grid[grid.len() - 1]
             )));
         }
-        let high = grid.partition_point(|&k| k < q).clamp(1, grid.len() - 1);
+        // Both sampling grids normally increase. At an exact knot keep
+        // the previous interval, matching partition_point(|k| k < q).
+        if high > 1 && grid[high - 1] >= q {
+            high = grid.partition_point(|&k| k < q).max(1);
+        } else {
+            while grid[high] < q {
+                high += 1;
+            }
+        }
         let low = high - 1;
         let t = (q - grid[low]) / (grid[high] - grid[low]);
         result.push((1.0 - t) * values[low] + t * values[high]);
@@ -724,6 +733,21 @@ mod tests {
         cache.insert("oversized".into(), Arc::new(4), 100);
         assert_eq!(cache.bytes, 4);
         assert!(cache.get("oversized").is_none());
+    }
+
+    #[test]
+    fn interpolation_cursor_preserves_knot_intervals_for_unsorted_queries() {
+        let grid = [0., 1., 2., 3., 4.];
+        let values = [-1., -0., -2.1, 0., 1.];
+        let query = [1., 1.1, 1., 2., 2., 3.5, 0., 4., 3., 2.7];
+        let actual = interpolate(&grid, &values, &query).unwrap();
+        for (sample, q) in actual.iter().zip(query) {
+            let high = grid.partition_point(|&k| k < q).max(1);
+            let low = high - 1;
+            let t = (q - grid[low]) / (grid[high] - grid[low]);
+            let expected = (1. - t) * values[low] + t * values[high];
+            assert_eq!(sample.to_bits(), expected.to_bits());
+        }
     }
 
     #[test]

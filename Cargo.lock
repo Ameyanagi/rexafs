@@ -6793,7 +6793,7 @@ checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "py-rexafs"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "ndarray",
  "numpy",
@@ -7293,9 +7293,9 @@ dependencies = [
 
 [[package]]
 name = "refeff"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c987d42dcb0604379659fd7fa2ef7b7e114990a166a6790d341c81be494295cb"
+checksum = "524c1cf66cbf4f14771a0b8251708c300339325ced448ff8f99c246df346daaa"
 dependencies = [
  "refeff-core",
  "refeff-engine",
@@ -7306,9 +7306,9 @@ dependencies = [
 
 [[package]]
 name = "refeff-core"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "792bdddf342b034622fb7a69d6403be3ebf66c27f9cd59576e0303b6b63c6109"
+checksum = "b9f45b9e1e10d25e03afae155cba729270d7257e21128c8411fcb1e26f62471e"
 dependencies = [
  "ndarray",
  "num-complex",
@@ -7320,9 +7320,9 @@ dependencies = [
 
 [[package]]
 name = "refeff-engine"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c0ef53c2258318bb56c132d0dfaaa155727905bd804e7b4c608b509d07b33c5"
+checksum = "cc22b66f8ffe9ec70e98eb48119cf2ca9c0e9034fc341f6fd81f1f9722d515b5"
 dependencies = [
  "anyhow",
  "ndarray",
@@ -7340,9 +7340,9 @@ dependencies = [
 
 [[package]]
 name = "refeff-io"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5fb2c05b43180110659c660f32ebb3cbc0c1f622a6cc86c500086e8b0877d808"
+checksum = "f8b24da556423ecf8e1ba8abab93f3e01773acfa057c17c13f11981502153dbd"
 dependencies = [
  "ndarray",
  "num-complex",
@@ -7353,9 +7353,9 @@ dependencies = [
 
 [[package]]
 name = "refeff-linalg"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc24edbdac7a80060bb09652c9fcbd1b1a9109da53d832e0318413750c598894"
+checksum = "e196e737c746cab74ad6bde4a5bb0da28f5a9901716a36d8e4943638ec2f7ab0"
 dependencies = [
  "accelerate-src",
  "bytemuck",
@@ -7444,7 +7444,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "apex-solver",
  "approx",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs-gui"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7532,7 +7532,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs-wasm"
-version = "0.2.17"
+version = "0.2.18"
 dependencies = [
  "js-sys",
  "rexafs",

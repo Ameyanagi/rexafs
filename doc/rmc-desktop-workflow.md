@@ -1,6 +1,16 @@
 # Desktop RMC workflow
 
-## Preview, run and recover a fit (unreleased)
+## Preview, run and recover a fit
+
+For a quick coordinate fit, choose **RMC** and keep ΔE₀ fixed with
+unpolarized scattering. Select **Gradient fit** in **3 · Fit settings**.
+The app searches with a single-scattering approximation, checks the candidate
+with all configured path orders and keeps only an improvement. **Results**
+shows the original and checked scores. Zero attempts means that no Monte Carlo
+moves have run. Choose **Start RMC** only if you want to continue. The
+[gradient guide](rmc-gradient.md) explains the trial count and limitations.
+**Export result…** includes `gradient-fit.json` with the search settings,
+proposal counts and outcome.
 
 1. Open a processed spectrum and choose **Fit → Method → RMC**. For a first
    run, try **Open Cu example** and select **Cu · Copper** in **1 · Structure**.
@@ -108,8 +118,8 @@ Save a copy before using an older desktop version. In the
 preserved the numerical edge step but omitted the newer
 [record of how it was chosen](../crates/rexafs/src/xafs/normalization.rs).
 
-If the checkpoint used ReFEFF 0.4.0, **Preview new fit** in **Results**
-recalculates the original starting structure with 0.5.0. It reuses the saved
+If the checkpoint used ReFEFF 0.4.0 or 0.5.0, **Preview new fit** in **Results**
+recalculates the original starting structure with 0.6.0. It reuses the saved
 scientific inputs, including the spectrum, seed and applied calibration.
 Choose **Cache memory (MiB)** next to the button or leave it blank for
 **Auto**. This changes the memory budget for the new session. The new

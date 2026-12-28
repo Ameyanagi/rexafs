@@ -1,5 +1,8 @@
 use super::*;
-use crate::xafs::fitting::{transform::apply_kweight_transform, FeffFitTransform};
+use crate::xafs::fitting::{
+    transform::{apply_kweight_transform, KweightTransform},
+    FeffFitTransform,
+};
 use nalgebra::DVector;
 use num_complex::Complex64;
 
@@ -207,7 +210,125 @@ impl Objective {
     }
 }
 
+fn fourier_coefficients(
+    settings: &FeffFitTransform,
+    grid: &DVector<f64>,
+    mapping: &[Option<(usize, f64)>],
+    samples: &[f64],
+) -> Result<KweightTransform, RmcError> {
+    let values = DVector::from_iterator(
+        mapping.len(),
+        mapping
+            .iter()
+            .map(|m| m.map_or(0., |(i, t)| (1. - t) * samples[i] + t * samples[i + 1])),
+    );
+    apply_kweight_transform(grid, &values, settings, 0.)
+        .map_err(|e| RmcError::Invalid(e.to_string()))
+}
+
+fn wavelet_coefficients<'a>(
+    kernels: &'a [Vec<Complex64>],
+    samples: &'a [f64],
+) -> impl Iterator<Item = Complex64> + 'a {
+    kernels.iter().map(move |row| {
+        row.iter()
+            .zip(samples)
+            .map(|(v, r)| v * r)
+            .sum::<Complex64>()
+    })
+}
+
 impl PreparedObjective {
+    #[cfg(feature = "refeff-runner")]
+    pub(super) fn gradient_residual(
+        &self,
+        data: &ExafsDataset,
+        full: &[f64],
+    ) -> Result<Vec<f64>, RmcError> {
+        let residual: Vec<_> = data.chi.iter().zip(full).map(|(y, m)| y - m).collect();
+        self.gradient_projection(data, &residual)
+    }
+
+    /// Project unweighted χ(k) on the prepared dataset's measured grid into
+    /// real coordinates for gradient calculations. The squared distance between
+    /// projected spectra reproduces [`Self::score`] up to floating-point roundoff.
+    /// Divide by the noise scale and apply the dataset's k weight before any
+    /// interpolation. Each complex coefficient counts once in the mean, with
+    /// separate real and imaginary coordinates. A local-spectrum mask weights
+    /// both coordinates by the square root of the cell's share of total weight.
+    pub(super) fn gradient_projection(
+        &self,
+        d: &ExafsDataset,
+        chi: &[f64],
+    ) -> Result<Vec<f64>, RmcError> {
+        require(
+            chi.len() == d.k.len() && chi.iter().all(|v| v.is_finite()),
+            "invalid spectrum for gradient projection",
+        )?;
+        let weighted: Vec<_> = chi
+            .iter()
+            .zip(&d.sigma)
+            .zip(&d.k)
+            .map(|((&v, &s), &k)| v / s * k.powi(i32::from(d.kweight)))
+            .collect();
+        let (mut projection, total_weight) = match self {
+            Self::K => (weighted, d.k.len() as f64),
+            Self::Fourier {
+                settings,
+                grid,
+                mapping,
+                q,
+            } => {
+                let result = fourier_coefficients(settings, grid, mapping, &weighted)?;
+                if *q {
+                    require(!result.q_mask.is_empty(), "q fit range selects no points")?;
+                    let values = result.q_mask.iter().map(|&i| result.chiq[i]).collect();
+                    (values, result.q_mask.len() as f64)
+                } else {
+                    let r = result.r_space;
+                    let values = r
+                        .mask_indices
+                        .iter()
+                        .flat_map(|&i| [r.chir[i].re, r.chir[i].im])
+                        .collect();
+                    (values, r.mask_indices.len() as f64)
+                }
+            }
+            Self::Wavelet(kernels) => {
+                let values = wavelet_coefficients(kernels, &weighted)
+                    .flat_map(|v| [v.re, v.im])
+                    .collect();
+                (values, kernels.len() as f64)
+            }
+            Self::LocalSpectrum(transform) => {
+                let coefficients = transform.transform(&weighted)?;
+                let mask = transform.mask();
+                let total = if mask.is_empty() {
+                    coefficients.len() as f64
+                } else {
+                    mask.iter().sum()
+                };
+                let values = coefficients
+                    .into_iter()
+                    .zip(mask.iter().copied().chain(std::iter::repeat(1.)))
+                    .filter(|&(_, w)| w > 0.)
+                    .map(|(v, w)| v * w.sqrt())
+                    .flat_map(|v| [v.re, v.im])
+                    .collect();
+                (values, total)
+            }
+        };
+        let scale = (d.weight / total_weight).sqrt();
+        for value in &mut projection {
+            *value *= scale;
+        }
+        require(
+            projection.iter().all(|v| v.is_finite()),
+            "gradient projection overflow. Check noise and weights",
+        )?;
+        Ok(projection)
+    }
+
     pub(super) fn score(&self, d: &ExafsDataset, model: &[f64]) -> Result<f64, RmcError> {
         require(
             model.len() == d.k.len() && model.iter().all(|v| v.is_finite()),
@@ -224,15 +345,8 @@ impl PreparedObjective {
             Self::K => residual.iter().map(|v| v * v).sum::<f64>() / residual.len() as f64,
             Self::LocalSpectrum(transform) => transform.score(&residual)?,
             Self::Wavelet(kernels) => {
-                kernels
-                    .iter()
-                    .map(|row| {
-                        row.iter()
-                            .zip(&residual)
-                            .map(|(v, r)| v * r)
-                            .sum::<Complex64>()
-                            .norm_sqr()
-                    })
+                wavelet_coefficients(kernels, &residual)
+                    .map(|v| v.norm_sqr())
                     .sum::<f64>()
                     / kernels.len() as f64
             }
@@ -242,14 +356,7 @@ impl PreparedObjective {
                 mapping,
                 q,
             } => {
-                let values = DVector::from_iterator(
-                    mapping.len(),
-                    mapping.iter().map(|m| {
-                        m.map_or(0., |(i, t)| (1. - t) * residual[i] + t * residual[i + 1])
-                    }),
-                );
-                let result = apply_kweight_transform(grid, &values, settings, 0.)
-                    .map_err(|e| RmcError::Invalid(e.to_string()))?;
+                let result = fourier_coefficients(settings, grid, mapping, &residual)?;
                 if *q {
                     require(!result.q_mask.is_empty(), "q fit range selects no points")?;
                     result
@@ -345,4 +452,96 @@ pub fn transform_spectrum_fourier(
         .map_err(|e| RmcError::Invalid(e.to_string()))?;
     output.kweight = f64::from(kweight);
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dataset() -> ExafsDataset {
+        // Offset, irregular samples require weighting before interpolation.
+        let k: Vec<_> = (0..140)
+            .map(|i| 0.73 + 0.08 * i as f64 + 0.013 * (i % 3) as f64)
+            .collect();
+        ExafsDataset {
+            name: "projection".into(),
+            absorbers: vec![0],
+            edge: Edge::K,
+            chi: k.iter().map(|x| 0.02 * (4.3 * x).sin()).collect(),
+            sigma: k.iter().map(|x| 0.1 + 0.03 * x).collect(),
+            k,
+            weight: 2.7,
+            kweight: 3,
+            s02: 0.86,
+            delta_e0: 0.,
+        }
+    }
+
+    #[test]
+    fn projected_distance_matches_weighted_objectives() -> Result<(), RmcError> {
+        let d = dataset();
+        let model: Vec<_> = d.k.iter().map(|x| 0.017 * (5.2 * x).cos()).collect();
+        let window = FeffFitTransform {
+            kmin: 2.,
+            kmax: 11.,
+            kstep: Some(0.05),
+            dk: 1.,
+            rmin: 1.5,
+            rmax: 3.5,
+            dr: 0.5,
+            ..Default::default()
+        };
+        let wavelet = WaveletSettings {
+            k_centers: vec![3., 6., 8.],
+            r: vec![2., 2.5, 3.],
+            omega0: 6.,
+        };
+        let masked = LocalSpectrumSettings {
+            k_centers: vec![3., 6.],
+            r: vec![1.5, 2.5, 3.],
+            window: LocalSpectrumWindow::GaussianStft { width: 0.4 },
+            mask: vec![0., 0.25, 2., 1., 0., 0.5],
+            algorithm: LocalSpectrumAlgorithm::Direct,
+        };
+        for objective in [
+            Objective::K,
+            Objective::R(window.clone()),
+            Objective::Q(window),
+            Objective::LocalSpectrum(LocalSpectrumSettings::morlet(wavelet.clone())),
+            Objective::LocalSpectrum(masked),
+            Objective::Wavelet(wavelet),
+        ] {
+            let prepared = objective.prepare(&d.k)?;
+            let observed = prepared.gradient_projection(&d, &d.chi)?;
+            let predicted = prepared.gradient_projection(&d, &model)?;
+            assert_eq!(observed.len(), predicted.len());
+            let distance = predicted
+                .iter()
+                .zip(&observed)
+                .map(|(a, b)| (a - b).powi(2))
+                .sum::<f64>();
+            let score = prepared.score(&d, &model)?;
+            assert!(
+                (distance - score).abs() < 1e-12 * score,
+                "{objective:?} gave {distance} instead of {score}"
+            );
+            // Contributions from separate paths must add without an offset.
+            let zero = prepared.gradient_projection(&d, &vec![0.; d.k.len()])?;
+            assert!(zero.iter().all(|&v| v == 0.));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_rejects_invalid_spectra() -> Result<(), RmcError> {
+        let d = dataset();
+        let k = Objective::K.prepare(&d.k)?;
+        assert!(k.gradient_projection(&d, &d.chi[1..]).is_err());
+        let mut bad = d.chi.clone();
+        bad[1] = f64::NAN;
+        assert!(k.gradient_projection(&d, &bad).is_err());
+        bad[1] = f64::MAX;
+        assert!(k.gradient_projection(&d, &bad).is_err());
+        Ok(())
+    }
 }

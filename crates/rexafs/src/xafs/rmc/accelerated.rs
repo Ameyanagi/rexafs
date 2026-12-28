@@ -4,6 +4,7 @@ mod adaptive_basis;
 mod adaptive_control;
 #[path = "prepared_monitor.rs"]
 mod prepared_monitor;
+mod radial;
 use super::geometry::distance;
 use super::prepared::{CurveIndex, PathTable};
 use super::*;
@@ -797,6 +798,17 @@ impl PreparedRefeffCalculator {
         catalogue.validate(request.configuration)?;
         Ok(catalogue)
     }
+    pub(super) fn gradient_displacement(&self) -> f64 {
+        self.settings.catalogue.displacement
+    }
+    pub(super) fn gradient_deadline(&self, problem: &EnsembleProblem) -> Instant {
+        let seconds = problem
+            .datasets
+            .iter()
+            .map(|d| d.refeff.as_ref().unwrap_or(&self.options).timeout_seconds)
+            .fold(f64::INFINITY, f64::min);
+        Instant::now() + Duration::from_secs_f64(seconds)
+    }
     /// Drop last-geometry caches, preserving fixed contexts and representatives.
     pub fn clear_cache(&mut self) {
         self.snapshots.clear();
@@ -1189,6 +1201,16 @@ impl ExafsCalculator for PreparedRefeffCalculator {
         &mut self,
         requests: &[CalculationRequest<'_>],
     ) -> Result<Vec<CalculatedSpectrum>, RmcError> {
+        self.calculate_batch_until(requests, None)
+    }
+}
+
+impl PreparedRefeffCalculator {
+    pub(super) fn calculate_batch_until(
+        &mut self,
+        requests: &[CalculationRequest<'_>],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<CalculatedSpectrum>, RmcError> {
         let mut spectra = Vec::with_capacity(requests.len());
         // Different electronic contexts always have different keys. Even a
         // single absorber can have multiple identical GENFMT inputs.
@@ -1200,6 +1222,9 @@ impl ExafsCalculator for PreparedRefeffCalculator {
         let mut current: Option<(usize, &Configuration, Arc<Configuration>)> = None;
         let mut changes: Option<(Arc<Configuration>, Arc<[usize]>)> = None;
         while spectra.len() < requests.len() {
+            if let Some(limit) = deadline {
+                check_control(Some((&self.cancellation, limit)))?;
+            }
             let budget = self.monitor.cache_bytes();
             while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
@@ -1269,6 +1294,10 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                 group
                     .par_iter()
                     .map(|(key, r, update)| {
+                        let timeout = Instant::now()
+                            + Duration::from_secs_f64(
+                                r.options.unwrap_or(&self.options).timeout_seconds,
+                            );
                         let result = self.contexts[key].evaluate(
                             *r,
                             update,
@@ -1276,10 +1305,7 @@ impl ExafsCalculator for PreparedRefeffCalculator {
                             curves.as_ref(),
                             Some((
                                 &self.cancellation,
-                                Instant::now()
-                                    + Duration::from_secs_f64(
-                                        r.options.unwrap_or(&self.options).timeout_seconds,
-                                    ),
+                                deadline.map_or(timeout, |t| t.min(timeout)),
                             )),
                             &self.monitor,
                         )?;

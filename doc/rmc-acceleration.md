@@ -13,8 +13,10 @@ reference absorber. It retains typed phase tensors, radial transition factors,
 Legendre normalization and the GENFMT driver setup. Later explicit paths call
 the public ReFEFF numerical kernels directly, without rerunning those stages or
 creating intermediate files. The source checkout uses the published
-[ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0)
-library and 0.4.0 component crates.
+[ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
+library and 0.5.0 component crates. The optional
+[gradient fit](rmc-gradient.md) reuses these prepared contexts to generate
+radial tables, then checks the result with the full prepared calculator.
 
 The adapter is implemented in
 [`prepared.rs`](../crates/rexafs/src/xafs/rmc/prepared.rs). It calls
@@ -131,7 +133,7 @@ Each directed path keeps its own index, radius test, reported half-length
 in Å and place in the sum. No distance or angle bins enter this comparison.
 
 Workers computing the same curve wait for a single calculation. The index
-holds at most 8,192 weak references, which do not keep evicted curves alive.
+holds at most 16,384 weak references, which do not keep evicted curves alive.
 If one snapshot per site exceeds the budget, the next batch can use this
 index on a bit-identical k grid. A full index starts afresh on the next
 batch. Clearing the cache drops the index. The budget counts the geometry,

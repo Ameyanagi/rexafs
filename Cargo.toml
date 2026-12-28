@@ -17,7 +17,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.2.17"
+version = "0.2.18"
 edition = "2021"
 rust-version = "1.98"
 authors = ["Ameyanagi <contact@ameyanagi.com>"]
@@ -68,10 +68,10 @@ gpui = "0.2.2"
 # 0.16 requires GPUI 0.3 and Rust 1.100.
 ruviz-gpui = { version = "0.15.2", features = ["gpu", "3d"] }
 # RMC checkpoints record the exact scattering backend. Update REFEFF_VERSION with this pin.
-refeff = { version = "=0.5.0", default-features = false, features = ["exafs"] }
+refeff = { version = "=0.6.0", default-features = false, features = ["exafs"] }
 feff10 = { version = "0.2.4", features = ["prebuilt"] }
 
-rexafs = { version = "0.2.17", path = "crates/rexafs" }
+rexafs = { version = "0.2.18", path = "crates/rexafs" }
 
 [patch.crates-io]
 # The vendored parser uses quick-xml 0.43. See vendor/citationberg/SECURITY-PROVENANCE.md.

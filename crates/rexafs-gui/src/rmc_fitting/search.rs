@@ -69,8 +69,38 @@ impl Session {
     pub fn new(
         request: &Request,
         calculator: &mut PreparedRefeffCalculator,
+        action: Action,
     ) -> Result<Self, RmcError> {
-        let baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
+        if matches!(action, Action::Gradient { .. })
+            && (request.evolution.is_some()
+                || request.settings.energy_refinement.is_some()
+                || request.calculator.polarization.is_some())
+        {
+            return Err(RmcError::Invalid(
+                "Gradient fit requires unpolarized RMC with fixed ΔE₀.".into(),
+            ));
+        }
+        let mut baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
+        if let Action::Gradient { starts } = action {
+            match starts {
+                1 => {
+                    baseline.initialize_gradient(&GradientSettings::default(), calculator)?;
+                }
+                8 | 32 => {
+                    let settings = GradientSettings {
+                        jitter: 0.015,
+                        ..Default::default()
+                    };
+                    let shell = request.structural.as_ref().map(|s| s.range);
+                    baseline.initialize_gradient_ensemble(&settings, calculator, starts, shell)?;
+                }
+                _ => {
+                    return Err(RmcError::Invalid(
+                        "Choose 1, 8 or 32 gradient starts.".into(),
+                    ));
+                }
+            }
+        }
         Ok(if let Some(settings) = &request.evolution {
             let initial = Arc::new(baseline.initial().clone());
             // The second initial evaluation reuses exact cached scattering. The

@@ -9,6 +9,11 @@ analysis. See the [desktop workflow](rmc-desktop-workflow.md) for GUI controls.
 The advanced session APIs below are Rust-only; Python and TypeScript bindings
 do not yet expose RMC.
 
+For a short, checked fit before any Monte Carlo moves, see
+[Gradient fit](rmc-gradient.md). It accepts a proposed structure only after
+the full prepared score decreases. Standard RMC still starts from the input
+geometry unless you explicitly select the gradient fit.
+
 The implementation is original Rust code. It neither incorporates EVAX or
 RMCProfile source nor reads their job formats. The
 [original gap audit](rmc-evax-gap-analysis.md) describes the earlier reference
@@ -424,7 +429,7 @@ dataset's overrides. Custom calculators must include all scientific settings in
 `identity()` and be deterministic.
 
 The native ReFEFF calculators include [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)
-in their identities. A run saved with 0.4.0 cannot resume under 0.5.0. Preserve
+in their identities. A run saved with 0.4.0 or 0.5.0 cannot resume under 0.6.0. Preserve
 its original checkpoint and use the original build to continue its sequence.
 The [desktop workflow](rmc-desktop-workflow.md#opening-an-older-checkpoint)
 can also start a separate fit from the same inputs.

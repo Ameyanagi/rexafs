@@ -2,8 +2,26 @@
 
 ## Unreleased
 
-- Desktop scattering, reverse Monte Carlo (RMC) fitting and the browser
-  scattering preview now use [ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0).
+## 0.2.18
+
+- **Gradient fit** in the reverse Monte Carlo (RMC) workspace can move many
+  atoms in one trial. The desktop checks the proposed structure against all
+  configured paths and restraints before keeping it. You can inspect the
+  result or choose **Start RMC** to continue. The
+  [fit guide](doc/rmc-gradient.md) explains the approximation and its limits.
+- The Rust examples compare independent starting geometries, alloy decorations
+  and finite particles of discrete sizes and shapes. They report shell
+  statistics, checked scores and optional ranges from paired spectra.
+  A [mixture example](doc/rmc-gradient.md#fit-phases-contributing-to-one-edge)
+  estimates nonnegative edge contributions for metal and oxide phases.
+- The [phase comparison](doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals)
+  uses an independent spectrum with standard errors or a covariance matrix.
+  It reports conditional phase probabilities and credible intervals for
+  edge contributions under explicit model priors.
+- Desktop scattering and RMC fitting now use
+  [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0).
+  The browser scattering preview uses the separate
+  [ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0) archive.
   In **Results**, you can inspect and export a fit saved with ReFEFF 0.4.0
   or choose **Preview new fit** to recalculate its starting model. Use the
   original desktop build to continue the old run or refine its best structure.

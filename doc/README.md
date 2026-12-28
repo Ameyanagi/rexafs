@@ -26,8 +26,9 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
   AUTOBK, Fourier transforms and filtering, with equations and references.
 - [Fitting statistics](fitting-statistics.md): residuals, information counts,
   covariance, standard errors and interpretation limits.
-- [Experimental RMC with ReFEFF](rmc.md): unreleased atomic-coordinate refinement,
-  Rust examples, resumable mixtures, evolutionary search and scientific limitations;
+- [Experimental RMC with ReFEFF](rmc.md) covers atomic-coordinate refinement,
+  Rust examples, resumable mixtures, evolutionary search and scientific limitations.
+  See also [a checked gradient fit before RMC](rmc-gradient.md),
   [measured acceleration and validation](rmc-performance.md),
   [prepared paths and current Rust additions](rmc-acceleration.md),
   [hybrid search and adaptive basis stages](rmc-search-upgrade.md),
