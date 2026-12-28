@@ -320,6 +320,17 @@ impl SiteUpdate {
     }
 }
 
+// Keep one output slot per request. Only sites with changed paths need a
+// pool task. All results enter the snapshot cache in the original order.
+struct SiteJob<'a> {
+    key: String,
+    request: CalculationRequest<'a>,
+    update: SiteUpdate,
+    cached: bool,
+    repeat_miss: bool,
+    output: Option<Work>,
+}
+
 struct Work {
     snapshot: Snapshot,
     spectrum: CalculatedSpectrum,
@@ -1221,6 +1232,7 @@ impl PreparedRefeffCalculator {
         .then(|| CurveIndex::for_grid(requests[0].k, prior));
         let mut current: Option<(usize, &Configuration, Arc<Configuration>)> = None;
         let mut changes: Option<(Arc<Configuration>, Arc<[usize]>)> = None;
+        let mut group = Vec::with_capacity(requests.len().min(MAX_WORKERS));
         while spectra.len() < requests.len() {
             if let Some(limit) = deadline {
                 check_control(Some((&self.cancellation, limit)))?;
@@ -1229,7 +1241,6 @@ impl PreparedRefeffCalculator {
             while self.stats.cached_bytes > budget && self.evict_oldest(0) {}
             let start = Instant::now();
             let setup_before = self.stats.setup_seconds;
-            let mut group = Vec::with_capacity(self.settings.workers);
             let mut busy = 0;
             // Even a sweep of pure hits must return to the cancellation and
             // budget checks within one maximum-sized worker group.
@@ -1281,47 +1292,67 @@ impl PreparedRefeffCalculator {
                 };
                 // Charge a slot for a new geometry even on a hit. Alternating
                 // population members must not collect a long list of copies.
-                busy += usize::from(
-                    new_geometry || update.reusable_sum(site, r, &self.settings).is_none(),
-                );
-                group.push((key, r, update));
+                let cached = update.reusable_sum(site, r, &self.settings).is_some();
+                busy += usize::from(new_geometry || !cached);
+                let repeat_miss = update.previous.is_none()
+                    && self
+                        .snapshot_demand
+                        .get(&key)
+                        .is_some_and(|(k, _)| k.as_ref() == r.k);
+                group.push(SiteJob {
+                    key,
+                    request: r,
+                    update,
+                    cached,
+                    repeat_miss,
+                    output: None,
+                });
                 if busy == self.settings.workers {
                     break;
                 }
             }
             self.monitor.stage(PreparedStage::Scattering, None);
-            let work = self.pool.install(|| {
-                group
-                    .par_iter()
-                    .map(|(key, r, update)| {
-                        let timeout = Instant::now()
-                            + Duration::from_secs_f64(
-                                r.options.unwrap_or(&self.options).timeout_seconds,
-                            );
-                        let result = self.contexts[key].evaluate(
-                            *r,
-                            update,
-                            &self.settings,
-                            curves.as_ref(),
-                            Some((
-                                &self.cancellation,
-                                deadline.map_or(timeout, |t| t.min(timeout)),
-                            )),
-                            &self.monitor,
-                        )?;
-                        let repeat_miss = update.previous.is_none()
-                            && self
-                                .snapshot_demand
-                                .get(key)
-                                .is_some_and(|(k, _)| k.as_ref() == r.k);
-                        Ok((result, update.previous.is_some(), repeat_miss))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            })?;
+            let evaluate = |job: &mut SiteJob<'_>| -> Result<(), RmcError> {
+                let timeout = Instant::now()
+                    + Duration::from_secs_f64(
+                        job.request.options.unwrap_or(&self.options).timeout_seconds,
+                    );
+                job.output = Some(self.contexts[&job.key].evaluate(
+                    job.request,
+                    &job.update,
+                    &self.settings,
+                    curves.as_ref(),
+                    Some((
+                        &self.cancellation,
+                        deadline.map_or(timeout, |t| t.min(timeout)),
+                    )),
+                    &self.monitor,
+                )?);
+                Ok(())
+            };
+            // A cached sum needs only an owned copy for the consumer. Allocate
+            // it on that thread and skip the pool entirely for a group of hits.
+            let mut changed = Vec::with_capacity(busy);
+            for job in &mut group {
+                if job.cached {
+                    evaluate(job)?;
+                } else {
+                    changed.push(job);
+                }
+            }
+            if !changed.is_empty() {
+                self.pool
+                    .install(|| changed.into_par_iter().try_for_each(evaluate))?;
+            }
             let setup = self.stats.setup_seconds - setup_before;
             self.stats.evaluation_seconds += start.elapsed().as_secs_f64() - setup;
-            for ((key, _, _), (mut result, hit, repeat_miss)) in group.into_iter().zip(work) {
-                if hit {
+            for job in group.drain(..) {
+                let key = job.key;
+                let mut result = job
+                    .output
+                    .expect("every site completed before cache admission");
+                let repeat_miss = job.repeat_miss;
+                if job.update.previous.is_some() {
                     self.stats.snapshot_hits += 1;
                 } else if repeat_miss {
                     self.stats.repeat_misses += 1;

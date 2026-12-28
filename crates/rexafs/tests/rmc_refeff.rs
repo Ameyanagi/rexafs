@@ -457,6 +457,24 @@ fn common_curves_survive_a_site_miss_only_on_the_matching_grid() {
     assert_ne!(moved[1], expected[1]);
     assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
 
+    // A run of hits spans two worker groups. A changed site must retain
+    // its position even when cached neighbours finish first.
+    let mut batch = vec![requests[0]; 130];
+    batch[64] = mixed[1];
+    let before = calculator.stats();
+    let spectra = calculator.calculate_batch(&batch).unwrap();
+    assert_eq!(spectra.len(), batch.len());
+    for (i, spectrum) in spectra.iter().enumerate() {
+        assert_eq!(spectrum, if i == 64 { &moved[1] } else { &expected[0] });
+    }
+    let after = calculator.stats();
+    assert_eq!(after.snapshot_hits - before.snapshot_hits, 130);
+    assert_eq!(
+        after.identical_geometry_hits - before.identical_geometry_hits,
+        129
+    );
+    assert_eq!(calculator.calculate_batch(&requests).unwrap(), expected);
+
     // Both sites use the same curve but the payload is charged per site.
     monitor.set_cache_bytes(calculator.stats().minimum_cache_bytes / 2);
     calculator.clear_cache();
