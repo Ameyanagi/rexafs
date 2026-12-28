@@ -138,6 +138,11 @@ field.
 The signed [rexafs 0.2.17 desktop](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.17)
 also opened a copy of the 0.4.0 project and continued from attempt 48 to 73.
 The 73 decisions and scores matched the uninterrupted 0.4.0 replay.
+The only difference in the numerical checkpoint was the missing
+[`edge_step_source` field](../../../crates/rexafs/src/xafs/normalization.rs).
+The signed app retained the edge step of 2.307739943291919 but omitted
+the newer record that the software had selected it automatically.
+The random number generator state also matched.
 
 The packaged Apple Silicon app reopened that project directly in Results.
 Cancelling the new preview restored the original result. The next preview

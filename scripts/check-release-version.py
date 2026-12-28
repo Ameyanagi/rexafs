@@ -39,8 +39,9 @@ def validate(root: Path, tag: str | None = None) -> str:
     All four Rust members must inherit the workspace version, and the Python
     project must derive its version from that workspace's binding crate. Cargo's
     local package entries and both npm lockfile version fields must agree.
-    The native ReFEFF pin and the identities recorded in RMC checkpoints and
-    benchmark reports must match the unique packages in the workspace lock.
+    The core must inherit the native ReFEFF pin. The identities recorded in
+    RMC checkpoints and benchmarks must match the workspace lock. A release
+    tag also requires the published ReFEFF packages.
     If supplied, tag must equal ``v`` plus the version. Missing or inconsistent
     metadata raises ValueError, KeyError or the corresponding file/parse error.
     This does not validate dependency resolution or published artifact contents;
@@ -65,15 +66,23 @@ def validate(root: Path, tag: str | None = None) -> str:
     )
 
     for directory, name in MEMBERS.items():
-        package = tomllib.loads(
+        member = tomllib.loads(
             (root / directory / "Cargo.toml").read_text(encoding="utf-8")
-        )["package"]
+        )
+        package = member["package"]
         require_equal(package["name"], name, f"{directory}/Cargo.toml package.name")
         require_equal(
             package["version"],
             {"workspace": True},
             f"{directory}/Cargo.toml package.version",
         )
+        if name == "rexafs":
+            dependency = member["dependencies"]["refeff"]
+            require_equal(
+                isinstance(dependency, dict) and dependency.get("workspace"),
+                True,
+                "crates/rexafs/Cargo.toml dependencies.refeff.workspace",
+            )
 
     locked = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
 
@@ -89,7 +98,16 @@ def validate(root: Path, tag: str | None = None) -> str:
             package.get("source"), None, f"Cargo.lock {name} source (must be local)"
         )
 
-    native = {name: locked_package(name)["version"] for name in REFEFF_PACKAGES}
+    native = {}
+    for name in REFEFF_PACKAGES:
+        package = locked_package(name)
+        native[name] = package["version"]
+        if tag is not None:
+            require_equal(
+                package.get("source"),
+                "registry+https://github.com/rust-lang/crates.io-index",
+                f"Cargo.lock {name} release source",
+            )
     require_equal(
         workspace["dependencies"]["refeff"]["version"],
         "=" + native["refeff"],

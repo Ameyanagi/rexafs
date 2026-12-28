@@ -103,6 +103,11 @@ The checkpoint records the calculator identity. It cannot identify the
 exact desktop build. Resume also [checks the recalculated states](rmc.md#checkpoints-failures-and-analysis),
 so use the original platform and build when available.
 
+Save a copy before using an older desktop version. In the
+[copper replay](validation/2026-12-28-refeff/README.md), version 0.2.17
+preserved the numerical edge step but omitted the newer
+[record of how it was chosen](../crates/rexafs/src/xafs/normalization.rs).
+
 If the checkpoint used ReFEFF 0.4.0, **Preview new fit** in **Results**
 recalculates the original starting structure with 0.5.0. It reuses the saved
 scientific inputs, including the spectrum, seed and applied calibration.

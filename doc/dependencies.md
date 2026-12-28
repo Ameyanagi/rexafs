@@ -18,9 +18,12 @@ separate WebAssembly archive from the same release.
 When updating the native pin, keep [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)
 and the [benchmark component version](../crates/rexafs/examples/rmc_benchmark.rs)
 in sync with Cargo. Run `python scripts/check-release-version.py` to check
-the labels, the exact pin and the presence of one locked version of each
-of the five ReFEFF packages. Rust CI and the release-version pre-commit
-hook run the same check. Check [saved fit compatibility](rmc-desktop-workflow.md#opening-an-older-checkpoint)
+that the core crate inherits the exact workspace pin, the labels match and
+the lockfile contains one version of each of the five ReFEFF packages.
+Rust CI and the release-version pre-commit hook run the same check.
+Supplying a release tag also checks that Cargo resolved all five packages
+from crates.io. Local overrides remain available for untagged experiments.
+Check [saved fit compatibility](rmc-desktop-workflow.md#opening-an-older-checkpoint)
 before changing calculator identities.
 
 The exact `=0.5.0` requirement selects the public Rust package. Its
