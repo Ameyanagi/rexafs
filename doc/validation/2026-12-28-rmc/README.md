@@ -7,6 +7,8 @@ attempt 48 moves fell from **4.529 s to 2.132 s** (2.12× speedup) at
 checkpoint for their attempt count. A separate 10,000-attempt run went
 from **11 min 48 s to 5 min 50 s** with the same numerical result.
 
+[![The 10,000-attempt copper run used 50.5% less elapsed time and 15.7% less peak resident memory.](release-comparison.png)](release-comparison.png)
+
 ## What changed
 
 The [prepared calculator](../../../crates/rexafs/src/xafs/rmc/accelerated.rs)
@@ -154,6 +156,9 @@ rejected trials. The [image enumeration test](../../../crates/rexafs/src/xafs/rm
 compares orthogonal and skew cells with a wider search at several cutoffs.
 
 ### Desktop recovery
+
+The [desktop screenshots](../2026-12-28-desktop/README.md#resume-a-copper-fit)
+show the reopened fit, an invalid cache entry and the restored run details.
 
 We opened the 48-attempt checkpoint in a fresh macOS release build with
 no spectra loaded. We paused at 55 attempts, resumed the prepared calculator,
