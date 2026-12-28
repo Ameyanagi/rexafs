@@ -580,7 +580,7 @@ export interface XrayFFTFOptions {
    * controls transition geometry in inverse angstroms. KaiserBessel also uses the same numeric
    * value as a dimensionless shape parameter, so it cannot be compared as a universal taper
    * width across all windows.
-   * In the unreleased checkout, zero dk with KaiserBessel selects a
+   * From rexafs 0.2.18, zero dk with KaiserBessel selects a
    * rectangular window including both limits. Omit dk2 or set it to zero.
    */
   dk?: number | undefined;
@@ -698,7 +698,7 @@ export class XrayFFTF {
    * controls transition geometry in inverse angstroms. KaiserBessel also uses the same numeric
    * value as a dimensionless shape parameter, so it cannot be compared as a universal taper
    * width across all windows.
-   * In the unreleased checkout, zero dk with KaiserBessel selects a
+   * From rexafs 0.2.18, zero dk with KaiserBessel selects a
    * rectangular window including both limits. Omit dk2 or set it to zero.
    */
   dk: number | undefined;
@@ -771,7 +771,7 @@ export interface XrayFFTROptions {
    * controls transition geometry in angstroms. KaiserBessel also uses this numeric value as a
    * dimensionless shape parameter; different windows do not have equivalent shape for the same
    * dr.
-   * In the unreleased checkout, zero dr with KaiserBessel selects a
+   * From rexafs 0.2.18, zero dr with KaiserBessel selects a
    * rectangular window including both limits. Omit dr2 or set it to zero.
    */
   dr?: number | undefined;
@@ -869,7 +869,7 @@ export class XrayFFTR {
    * controls transition geometry in angstroms. KaiserBessel also uses this numeric value as a
    * dimensionless shape parameter; different windows do not have equivalent shape for the same
    * dr.
-   * In the unreleased checkout, zero dr with KaiserBessel selects a
+   * From rexafs 0.2.18, zero dr with KaiserBessel selects a
    * rectangular window including both limits. Omit dr2 or set it to zero.
    */
   dr: number | undefined;
@@ -1454,7 +1454,7 @@ export class Measurement {
   constructor(data: string | Uint8Array);
   /** Copy metadata and raw arrays. Nonfinite source cells are represented by null. */
   readonly document: MeasurementDocument;
-  /** Copy an inspection preview and original row counts in scan order (unreleased).
+  /** Copy an inspection preview and original row counts in scan order (since 0.2.18).
    * Each column, real or imaginary dataset vector has up to three samples.
    * Headers and metadata or attribute values have at most 32 KiB of UTF-8 text
    * each. Shapes, mappings and warnings are unchanged. Use document for export.
@@ -1462,7 +1462,7 @@ export class Measurement {
    */
   preview(): { document: MeasurementDocument; rowCounts: number[] };
   /** Copy the format and combined container and scan warnings without copying
-   * samples (unreleased). The zero-based scan defaults to 0. An invalid index
+   * samples (since 0.2.18). The zero-based scan defaults to 0. An invalid index
    * or a call after free() throws.
    */
   diagnostics(scan?: number): { format: string; warnings: string[] };

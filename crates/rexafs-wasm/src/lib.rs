@@ -640,7 +640,7 @@ impl WasmXrayFFTF {
     /// it controls transition geometry in inverse angstroms. KaiserBessel also uses the same
     /// numeric value as a dimensionless shape parameter, so it cannot be compared as a
     /// universal taper width across all windows.
-    /// In the unreleased checkout, zero dk with KaiserBessel selects a
+    /// From rexafs 0.2.18, zero dk with KaiserBessel selects a
     /// rectangular window including both limits. Omit dk2 or set it to zero.
     #[wasm_bindgen(getter)]
     pub fn dk(&self) -> Option<f64> {
@@ -820,7 +820,7 @@ impl WasmXrayFFTR {
     /// it controls transition geometry in angstroms. KaiserBessel also uses this numeric value
     /// as a dimensionless shape parameter; different windows do not have equivalent shape for
     /// the same dr.
-    /// In the unreleased checkout, zero dr with KaiserBessel selects a
+    /// From rexafs 0.2.18, zero dr with KaiserBessel selects a
     /// rectangular window including both limits. Omit dr2 or set it to zero.
     #[wasm_bindgen(getter)]
     pub fn dr(&self) -> Option<f64> {
@@ -1431,7 +1431,7 @@ impl WasmMeasurement {
     pub fn document_json(&self) -> Result<String, JsValue> {
         serde_json::to_string(&self.inner).map_err(|e| js_sys::Error::new(&e.to_string()).into())
     }
-    /// Return an independent import preview (unreleased). The JSON object holds
+    /// Return an independent import preview (since 0.2.18). The JSON object holds
     /// the document and original row counts in scan order. Each numeric vector
     /// contains at most three samples. Headers and metadata values are shortened
     /// to at most 32 KiB each, without splitting a UTF-8 character. Dataset shapes,
@@ -1501,7 +1501,7 @@ impl WasmMeasurement {
     }
 
     /// Copy only the format and container and scan warnings for a zero-based
-    /// scan index (unreleased). An invalid index throws. No samples are copied.
+    /// scan index (since 0.2.18). An invalid index throws. No samples are copied.
     pub fn diagnostics_json(&self, scan: usize) -> Result<String, JsValue> {
         let selected = self
             .inner

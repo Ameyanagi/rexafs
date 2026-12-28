@@ -11,7 +11,7 @@ use num_complex::Complex64;
 /// not likelihoods with independent transformed observations. See `doc/rmc.md`.
 ///
 /// R and Q interpolate onto a zero-origin grid in Å⁻¹. With `kstep=None`,
-/// the unreleased implementation uses the mean interval of a uniform grid
+/// rexafs 0.2.18 uses the mean interval of a uniform grid
 /// to avoid cancellation at a nonzero origin. Irregular grids retain the
 /// first measured interval unless the caller supplies an explicit spacing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

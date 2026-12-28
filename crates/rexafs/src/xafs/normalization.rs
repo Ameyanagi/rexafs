@@ -310,7 +310,7 @@ pub struct PrePostEdge {
     /// pre-edge at the energy sample nearest E0. A finite result is floored at
     /// 1e-12; inspect nonpositive or tiny jumps rather than trusting that floor.
     pub edge_step: Option<f64>,
-    /// How the last calculation obtained the step (unreleased). Leave this
+    /// How the last calculation obtained the step (since 0.2.18). Leave this
     /// result at `None` when constructing settings. Set `edge_step` to supply a jump.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_step_source: Option<super::EdgeStepSource>,

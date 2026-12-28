@@ -1,6 +1,6 @@
 # Experimental adaptive-basis audits
 
-Unreleased Rust API, source checkout after 0.2.9. Implemented in
+This experimental Rust API was introduced in 0.2.10. See
 [`adaptive_control.rs`](../crates/rexafs/src/xafs/rmc/adaptive_control.rs), with
 context sharing in
 [`accelerated.rs`](../crates/rexafs/src/xafs/rmc/accelerated.rs).

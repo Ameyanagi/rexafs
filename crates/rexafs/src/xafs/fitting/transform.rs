@@ -298,7 +298,7 @@ pub(super) fn larch_chiq(
 /// Transform one prepared spectrum for a single k-weight (k, R and q arrays).
 ///
 /// Supply dimensionless χ and matching nonnegative uniform k samples in Å⁻¹.
-/// The unreleased implementation infers spacing by default and corrects the
+/// From 0.2.18, rexafs infers spacing by default and corrects the
 /// Fourier phase for the first k coordinate. Inconsistent spacing or an R
 /// interval outside the available Fourier grid returns an error.
 pub fn apply_kweight_transform(

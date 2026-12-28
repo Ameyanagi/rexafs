@@ -555,7 +555,7 @@ impl XASSpectrum {
     /// `None` selects default pre/post-edge normalization. A configured edge energy
     /// takes precedence over the existing E0; a polynomial edge step remains an override.
     /// MBACK instead determines its step from the atomic match.
-    /// This setter performs no calculation. In the unreleased implementation,
+    /// This setter performs no calculation. In rexafs 0.2.18,
     /// it discards incoming fitted curves, coefficients and automatically fitted
     /// edge steps. Reusing a populated method from an older release requests a
     /// new step because its result has no record of how that step was chosen.
@@ -663,7 +663,7 @@ impl XASSpectrum {
     /// Take ownership of background settings and clear background and Fourier results.
     /// Pass [`crate::AUTOBK`] directly, a method enum, or an optional enum.
     /// `None` selects default AUTOBK; existing normalization is retained. No background
-    /// calculation is performed by this setter. In the unreleased implementation,
+    /// calculation is performed by this setter. In rexafs 0.2.18,
     /// a supplied method retains its settings and optional standard, while its
     /// background, χ(E), k and χ(k) arrays are discarded.
     pub fn set_background_method(

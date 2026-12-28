@@ -98,7 +98,7 @@ pub use errors::{
 };
 pub use fitting::errors::FittingError;
 
-/// Origin of a completed polynomial normalization's absorption jump (unreleased).
+/// Origin of a completed polynomial normalization's absorption jump (since 0.2.18).
 /// This travels with the method when settings are copied to another spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum EdgeStepSource {

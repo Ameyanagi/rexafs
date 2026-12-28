@@ -78,7 +78,7 @@ dr: float | None
 ```
 
 Low-R window taper parameter. Default: 1.0. None also resolves to 1.0.
-In the unreleased checkout, zero dr with KaiserBessel selects a
+From rexafs 0.2.18, zero dr with KaiserBessel selects a
 rectangular window including both limits. Omit dr2 or set it to zero.
 
 For width-based windows the unit is angstroms. KaiserBessel also uses this
