@@ -1,0 +1,24 @@
+{
+  "release": "0.3.0",
+  "source_tag": "v0.3.0",
+  "source_commit": "9dad38840d944036c59207ba215927c47eb57736",
+  "origin": "Full windows from macOS development builds recorded before signing. The live fit predates the separate full and outer residual readouts and the energy readout.",
+  "images": [
+    {
+      "file": "desktop-progress.png",
+      "source": "doc/validation/2026-12-28-path-gradients/desktop-progress.png",
+      "workflow": "doc/validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å",
+      "width": 2880,
+      "height": 1864,
+      "sha256": "58aba8df7bc26ca328f8f6dcfdd97debec756a667d3f03799fe594a805eef099"
+    },
+    {
+      "file": "shell-angles.png",
+      "source": "doc/validation/2026-12-28-structures/shell-angles.png",
+      "workflow": "doc/validation/2026-12-28-structures/README.md#measured-copper-at-150-k",
+      "width": 2880,
+      "height": 1864,
+      "sha256": "cb957b6398cc44379db8a930b05bd1dc7778dd7ca7224e7dd155aca0246b93e4"
+    }
+  ]
+}

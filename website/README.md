@@ -81,12 +81,12 @@ WASM bindings. It is labeled as an unreleased preview. It supports numeric
 text/CSV, beamline, HDF5, Athena, Larix and XTUNES import through the shared
 Rust reader, explicit scan/detector/dataset roles and energy calibration,
 normalization, AUTOBK, forward Fourier transforms and CSV/JSON export.
-The [Worker](src/browser/analysis.worker.ts) uses the 0.2.18 reader's
+The [Worker](src/browser/analysis.worker.ts) uses the 0.3.0 reader's
 `preview()` for inspection and `diagnostics(scan)` for export warnings.
 
 `/app/scattering/` runs the published ReFEFF 0.6.0 WASI engine through its browser
 Worker. It accepts a FEFF input, displays calculated EXAFS and offers generated
-files and a provenance record for download. Native rexafs 0.2.18
+files and a provenance record for download. Native rexafs 0.3.0
 [pins ReFEFF 0.6.0](../Cargo.toml) independently of the
 [browser archive](src/data/refeff-release.json). Native rexafs 0.2.16 and
 [0.2.17](https://github.com/Ameyanagi/rexafs/blob/v0.2.17/Cargo.lock#L7177-L7178)
@@ -160,7 +160,7 @@ follow the vendor README and preserve the original notice bytes.
 - `src/content/docs/` owns the curated public manual. Every page requires
   `audience: user`; the collection schema rejects any other audience.
 - `doc/` retains source-checkout guides and historical records. Website guides
-  target stable 0.2.18. Source-checkout additions belong in Next. Desktop
+  target stable 0.3.0. Source-checkout additions belong in Next. Desktop
   screenshot captions preserve their actual build and capture provenance. Keep shared
   scientific explanations synchronized when the underlying method changes. Do not import `doc/` recursively.
 - The `python/` and `typescript/` directories under
@@ -190,7 +190,10 @@ follow the vendor README and preserve the original notice bytes.
   Extraction includes the Python declarations/native help, every TypeScript
   entry-point declaration, Wasm help and the Rust core's public documentation.
 - `public/` contains only selected public assets. Application screenshots are
-  full windows captured through native GUI interaction. The two indexed PNGs
+  full windows captured through native GUI interaction. The two original PNGs
+  in `screenshots/0.3.0/` show live fit progress and shell measurements.
+  Their [capture record](public/screenshots/0.3.0/capture.json) identifies
+  the development builds and source files. The two indexed PNGs
   in `screenshots/0.2.18/` show measured copper fits in packaged development
   builds. Their [source record](../doc/validation/2026-12-28-gradient/README.md#desktop-walkthrough)
   explains each calculation. `capture.json` identifies the source files and

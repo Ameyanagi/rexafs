@@ -4,12 +4,19 @@ description: "Keep analyses portable and install rexafs without a live connectio
 audience: user
 ---
 
-This guide describes **rexafs 0.2.18**.
+This guide describes **rexafs 0.3.0**.
 
 ## Saved projects and RMC fits
 
 Keep a copy of your project and its original desktop installer before
-upgrading. In 0.2.18 the desktop uses [ReFEFF 0.6.0](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/Cargo.toml#L71).
+upgrading. Version 0.3.0 reads gradient fits saved in 0.2.18 and keeps
+their single-scattering derivatives. For a new [gradient fit](/docs/desktop/rmc/#try-a-gradient-fit),
+the desktop uses single and double scattering to propose moves and
+refines the energy shift by default. Use **Save As** to keep a separate
+copy if you might need to return to 0.2.18. The older reader can reject
+the new fit report fields.
+
+The 0.3.0 desktop uses [ReFEFF 0.6.0](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/Cargo.toml#L71).
 You can inspect and export an older reverse Monte Carlo (RMC) fit in
 **Results**. To resume a run made with an older engine or use **Refine best…**,
 open it in the original desktop build.
@@ -17,7 +24,7 @@ open it in the original desktop build.
 To start again with 0.6.0, export the old result or save a separate project
 copy first. **Preview new fit** recalculates the original starting structure
 with the saved inputs. A successful preview replaces the active result and
-starts at zero attempts. See [opening an older checkpoint](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
+starts at zero attempts. See [opening an older checkpoint](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
 
 Since 0.2.17, [linked projects](/docs/desktop/projects/) can include embedded
 FEFF calculation files. Version 0.2.16 and earlier cannot open linked
@@ -58,7 +65,7 @@ the error does not establish that your version is current.
 
 ### Update and restart
 
-On Apple Silicon, if you have 0.2.10 or 0.2.11, install 0.2.18 manually once from
+On Apple Silicon, if you have 0.2.10 or 0.2.11, install 0.3.0 manually once from
 the [download page](/download/). The older signed updater loses its app-bundle
 layout and cannot start the replacement helper. Version 0.2.12 copies the complete
 signed helper bundle, and signed ZIP/DMG qualification checks its startup.
@@ -113,7 +120,7 @@ Python version. Replace 3.12 below with the destination version. Use pip in a
 temporary uv environment because uv has no `pip download` command:
 
 ```sh
-uv run --no-project --python 3.12 --with pip python -m pip download --only-binary=:all: rexafs==0.2.18 --dest wheelhouse
+uv run --no-project --python 3.12 --with pip python -m pip download --only-binary=:all: rexafs==0.3.0 --dest wheelhouse
 ```
 
 On the offline computer, create the project:
@@ -126,7 +133,7 @@ cd rexafs-analysis
 Copy `wheelhouse` into the project, then run:
 
 ```sh
-uv add --offline --no-index --find-links wheelhouse rexafs==0.2.18
+uv add --offline --no-index --find-links wheelhouse rexafs==0.3.0
 uv run --offline python -c "import rexafs; print(rexafs.__version__)"
 ```
 
@@ -136,14 +143,14 @@ version used for the download. See [uv's project
 workflow](https://docs.astral.sh/uv/guides/projects/).
 
 For TypeScript/JavaScript, install Bun on the destination first. Download the
-[0.2.18 package archive](https://registry.npmjs.org/rexafs/-/rexafs-0.2.18.tgz)
+[0.3.0 package archive](https://registry.npmjs.org/rexafs/-/rexafs-0.3.0.tgz)
 on the connected computer, copy it to your project on the offline computer, and run:
 
 ```sh
-bun add ./rexafs-0.2.18.tgz
+bun add ./rexafs-0.3.0.tgz
 ```
 
-The rexafs 0.2.18 archive includes its WebAssembly binaries and has no runtime
+The rexafs 0.3.0 archive includes its WebAssembly binaries and has no runtime
 package dependencies. Your application may have other dependencies that need to
 be prepared separately. Bun supports [installing local
 tarballs](https://bun.sh/docs/pm/cli/add). For Rust, use `cargo vendor` in your

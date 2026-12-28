@@ -4,7 +4,7 @@ description: "Browse scan frames and distinguish sampled overviews from complete
 audience: user
 ---
 
-This guide describes **rexafs 0.2.18**. The retained 0.2.11 screenshots were captured
+This guide describes **rexafs 0.3.0**. The retained 0.2.11 screenshots were captured
 through computer use from the signed macOS release, using two
 public Cu foil measurements. These are a small workflow example, **not a time series** or a
 controlled temperature experiment. See
@@ -50,7 +50,7 @@ Version 0.2.14 adds **Fit** beside the spectral views. Choose
 Processing can follow each spectrum or copy the current spectrum's settings.
 The comparison and frame controls remain available while fits run in the background.
 
-In 0.2.18, the progress bar counts completed frames, including unsuccessful
+In 0.3.0, the progress bar counts completed frames, including unsuccessful
 attempts. Once the run ends, **Next issue** jumps to the next missing, failed
 or unconverged fit and wraps to the first issue. The button shows the target
 frame number and disappears when no other issue remains. Inspect the selected
@@ -170,7 +170,7 @@ parameters.
 
 For LCF, mark at least two standards and review their processing settings, the
 LCF range and its constraints in the data tools; Series uses those settings.
-In 0.2.18, **Run LCF trend** loads every marked standard that is not already
+In 0.3.0, **Run LCF trend** loads every marked standard that is not already
 available. Sampling a comparison plot leaves the full set of standards in use.
 If a standard fails to load, rexafs fits no frames. Check the source and retry.
 When preparation is necessary, rexafs works on copies of the standards.
@@ -197,7 +197,7 @@ alone does not validate a model.
 ## Experimental Live acquisition
 
 Since 0.2.10, **Series → Live…** watches a selected folder and retains completed
-spectra and trends. In 0.2.18, the first setup suggests the selected scan's
+spectra and trends. In 0.3.0, the first setup suggests the selected scan's
 extension if it belongs to the proposed folder. Otherwise the initial filter
 is `*.qd`. Reopening setup keeps your edits. Preview the filename filter,
 detector mapping and frozen processing or saved recipe before starting.
@@ -240,12 +240,12 @@ Difference, Reference, Colors and Export accessible with the side panels open.
 Version 0.2.14 adds a compact monitor. Open it from the top-bar Live indicator;
 use Live options to dock it in the sidebar.
 
-In 0.2.18, leave **Follow latest** enabled to display incoming scans.
+In 0.3.0, leave **Follow latest** enabled to display incoming scans.
 Clear it to hold a scan while acquisition continues. **Held** shows the
 scan's position and counts newer arrivals. If the held item is a running
 average, **Average updated** indicates that a newer revision is available
 at the same position. Enable **Follow latest** to catch up.
-See the [monitor implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/app/shell/live/monitor.rs).
+See the [monitor implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/app/shell/live/monitor.rs).
 
 Acquisition continues when the monitor is hidden or another stage/application is
 active. Its Latest scan/Last 5 scans/Average selection is independent of the main analysis.
