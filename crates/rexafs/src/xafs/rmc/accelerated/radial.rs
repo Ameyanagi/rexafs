@@ -187,6 +187,10 @@ impl PreparedRefeffCalculator {
             remaining_bytes -= (intervals + 1) * row_bytes;
             plans.push((response, intervals));
         }
+        let work = self.monitor.gradient_work(GradientActivity::Radial {
+            samples: 0,
+            total: report.radial_samples,
+        });
         for (response, intervals) in plans {
             let Response {
                 context,
@@ -202,7 +206,10 @@ impl PreparedRefeffCalculator {
                         check_control(Some((&self.cancellation, deadline)))?;
                         let radius = lower + (upper - lower) * (i as f64 / intervals as f64);
                         let chi = context.sample_radial(element, radius, &prepared.grids[d])?;
-                        prepared.objectives[d].gradient_projection(&problem.datasets[d].exafs, &chi)
+                        let row = prepared.objectives[d]
+                            .gradient_projection(&problem.datasets[d].exafs, &chi)?;
+                        work.advance(1);
+                        Ok(row)
                     })
                     .collect::<Result<Vec<_>, RmcError>>()
             })?;

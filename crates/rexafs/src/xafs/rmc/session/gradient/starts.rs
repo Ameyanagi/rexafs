@@ -103,6 +103,9 @@ impl RmcSession {
         };
         let interrupted = |e: ::refeff::Interrupted| RmcError::Calculator(e.to_string());
         control.check().map_err(interrupted)?;
+        if let Some(observe) = &mut calculator.gradient_observer {
+            observe(&cp.initial);
+        }
         let mut report = GradientReport {
             settings: *settings,
             outcome: GradientOutcome::AlreadyFit,
@@ -153,7 +156,15 @@ impl RmcSession {
     ) -> Result<(EnsembleState, Vec<f64>), RmcError> {
         let settings = &self.checkpoint.settings;
         let mut rejected = Vec::new();
+        let total = self.prepared.absorbers.iter().flatten().map(Vec::len).sum();
         loop {
+            let _check = calculator
+                .monitor
+                .gradient_work(GradientActivity::FullCheck {
+                    sites: 0,
+                    total,
+                    retry: rejected.len(),
+                });
             let trial = evaluate_prepared_with(
                 problem,
                 settings,
@@ -163,6 +174,9 @@ impl RmcSession {
                 None,
                 &mut |requests| calculator.calculate_batch_until(requests, deadline),
             )?;
+            if let Some(observe) = &mut calculator.gradient_observer {
+                observe(&trial);
+            }
             if !backtrack || trial.evaluation.score < score || rejected.len() == MAX_BACKTRACKS {
                 return Ok((trial, rejected));
             }
@@ -471,6 +485,7 @@ impl RadialSearch {
                 anchor: &start,
                 target: &target,
             };
+            let trials = calculator.monitor.gradient_trials(CORRECTION_TRIALS);
             let fit = local.refine(
                 &reference,
                 &start,
@@ -481,7 +496,7 @@ impl RadialSearch {
                     step_size: self.step_size,
                     target_loss: None,
                 },
-                |_| {},
+                |fit| trials(fit.steps, fit.accepted_steps),
             )?;
             Ok::<_, ::refeff::exafs_gradient::GradientError>((fit, loss))
         });
@@ -579,16 +594,21 @@ impl RadialSearch {
                 .target_score
                 .map(|v| (v - cp.initial.penalty).max(0.)),
         };
-        let fit = local
-            .refine(reference, &start, movable, *bound, &options, |fit| {
-                progress(GradientProgress {
-                    steps: report.steps + fit.steps,
-                    accepted_steps: report.accepted_steps + fit.accepted_steps,
-                    positions: &fit.positions,
-                    proxy_loss: fit.loss,
-                });
-            })
-            .map_err(numerical)?;
+        let fit = {
+            let trials = calculator.monitor.gradient_trials(settings.max_steps);
+            local
+                .refine(reference, &start, movable, *bound, &options, |fit| {
+                    let update = GradientProgress {
+                        steps: report.steps + fit.steps,
+                        accepted_steps: report.accepted_steps + fit.accepted_steps,
+                        positions: &fit.positions,
+                        proxy_loss: fit.loss,
+                    };
+                    trials(update.steps, update.accepted_steps);
+                    progress(update);
+                })
+                .map_err(numerical)?
+        };
         report.steps += fit.steps;
         report.accepted_steps += fit.accepted_steps;
         report.proxy_loss = Some(fit.loss);

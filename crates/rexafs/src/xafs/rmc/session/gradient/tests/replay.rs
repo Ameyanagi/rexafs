@@ -114,7 +114,9 @@ fn all_paths_gradient_cancellation_during_probes_preserves_the_population(
     let before = serde_json::to_vec(&run.checkpoint())?;
     // Interrupt the first nonempty batch before the derivative is projected.
     calc.cancel_after_gradient_probe = true;
+    let monitor = calc.monitor();
     let error = run.step_with_gradient(&mut calc).unwrap_err();
+    assert_eq!(monitor.snapshot_with_gradient().1, None);
     assert!(calc.cancellation_token().is_cancelled());
     assert!(matches!(error, RmcError::Calculator(message) if message.contains("cancelled")));
     assert_eq!(serde_json::to_vec(&run.checkpoint())?, before);

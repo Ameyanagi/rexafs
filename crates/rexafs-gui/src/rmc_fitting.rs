@@ -607,12 +607,57 @@ pub struct CalculationProgress {
     pub elapsed_seconds: f64,
     pub gradient_starts: usize,
     pub gradient_passes: usize,
+    #[cfg(feature = "refeff-runner")]
+    pub gradient: Option<GradientActivity>,
     pub cache: CacheStats,
     pub budget: memory::CacheBudget,
     /// Recent capacity misses; normal cold preparation never triggers this.
     pub cache_warning: Option<String>,
 }
 type Telemetry = Arc<Mutex<Option<CalculationProgress>>>;
+
+/// One score per full evaluation and only the leading spectrum. The input
+/// occupies index zero. None of this provisional data is a checkpoint.
+#[derive(Clone, Default)]
+pub struct GradientTrace {
+    pub scores: Vec<f64>,
+    pub best: usize,
+    pub chi: Arc<[f64]>,
+}
+
+impl GradientTrace {
+    #[cfg(any(feature = "refeff-runner", test))]
+    fn record(&mut self, score: f64, chi: &[f64]) {
+        if self.scores.is_empty() || score < self.scores[self.best] {
+            self.best = self.scores.len();
+            self.chi = Arc::from(chi);
+        }
+        self.scores.push(score);
+    }
+
+    /// The saved report keeps just the selected start for an ensemble.
+    /// Use only before any subsequent Monte Carlo move can change the curve.
+    pub fn saved(report: &GradientReport, best: &EnsembleState) -> Self {
+        let mut scores = vec![report.score_before];
+        scores.extend_from_slice(&report.rejected_scores);
+        scores.extend(report.trial_score);
+        if let Some(refinement) = &report.refinement {
+            for pass in &refinement.passes {
+                scores.extend_from_slice(&pass.rejected_scores);
+                scores.extend(pass.trial_score);
+            }
+        }
+        Self {
+            best: scores
+                .iter()
+                .position(|&v| v == report.best_score())
+                .unwrap_or(0),
+            scores,
+            chi: Arc::from(best.evaluation.datasets[0].chi.as_slice()),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Progress {
     pub initial: Arc<EnsembleState>,
@@ -1032,8 +1077,16 @@ pub struct Control {
     interrupt: Interrupt,
     stopping: Arc<AtomicBool>,
     telemetry: Telemetry,
+    gradient: Arc<Mutex<GradientTrace>>,
 }
 impl Control {
+    pub fn gradient_trace(&self) -> GradientTrace {
+        self.gradient
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn calculation_progress(&self) -> Option<CalculationProgress> {
         self.telemetry.lock().ok().and_then(|p| p.clone())
     }
@@ -1430,6 +1483,8 @@ pub fn spawn(
     let worker_stopping = stopping.clone();
     let telemetry: Telemetry = Default::default();
     let worker_telemetry = telemetry.clone();
+    let gradient = Arc::new(Mutex::new(GradientTrace::default()));
+    let worker_gradient = gradient.clone();
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
             if resume.is_some()
@@ -1469,6 +1524,15 @@ pub fn spawn(
             }
             memory::validate_manual(request.cache_mib)?;
             let _monitor = monitor::MonitorGuard::start(&request, &calculator, worker_telemetry);
+            if matches!(action, Action::Gradient { .. }) {
+                calculator.set_gradient_observer(Some(Box::new(move |state| {
+                    let fit = &state.evaluation;
+                    worker_gradient
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .record(fit.score, &fit.datasets[0].chi);
+                })));
+            }
             drive(
                 request,
                 resume,
@@ -1490,6 +1554,7 @@ pub fn spawn(
             interrupt,
             stopping,
             telemetry,
+            gradient,
         },
         rx,
     )
@@ -1510,6 +1575,7 @@ pub fn spawn(
             interrupt: Default::default(),
             stopping: Default::default(),
             telemetry: Default::default(),
+            gradient: Default::default(),
         },
         rx,
     )
@@ -2473,6 +2539,24 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn gradient_trace_keeps_the_first_best_curve_across_ties_and_rejections() {
+        let mut trace = GradientTrace::default();
+        trace.record(3., &[1., 2.]);
+        trace.record(0.25, &[2., 4.]);
+        let earlier = trace.clone();
+        trace.record(0.25, &[8., 9.]);
+        trace.record(2., &[4., 3.]);
+        assert_eq!(trace.scores, [3., 0.25, 0.25, 2.]);
+        assert_eq!(trace.best, 1);
+        assert!(Arc::ptr_eq(&trace.chi, &earlier.chi));
+        assert_eq!(&*trace.chi, &[2., 4.]);
+        assert_eq!(earlier.scores.len(), 2);
+        trace.record(-0.5, &[7., 5.]);
+        assert_eq!(trace.best, 4);
+        assert_eq!(&*trace.chi, &[7., 5.]);
+    }
+
     #[cfg(feature = "refeff-runner")]
     fn gradient_request(paths: GradientPaths) -> Request {
         let mut request = request();
@@ -2499,7 +2583,7 @@ pub(crate) mod tests {
         starts: usize,
         passes: usize,
     ) -> Box<SavedRun> {
-        let (_control, events) = spawn(
+        let (control, events) = spawn(
             request,
             None,
             path.to_owned(),
@@ -2510,7 +2594,22 @@ pub(crate) mod tests {
             },
         );
         match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-            Event::Finished(saved) => saved,
+            Event::Finished(saved) => {
+                let trace = control.gradient_trace();
+                let report = saved.gradient_report().unwrap();
+                assert_eq!(trace.scores[0], report.score_before);
+                assert_eq!(trace.scores[trace.best], report.best_score());
+                assert_eq!(
+                    trace.chi.as_ref(),
+                    saved.progress.best.evaluation.datasets[0].chi
+                );
+                if starts == 1 {
+                    let restored = GradientTrace::saved(report, &saved.progress.best);
+                    assert_eq!(restored.scores, trace.scores);
+                    assert_eq!(restored.best, trace.best);
+                }
+                saved
+            }
             Event::Error(e) => panic!("{e}"),
             _ => panic!("Gradient fit must finish without entering RMC"),
         }

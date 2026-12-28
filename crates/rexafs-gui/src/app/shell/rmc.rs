@@ -1,4 +1,6 @@
 //! RMC mode in the existing Fitting workspace.
+#[path = "rmc/gradient_view.rs"]
+mod gradient_view;
 #[path = "rmc/shell_view.rs"]
 mod shell_view;
 #[path = "rmc/structural_view.rs"]
@@ -76,11 +78,16 @@ impl RunPhase {
         &self,
         sites: usize,
         calc: &engine::CalculationProgress,
-    ) -> (String, String, Option<f32>) {
+    ) -> (String, String, Option<f32>, Option<gradient_view::Stage>) {
         let mut title = self.label().to_owned();
-        let mut activity = calc.description.as_str();
+        let elapsed =
+            |activity: &str| format!("{activity} · {:.0} s elapsed", calc.elapsed_seconds);
         let mut fraction = None;
+        let mut stage = None;
         if sites > 0 && calc.cache.requests < sites as u64 {
+            if matches!(self, Self::Gradient { .. } | Self::Seeding { .. }) {
+                stage = Some(gradient_view::Stage::Input);
+            }
             fraction = Some(calc.cache.requests as f32 / sites as f32);
             title.push_str(&format!(
                 " · {} / {} sites calculated",
@@ -97,28 +104,32 @@ impl RunPhase {
                     // Keep the live calculator detail and hide the starts bar.
                     title = "Filling the initial population".into();
                 }
-                Self::Gradient { starts, passes } if checked == starts => {
-                    let done = calc.gradient_passes;
-                    if done < passes {
-                        title.push_str(&format!(" · {done} / {passes} refinement passes"));
-                        fraction = Some(done as f32 / passes as f32);
-                        activity = "Refining the best start";
-                    }
-                }
-                Self::Gradient { starts, .. } | Self::Seeding { starts } => {
-                    if starts > 1 {
-                        title.push_str(&format!(" · {checked} / {starts} starts checked"));
-                        fraction = Some(checked as f32 / starts as f32);
-                        activity = "Checking the full objective";
-                    } else {
-                        activity = "Fitting and checking the starting structure";
-                    }
+                Self::Gradient { starts, .. } | Self::Seeding { starts }
+                    if starts > 1 && checked < starts =>
+                {
+                    title.push_str(&format!(" · Start {} of {starts}", checked + 1));
                 }
                 _ => {}
             }
+            #[cfg(feature = "refeff-runner")]
+            if matches!(self, Self::Gradient { .. } | Self::Seeding { .. })
+                && let Some((step, detail, progress)) =
+                    calc.gradient.and_then(gradient_view::activity)
+            {
+                // An early stop can leave unused passes while the result is saved.
+                if let Self::Gradient { starts, passes } = *self
+                    && checked == starts
+                    && calc.gradient_passes < passes
+                {
+                    title.push_str(&format!(
+                        " · Refinement pass {} of {passes}",
+                        calc.gradient_passes + 1
+                    ));
+                }
+                return (title, elapsed(&detail), progress, Some(step));
+            }
         }
-        let detail = format!("{activity} · {:.0} s elapsed", calc.elapsed_seconds);
-        (title, detail, fraction)
+        (title, elapsed(&calc.description), fraction, stage)
     }
 }
 
@@ -190,6 +201,7 @@ pub(crate) struct RmcState {
     fields: Vec<Entity<NumericField>>,
     texts: Vec<Entity<TextInput>>,
     plots: Vec<Entity<RuvizPlot>>,
+    gradient_view: Option<gradient_view::View>,
     plotted_best: Option<(u64, bool)>,
     range_residual: Option<engine::range_residual::Comparison>,
     movement_warning: Option<String>,
@@ -306,6 +318,7 @@ impl RmcState {
         self.full_history = false;
         self.scene = None;
         self.plots.clear();
+        self.gradient_view = None;
         self.plotted_best = None;
         self.range_residual = None;
         self.movement_warning = None;
@@ -515,6 +528,7 @@ impl StudioApp {
         .to_owned();
         let mut detail = String::new();
         let mut fraction = None;
+        let mut stage = None;
         if let Some(p) = self.rmc.live.as_ref().filter(|_| !preparing) {
             let progress = (p.completed as f64 / p.limit.max(1) as f64).clamp(0., 1.);
             fraction = Some(progress as f32);
@@ -555,7 +569,12 @@ impl StudioApp {
                 }
             }
         } else if let Some(calc) = &calculation {
-            (title, detail, fraction) = phase.preparation_progress(request.absorbers().len(), calc);
+            (title, detail, fraction, stage) =
+                phase.preparation_progress(request.absorbers().len(), calc);
+        } else if matches!(phase, RunPhase::Gradient { .. }) {
+            stage = Some(gradient_view::Stage::Input);
+            detail = "Preparing the initial spectrum · 0 s elapsed".into();
+            fraction = Some(0.);
         }
         let title = format!("{} · {title}", request.mode().label());
         if let Some(calc) = &calculation
@@ -597,6 +616,7 @@ impl StudioApp {
                 .flex_col()
                 .gap_1()
                 .child(title)
+                .when_some(stage, |d, current| d.child(current.strip(&t)))
                 .when(!detail.is_empty(), |d| d.child(hint(&t, detail))),
             );
         if paused {
@@ -858,6 +878,7 @@ impl StudioApp {
         self.rmc.phase = phase;
         self.stage_view.fit_step = FitStep::Results;
         self.focus_after_rmc_action(window, cx);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -2472,6 +2493,7 @@ impl StudioApp {
         }
     }
     pub(crate) fn restore_rmc_plots(&mut self, cx: &mut Context<Self>) {
+        self.rmc.gradient_view = None;
         self.rmc.structural_key = None;
         self.rmc.structural_source = None;
         self.rmc.plotted_best = None;
@@ -2539,6 +2561,9 @@ impl StudioApp {
     }
     fn rmc_results(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
+        if matches!(self.rmc.phase, RunPhase::Gradient { .. }) {
+            return self.rmc_gradient_view(cx);
+        }
         let saved = self
             .rmc
             .project
@@ -2549,6 +2574,11 @@ impl StudioApp {
             .and_then(engine::SavedRun::incompatible_refeff)
             .map(str::to_owned);
         let showing_saved = saved.is_some();
+        let show_gradient_history = saved.is_some_and(|run| {
+            run.progress.completed == 0
+                && run.request.evolution.is_none()
+                && run.gradient_report().is_some()
+        });
         let can_calculate = cfg!(feature = "refeff-runner");
         let can_resume = showing_saved && can_calculate && other_version.is_none();
         if showing_saved && can_calculate {
@@ -2565,14 +2595,6 @@ impl StudioApp {
                 RunPhase::Stopping => (
                     "Cancelling preparation…",
                     "Waiting for the active calculation to stop.",
-                ),
-                RunPhase::Gradient { passes: 0, .. } => (
-                    "Running gradient fit",
-                    "Trying bounded proposals. Only a better full ReFEFF score changes the structure. RMC waits for you to start it.",
-                ),
-                RunPhase::Gradient { .. } => (
-                    "Running gradient fit with refinement",
-                    "Checking the starts, then refining the best improvement until the full score stops decreasing or a limit is reached. RMC waits for you to start it.",
                 ),
                 RunPhase::Seeding { .. } => (
                     "Preparing the initial population",
@@ -2656,6 +2678,7 @@ impl StudioApp {
             .py_2();
         for (i, label) in [
             (0, "Fit plots"),
+            (7, "Gradient progress"),
             (1, "Structure"),
             (6, "Shell and angles"),
             (5, "Structural evolution"),
@@ -2665,6 +2688,7 @@ impl StudioApp {
         ] {
             if i != self.rmc.plot_tab
                 && ((i == 2 && p.completed == 0)
+                    || (i == 7 && !show_gradient_history)
                     || (i == 4 && !self.rmc.refining && self.rmc.project.refinement.is_none())
                     || (i == 5 && p.structural.is_none() && p.structural_error.is_none()))
             {
@@ -2774,6 +2798,9 @@ impl StudioApp {
                         .text_color(t.warn),
                 );
             }
+        }
+        if self.rmc.plot_tab == 7 {
+            return out.child(self.rmc_gradient_view(cx));
         }
         if self.rmc.plot_tab == 6 {
             return out.child(self.rmc_shell_view(cx));
@@ -4513,6 +4540,8 @@ mod tests {
             elapsed_seconds: 7.,
             gradient_starts: 0,
             gradient_passes: 0,
+            #[cfg(feature = "refeff-runner")]
+            gradient: None,
             cache: engine::CacheStats {
                 requests: 1,
                 ..Default::default()
@@ -4524,26 +4553,63 @@ mod tests {
             starts: 1,
             passes: 4,
         };
-        assert_eq!(single.preparation_progress(2, &calc).2, Some(0.5));
+        let (_, _, fraction, stage) = single.preparation_progress(2, &calc);
+        assert_eq!(fraction, Some(0.5));
+        assert_eq!(stage, Some(gradient_view::Stage::Input));
         calc.cache.requests = 2;
-        let (_, detail, fraction) = single.preparation_progress(2, &calc);
-        assert!(detail.contains("Fitting and checking"));
+        let (_, detail, fraction, _) = single.preparation_progress(2, &calc);
+        assert!(detail.contains("Preparing results"));
         assert_eq!(fraction, None);
         calc.gradient_starts = 1;
         calc.gradient_passes = 3;
-        let (title, _, fraction) = single.preparation_progress(2, &calc);
-        assert!(title.contains("3 / 4 refinement passes"));
-        assert_eq!(fraction, Some(0.75));
+        let (title, _, fraction, _) = single.preparation_progress(2, &calc);
+        assert!(!title.contains("Refinement pass"));
+        assert_eq!(fraction, None);
 
+        #[cfg(feature = "refeff-runner")]
+        {
+            use gradient_view::Stage;
+            use rexafs::rmc::GradientActivity;
+            calc.gradient = Some(GradientActivity::Derivatives {
+                scanned: 2,
+                sites: 2,
+                calculations: 1024,
+            });
+            let (title, detail, fraction, stage) = single.preparation_progress(2, &calc);
+            assert!(title.contains("Refinement pass 4 of 4"));
+            assert_eq!(stage, Some(Stage::Derivatives));
+            assert!(detail.contains("1,024 path derivatives"));
+            assert!(detail.contains("2 / 2 sites scanned"));
+            assert_eq!(fraction, None);
+            calc.gradient = Some(GradientActivity::Trials {
+                tried: 32,
+                limit: 64,
+                improved: 7,
+            });
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc);
+            assert_eq!(stage, Some(Stage::Moves));
+            assert!(detail.contains("32 / 64 trials"));
+            assert_eq!(fraction, Some(0.5));
+            calc.gradient = Some(GradientActivity::FullCheck {
+                sites: 1,
+                total: 2,
+                retry: 1,
+            });
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc);
+            assert_eq!(stage, Some(Stage::Check));
+            assert!(detail.contains("retry 1"));
+            assert!(detail.contains("1 / 2 sites calculated"));
+            assert_eq!(fraction, Some(0.5));
+            calc.gradient = None;
+        }
         let seeding = RunPhase::Seeding { starts: 8 };
         calc.gradient_passes = 0;
         calc.gradient_starts = 6;
-        let (title, _, fraction) = seeding.preparation_progress(2, &calc);
-        assert!(title.contains("6 / 8 starts checked"));
-        assert_eq!(fraction, Some(0.75));
+        let (title, _, _, _) = seeding.preparation_progress(2, &calc);
+        assert!(title.contains("Start 7 of 8"));
         calc.gradient_starts = 8;
         calc.description = "Calculating scattering".into();
-        let (title, detail, fraction) = seeding.preparation_progress(2, &calc);
+        let (title, detail, fraction, _) = seeding.preparation_progress(2, &calc);
         assert_eq!(title, "Filling the initial population");
         assert_eq!(detail, "Calculating scattering · 7 s elapsed");
         assert_eq!(fraction, None);

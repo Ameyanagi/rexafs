@@ -510,10 +510,26 @@ fn refined_gradient_rejects_a_better_spectrum_with_a_worse_full_score() -> Resul
         strength: 1e6,
     });
     let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    calc.set_gradient_observer(Some(Box::new(move |state| {
+        tx.send((
+            state.evaluation.score,
+            state.evaluation.datasets[0].chi.clone(),
+        ))
+        .unwrap();
+    })));
     let report = session.initialize_refined_gradient(&gradient, &mut calc, 1, None, 4)?;
+    calc.set_gradient_observer(None);
     let passes = &report.refinement.as_ref().unwrap().passes;
     assert_eq!(passes.len(), 1);
     assert!(passes[0].trial_score.unwrap() > passes[0].score_before);
+    let checked: Vec<_> = rx.try_iter().collect();
+    assert_eq!(checked.len(), 3);
+    assert_eq!(checked[0].0, report.score_before);
+    assert_eq!(checked[0].1, session.initial().evaluation.datasets[0].chi);
+    assert_eq!(checked[1].0, report.best_score());
+    assert_eq!(checked[1].1, session.best().evaluation.datasets[0].chi);
+    assert_eq!(Some(checked[2].0), passes[0].trial_score);
     assert_eq!(report.trial_score, Some(report.best_score()));
     assert_eq!(session.current().structures, quick.best().structures);
     assert_eq!(session.best().evaluation.score, report.best_score());
@@ -925,9 +941,18 @@ fn independent_starts_share_tables_and_replay_the_single_fit(
     let before = session.checkpoint();
     let seed = settings.moves.seed;
     let options = GradientSettings::default();
+    let monitor = calc.monitor();
     let mut search = session.prepare_gradient(&options, &mut calc)?;
     let mut trace = Vec::new();
     let first = search.fit_with_progress(seed, |p| {
+        assert_eq!(
+            monitor.snapshot_with_gradient().1,
+            Some(GradientActivity::Trials {
+                tried: p.steps,
+                improved: p.accepted_steps,
+                limit: options.max_steps
+            })
+        );
         trace.push((
             p.steps,
             p.accepted_steps,
@@ -984,6 +1009,7 @@ fn deadline_and_cancellation_apply_to_cached_spectra_and_reused_searches() -> Re
     ));
     assert_eq!(calc.calculate_batch(&[request])?.len(), 1);
     let token = calc.cancellation_token();
+    let monitor = calc.monitor();
     let mut prepared = session.prepare_gradient(&GradientSettings::default(), &mut calc)?;
     assert!(matches!(
         prepared.fit_until(42, now, |_| panic!("past deadline")),
@@ -994,6 +1020,7 @@ fn deadline_and_cancellation_apply_to_cached_spectra_and_reused_searches() -> Re
         Err(RmcError::Calculator(_))
     ));
     assert!(token.is_cancelled());
+    assert_eq!(monitor.snapshot_with_gradient().1, None);
     assert!(prepared.fit(43).is_err());
     assert_eq!(session.best(), &initial);
     assert_eq!(session.completed(), 0);
@@ -1377,6 +1404,12 @@ fn all_paths_gradient_can_recover_a_rejected_step_without_changing_the_reference
     let before = session.initial().evaluation.score;
     let mut proposed = problem.structures.clone();
     proposed[0].configuration.atoms[2].position[1] += 0.008;
+    let monitor = calc.monitor();
+    let progress = monitor.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    calc.set_gradient_observer(Some(Box::new(move |_| {
+        tx.send(progress.snapshot_with_gradient().1).unwrap();
+    })));
     let mut check = |backtrack| {
         session.check_gradient_trial(
             &problem,
@@ -1391,6 +1424,15 @@ fn all_paths_gradient_can_recover_a_rejected_step_without_changing_the_reference
     assert!(retries.is_empty() && full.evaluation.score > before);
     let (short, rejected) = check(true)?;
     assert_eq!(rejected.len(), 2);
+    let expected = [0, 0, 1, 2].map(|retry| {
+        Some(GradientActivity::FullCheck {
+            sites: 1,
+            total: 1,
+            retry,
+        })
+    });
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), expected);
+    assert_eq!(monitor.snapshot_with_gradient().1, None);
     assert_eq!(rejected[0], full.evaluation.score);
     assert!(rejected[1] > before && short.evaluation.score < before);
     let shift = short.structures[0].configuration.atoms[2].position[1]

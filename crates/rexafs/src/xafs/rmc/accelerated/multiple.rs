@@ -107,7 +107,9 @@ impl MultiplePlan {
             let mut raw = BTreeMap::<usize, [Vec<f64>; 3]>::new();
             let mut jobs = Vec::<Probe<'_>>::new();
             let mut lookup = HashMap::new();
-            let flush = |jobs: &mut Vec<Probe<'_>>, raw: &mut BTreeMap<usize, [Vec<f64>; 3]>| {
+            let flush = |jobs: &mut Vec<Probe<'_>>,
+                         raw: &mut BTreeMap<usize, [Vec<f64>; 3]>,
+                         work: &prepared_monitor::GradientWork| {
                 // Group repeated geometries across absorbers before probing.
                 // Keep only one batch of spectra live at any time.
                 for group in jobs.chunks(batch) {
@@ -122,6 +124,7 @@ impl MultiplePlan {
                             })
                             .collect::<Result<Vec<_>, RmcError>>()
                     })?;
+                    work.advance(group.len());
                     #[cfg(test)]
                     if calculator.cancel_after_gradient_probe && !curves.is_empty() {
                         control.cancellation.cancel();
@@ -150,6 +153,12 @@ impl MultiplePlan {
 
             let sites: Vec<_> = self.sites.iter().filter(|s| s.dataset == d).collect();
             let selected = if self.mode == GradientPaths::Important {
+                let work = calculator
+                    .monitor
+                    .gradient_work(GradientActivity::Screening {
+                        sites: 0,
+                        total: sites.len(),
+                    });
                 let weights: Vec<_> = data
                     .exafs
                     .k
@@ -166,21 +175,31 @@ impl MultiplePlan {
                         .par_iter()
                         .map(|site| {
                             check()?;
-                            ::refeff::core::execution::with_control(control.clone(), || {
-                                site.important_paths(
-                                    calculator,
-                                    &structures[site.structure].configuration,
-                                    movable,
-                                    &weights,
-                                    &index,
-                                )
-                            })
+                            let selected =
+                                ::refeff::core::execution::with_control(control.clone(), || {
+                                    site.important_paths(
+                                        calculator,
+                                        &structures[site.structure].configuration,
+                                        movable,
+                                        &weights,
+                                        &index,
+                                    )
+                                })?;
+                            work.advance(1);
+                            Ok(selected)
                         })
                         .collect::<Result<Vec<_>, RmcError>>()
                 })?)
             } else {
                 None
             };
+            let work = calculator
+                .monitor
+                .gradient_work(GradientActivity::Derivatives {
+                    scanned: 0,
+                    sites: sites.len(),
+                    calculations: 0,
+                });
             let mut visits = 0;
             for (site_index, site) in sites.into_iter().enumerate() {
                 check()?;
@@ -291,14 +310,15 @@ impl MultiplePlan {
                         // Bound geometry keys and atom mappings separately
                         // from the response buffers above.
                         if jobs.len() >= 16_384 || visits >= 65_536 {
-                            flush(&mut jobs, &mut raw)?;
+                            flush(&mut jobs, &mut raw, &work)?;
                             lookup.clear();
                             visits = 0;
                         }
                     }
                 }
+                work.site_scanned();
             }
-            flush(&mut jobs, &mut raw)?;
+            flush(&mut jobs, &mut raw, &work)?;
             for (atom, mut axes) in raw {
                 check()?;
                 for values in &mut axes {

@@ -352,6 +352,10 @@ struct Work {
     identical_geometry: bool,
 }
 
+/// A short callback on the calculation thread for each full gradient check.
+/// See [`PreparedRefeffCalculator::set_gradient_observer`].
+pub type GradientObserver = Box<dyn FnMut(&EnsembleState) + Send + Sync>;
+
 /// ReFEFF calculator with immutable prepared contexts, stable path identities,
 /// local updates and bounded parallel batches. Unlike FEFF's screened path search,
 /// this explicitly sums all directed walks within its radius/order, including
@@ -382,7 +386,8 @@ pub struct PreparedRefeffCalculator {
     pub(super) cancel_after_gradient_pass: bool,
     #[cfg(test)]
     pub(super) cancel_after_gradient_probe: bool,
-    monitor: PreparedRefeffMonitor,
+    pub(super) monitor: PreparedRefeffMonitor,
+    pub(super) gradient_observer: Option<GradientObserver>,
 }
 impl PreparedRefeffCalculator {
     /// Validate/copy settings and fixed mixture references. Electronic setup is
@@ -477,6 +482,7 @@ impl PreparedRefeffCalculator {
             .map_err(|e| RmcError::Calculator(e.to_string()))?;
         let calculator = Self {
             monitor: PreparedRefeffMonitor::new(settings.cache_bytes),
+            gradient_observer: None,
             options,
             references,
             settings,
@@ -791,6 +797,20 @@ impl PreparedRefeffCalculator {
         self.monitor.publish(self.stats());
         self.monitor.clone()
     }
+
+    /// Unreleased. Observe the initial state when preparing a gradient fit and
+    /// every subsequent full trial, including rejected and shortened steps.
+    /// The score includes structural penalties. Local approximate steps and
+    /// ordinary Monte Carlo moves do not trigger the callback.
+    ///
+    /// The borrowed state is provisional until initialization succeeds. Copy
+    /// only the values needed for display, such as the score and fitted χ(k).
+    /// The callback runs synchronously and counts toward the fit timeout.
+    /// Pass `None` to remove it. The default is off. Checkpoints do not store it.
+    pub fn set_gradient_observer(&mut self, observer: Option<GradientObserver>) {
+        self.gradient_observer = observer;
+    }
+
     pub(super) fn finished_gradient_start(&mut self) {
         self.stats.gradient_starts += 1;
         self.monitor.publish(self.stats());
