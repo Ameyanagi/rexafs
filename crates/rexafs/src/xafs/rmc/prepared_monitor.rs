@@ -37,42 +37,64 @@ pub struct PreparedProgress {
 }
 
 /// Unreleased. Work in the current part of a coordinate fit. Counters restart
-/// for each operation. They measure work done, not time remaining. Only a full
-/// check can change the retained objective. See
+/// for each operation and measure work completed. Only a full check can
+/// change the retained objective. See
 /// [`PreparedRefeffMonitor::snapshot_with_gradient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GradientActivity {
-    /// Completed radial samples across all single-scattering tables.
-    Radial { samples: usize, total: usize },
-    /// Absorbers ranked for importance screening in the current dataset.
-    Screening { sites: usize, total: usize },
-    /// Absorbers scanned in this dataset and geometry derivatives evaluated.
-    /// Repeated paths can share one calculation. The final number of
-    /// calculations is unknown, even when all sites have been scanned.
-    Derivatives {
-        scanned: usize,
+    /// Build the single-scattering tables at a series of pair distances.
+    Radial {
+        /// Number of distance samples calculated across all tables so far.
+        samples: usize,
+        /// Number of distance samples planned across all tables, including endpoints.
+        total: usize,
+    },
+    /// Rank multiple-scattering paths by importance for each absorber.
+    Screening {
+        /// Number of absorber sites whose paths have been ranked.
         sites: usize,
+        /// Number of absorber sites to screen in the current dataset.
+        total: usize,
+    },
+    /// Scan path catalogues and calculate derivatives in batches. The last
+    /// batch can finish after all absorber sites have been scanned.
+    Derivatives {
+        /// Number of absorber sites whose path catalogues have been scanned.
+        scanned: usize,
+        /// Number of absorber sites in the current dataset.
+        sites: usize,
+        /// Number of path derivative calculations completed. Paths with the
+        /// same geometry can share a calculation, so the total is unknown.
         calculations: usize,
     },
-    /// Local trials, including the initial perturbation when present.
-    /// `improved` counts decreases in the approximate spectral loss.
-    /// The search can stop before `limit`.
+    /// Try coordinate changes using the approximate spectral loss.
     Trials {
+        /// Number of trials so far, including any initial perturbation.
         tried: usize,
+        /// Maximum trials for this start or structure pass. The search can stop early.
         limit: usize,
+        /// Number of trials that reduced the approximate loss before the full check.
         improved: usize,
     },
-    /// Local energy search at a fully checked geometry. The first `total`
-    /// site spectra cover the candidate shifts together. This count starts
-    /// at `total` if the full geometry batch already supplied the scan.
-    /// A changed shift adds `total` verification spectra on its own grid.
-    Energy { sites: usize, total: usize },
-    /// Absorber spectra assembled for this trial across all datasets and
-    /// structures. A shorter retry starts a new count. The first try is 0.
-    FullCheck {
+    /// Search nearby energy shifts at a fully checked geometry.
+    Energy {
+        /// Number of absorber spectra completed across the scan and verification.
+        /// This starts at `total` if the geometry check already supplied the scan.
         sites: usize,
+        /// Number of spectra in one sweep across all datasets and structures.
+        /// Verifying a changed shift takes a second sweep, so `sites` can reach
+        /// twice this value.
         total: usize,
+    },
+    /// Evaluate the full scattering model for a proposed structure.
+    FullCheck {
+        /// Number of absorber spectra assembled for the current trial.
+        sites: usize,
+        /// Number of absorber spectra required across all datasets and structures.
+        total: usize,
+        /// Zero for the original trial. Each shorter retry increments this
+        /// number and restarts the count of completed spectra.
         retry: usize,
     },
 }
