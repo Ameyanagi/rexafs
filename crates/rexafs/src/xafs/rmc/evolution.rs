@@ -19,7 +19,9 @@ pub struct EvolutionSettings {
     pub elite: usize,
     /// Independent draws per tournament, sampled with replacement; default 3.
     pub tournament: usize,
-    /// Probability of displacing each movable atom during mutation; default 0.25.
+    /// Probability of proposing a displacement for each movable atom, default
+    /// 0.25. Since 0.2.18 an out-of-bounds mutation retains that atom's inherited
+    /// position. Pair, bond and other hard constraints still apply to the child.
     pub mutation_probability: f64,
     /// Maximum constrained attempts to produce each child; default 16.
     /// Exhaustion retains its selected parent, so population size stays fixed.
@@ -117,12 +119,67 @@ pub struct EvolutionCheckpoint {
     adaptation: StepAdaptationState,
     #[serde(default)]
     revisions: Vec<CalculatorRevision>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gradient: Option<GradientReport>,
 }
 
 /// Unreleased. These read-only accessors inspect saved data without copying
 /// the population or running calculations. Use [`EvolutionSession::resume`] to
 /// validate the population and its scores before continuing a run.
 impl EvolutionCheckpoint {
+    /// Inspect the optional generation-zero gradient starts, including their
+    /// full scores and which seed produced the best checked improvement.
+    pub fn gradient_report(&self) -> Option<&GradientReport> {
+        self.gradient.as_ref()
+    }
+
+    /// Check the recorded starts against the input, the seed range and the
+    /// retained elite. Use [`EvolutionSession::resume`] to verify every saved
+    /// spectrum against its calculator before resuming.
+    pub fn validate_gradient_report(&self) -> Result<(), RmcError> {
+        if let Some(report) = &self.gradient {
+            report.validate_inputs(&self.problem, &self.session)?;
+            let batch = report
+                .ensemble
+                .as_deref()
+                .ok_or_else(|| RmcError::Invalid("missing evolutionary gradient starts".into()))?;
+            require(
+                self.version == 2 && !self.population.is_empty(),
+                "invalid evolutionary gradient checkpoint",
+            )?;
+            if self.revisions.is_empty() {
+                if self.completed == 0 {
+                    // Match every retained score, including ties. Random
+                    // mutations may have scored better than the gradient fits.
+                    let mut scores: Vec<_> =
+                        batch.statistics.fits.iter().map(|f| f.score).collect();
+                    scores.sort_by(f64::total_cmp);
+                    if scores.len() < self.settings.population {
+                        scores.push(report.score_before);
+                    }
+                    let mut members = self.population.iter();
+                    require(
+                        scores
+                            .iter()
+                            .take(self.settings.population)
+                            .all(|&score| members.any(|member| member.evaluation.score == score)),
+                        "gradient scores differ from the starting population",
+                    )?;
+                } else {
+                    let best_start = report
+                        .trial_score
+                        .unwrap_or(report.score_before)
+                        .min(report.score_before);
+                    require(
+                        self.population[0].evaluation.score <= best_start,
+                        "the retained elite is worse than the best gradient start",
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Borrow the identity of the calculator that scored the saved population.
     pub fn calculator_identity(&self) -> &str {
         &self.calculator
@@ -278,14 +335,76 @@ impl EvolutionSession {
             None,
             calculator,
         )?;
+        Self::populate(
+            problem,
+            session,
+            settings,
+            prepared,
+            vec![initial],
+            calculator,
+        )
+    }
+
+    /// Seed a genetic or hybrid search with checked gradient fits in reXAFS 0.2.18.
+    ///
+    /// Use a fresh [`RmcSession`] and its original prepared calculator with a
+    /// single unpolarized dataset, one structure and fixed ΔE₀. Begin with
+    /// eight starts and a positive [`GradientSettings::jitter`] (0.015 Å per
+    /// coordinate on the desktop). Set `shell` to `None` to omit optional
+    /// distance statistics or pass the two shell limits in Å.
+    ///
+    /// Consecutive seeds begin at the session seed. All starts share radial
+    /// tables and use the original displacement reference. Only improvements
+    /// checked with every configured path and penalty enter the population.
+    /// Keep the best up to its capacity, then fill any space with the input
+    /// and ordinary mutations of it. Gradient trials consume no generations
+    /// or local RMC moves. The returned session owns its data. Invalid inputs,
+    /// cancellation or calculator errors leave the baseline unchanged.
+    /// See [the guide](https://github.com/Ameyanagi/rexafs/blob/dev/doc/rmc-gradient.md).
+    #[cfg(feature = "refeff-runner")]
+    pub fn new_with_gradient(
+        baseline: &RmcSession,
+        settings: &EvolutionSettings,
+        gradient: &GradientSettings,
+        count: usize,
+        shell: Option<[f64; 2]>,
+        calculator: &mut PreparedRefeffCalculator,
+    ) -> Result<Self, RmcError> {
+        validate(settings)?;
+        let (problem, session, _, _) = baseline.audit_context();
+        let (report, mut seeds) =
+            baseline.gradient_starts(gradient, calculator, count, shell, settings.population)?;
+        if seeds.len() < settings.population {
+            seeds.push(baseline.initial().clone());
+        }
+        let mut result = Self::populate(
+            problem.clone(),
+            session,
+            settings,
+            prepare(problem, session)?,
+            seeds,
+            calculator,
+        )?;
+        result.checkpoint.gradient = Some(report);
+        Ok(result)
+    }
+
+    fn populate<C: ExafsCalculator + ?Sized>(
+        problem: EnsembleProblem,
+        session: &SessionSettings,
+        settings: &EvolutionSettings,
+        prepared: PreparedEnsemble,
+        mut population: Vec<EnsembleState>,
+        calculator: &mut C,
+    ) -> Result<Self, RmcError> {
         let mut result = Self {
             checkpoint: EvolutionCheckpoint {
-                version: 1,
+                version: 2,
                 calculator: calculator.identity(),
                 problem,
                 session: session.clone(),
                 settings: settings.clone(),
-                population: vec![initial; settings.population],
+                population: Vec::new(),
                 rng: ChaCha8Rng::seed_from_u64(session.moves.seed),
                 completed: 0,
                 stagnation: 0,
@@ -293,30 +412,30 @@ impl EvolutionSession {
                 local_completed: 0,
                 adaptation: StepAdaptationState::default(),
                 revisions: Vec::new(),
+                gradient: None,
             },
             prepared,
         };
         let mut rng = result.checkpoint.rng.clone();
-        let mut population = result.checkpoint.population.clone();
-        let proposals = (1..settings.population)
+        // When any slots are unfilled, the last member is the input.
+        let initial = population.last().expect("at least one initial member");
+        let proposals = (population.len()..settings.population)
             .map(|_| {
                 result
-                    .propose_child(
-                        &result.checkpoint.population[0],
-                        &result.checkpoint.population[0],
-                        settings.hypermutation_factor,
-                        &mut rng,
-                    )
+                    .propose_child(initial, initial, settings.hypermutation_factor, &mut rng)
                     .map(|(structures, _)| structures)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut evaluated = result
             .evaluate_children(&proposals, calculator)?
             .into_iter();
-        for (individual, proposal) in population.iter_mut().skip(1).zip(proposals) {
-            if proposal.is_some() {
-                *individual = evaluated.next().expect("evaluated proposal");
-            }
+        let input = population.len() - 1;
+        for proposal in proposals {
+            population.push(if proposal.is_some() {
+                evaluated.next().expect("evaluated proposal")
+            } else {
+                population[input].clone()
+            });
         }
         population.sort_by(|a, b| a.evaluation.score.total_cmp(&b.evaluation.score));
         result.checkpoint.population = population;
@@ -333,23 +452,36 @@ impl EvolutionSession {
         let cp = &self.checkpoint;
         for _ in 0..cp.settings.attempts_per_child {
             let mut structures = a.structures.clone();
+            let mut rejected_position = false;
             for &(s, atom) in &self.prepared.movable {
+                let child = &mut structures[s].configuration.atoms[atom];
                 if rng.random::<bool>() {
-                    structures[s].configuration.atoms[atom].position =
-                        b.structures[s].configuration.atoms[atom].position;
+                    child.position = b.structures[s].configuration.atoms[atom].position;
                 }
                 if rng.random::<f64>() < cp.settings.mutation_probability {
-                    for x in &mut structures[s].configuration.atoms[atom].position {
-                        let step = cp
-                            .session
-                            .proposals
-                            .elements
-                            .iter()
-                            .find(|p| {
-                                p.element == a.structures[s].configuration.atoms[atom].atomic_number
-                            })
-                            .map_or(cp.session.moves.step_size, |p| p.step_size);
+                    let inherited = child.position;
+                    let step = cp
+                        .session
+                        .proposals
+                        .elements
+                        .iter()
+                        .find(|p| p.element == child.atomic_number)
+                        .map_or(cp.session.moves.step_size, |p| p.step_size);
+                    for x in &mut child.position {
                         *x += step * scale * (2. * rng.random::<f64>() - 1.);
+                    }
+                    // Rejecting the entire crossover for a single out-of-range
+                    // atom makes large populations of identical parents likely.
+                    // Version 1 checkpoints keep the original proposal stream.
+                    if cp.version >= 2
+                        && !cp.session.constraints.allowed_position(
+                            child,
+                            &cp.problem.structures[s].configuration.atoms[atom],
+                            &cp.session.moves,
+                        )
+                    {
+                        child.position = inherited;
+                        rejected_position = true;
                     }
                 }
             }
@@ -380,6 +512,9 @@ impl EvolutionSession {
                 continue;
             }
             if structures == a.structures {
+                if rejected_position {
+                    continue;
+                }
                 return Ok((None, false));
             }
             return Ok((Some(structures), false));
@@ -661,10 +796,11 @@ impl EvolutionSession {
             "ΔE₀ refinement currently requires RmcSession",
         )?;
         require(
-            checkpoint.version == 1 && checkpoint.calculator == calculator.identity(),
+            matches!(checkpoint.version, 1 | 2) && checkpoint.calculator == calculator.identity(),
             "evolution checkpoint version or calculator differs",
         )?;
         validate(&checkpoint.settings)?;
+        checkpoint.validate_gradient_report()?;
         super::session::validate_revisions(
             &checkpoint.revisions,
             checkpoint.completed,

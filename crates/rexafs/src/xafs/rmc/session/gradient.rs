@@ -138,7 +138,8 @@ pub struct GradientEnsemble {
     pub selected_seed: Option<u64>,
     /// Attempted gradient updates over all starts, including rejected updates.
     pub total_steps: usize,
-    /// Descriptive spreads across accepted starts. No other geometries are retained.
+    /// Descriptive spreads across accepted starts. A gradient-only fit retains
+    /// just the selected geometry. A seeded population can retain several.
     pub statistics: GradientStatistics,
 }
 
@@ -176,15 +177,19 @@ impl GradientReport {
         )
     }
 
-    pub(super) fn validate(&self, cp: &RmcCheckpoint) -> Result<(), RmcError> {
+    pub(in crate::xafs::rmc) fn validate_inputs(
+        &self,
+        problem: &EnsembleProblem,
+        settings: &SessionSettings,
+    ) -> Result<(), RmcError> {
         self.validate_fields()?;
         require(
-            cp.settings.energy_refinement.is_none(),
+            settings.energy_refinement.is_none(),
             "gradient initialization requires a fixed energy shift",
         )?;
         if let Some(batch) = &self.ensemble {
             let s = &batch.statistics;
-            let [dataset] = cp.problem.datasets.as_slice() else {
+            let [dataset] = problem.datasets.as_slice() else {
                 return Err(RmcError::Invalid(
                     "gradient ensemble requires one dataset".into(),
                 ));
@@ -193,8 +198,8 @@ impl GradientReport {
             let accepted = self.outcome == GradientOutcome::Accepted;
             let points = if accepted { dataset.exafs.k.len() } else { 0 };
             require(
-                cp.problem.structures.len() == 1
-                    && batch.first_seed == cp.settings.moves.seed
+                problem.structures.len() == 1
+                    && batch.first_seed == settings.moves.seed
                     && s.attempted > 0
                     && (s.attempted == 1 || self.settings.jitter > 0.)
                     && batch
@@ -226,6 +231,11 @@ impl GradientReport {
             )?;
             s.validate_measurements(points)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn validate(&self, cp: &RmcCheckpoint) -> Result<(), RmcError> {
+        self.validate_inputs(&cp.problem, &cp.settings)?;
         if cp.revisions.is_empty() {
             let start = self
                 .trial_score
@@ -273,7 +283,7 @@ impl RmcSession {
         let start = self
             .prepare_gradient_until(settings, calculator, deadline)?
             .fit_until(seed, deadline, |_| {})?;
-        Ok(self.commit_gradient(start))
+        Ok(self.commit_gradient(start.report, start.state))
     }
 
     /// Fit one structure against one spectrum from independently seeded
@@ -289,6 +299,20 @@ impl RmcSession {
         count: usize,
         shell: Option<[f64; 2]>,
     ) -> Result<GradientReport, RmcError> {
+        let (report, mut states) = self.gradient_starts(settings, calculator, count, shell, 1)?;
+        Ok(self.commit_gradient(report, states.pop()))
+    }
+
+    // The RMC and evolutionary initializers share the same scores and
+    // per-start statistics. Keep at most the requested number of full states.
+    pub(in crate::xafs::rmc) fn gradient_starts(
+        &self,
+        settings: &GradientSettings,
+        calculator: &mut PreparedRefeffCalculator,
+        count: usize,
+        shell: Option<[f64; 2]>,
+        retain: usize,
+    ) -> Result<(GradientReport, Vec<EnsembleState>), RmcError> {
         let first_seed = self.checkpoint.settings.moves.seed;
         require(
             count > 0 && (count == 1 || settings.jitter > 0.),
@@ -300,34 +324,51 @@ impl RmcSession {
         let mut measurements =
             statistics::Measurements::new(self.problem(), &self.prepared, shell)?;
         let mut search = self.prepare_gradient(settings, calculator)?;
-        let mut best = search.fit(first_seed)?;
-        let mut total_steps = best.report.steps;
-        measurements.record(&best)?;
-        for seed in first_seed..last_seed {
-            let start = search.fit(seed + 1)?;
+        let mut states = Vec::<EnsembleState>::with_capacity(count.min(retain));
+        let mut selected_seed = None;
+        let mut report = None;
+        let mut total_steps = 0;
+        for seed in first_seed..=last_seed {
+            let start = search.fit(seed)?;
             total_steps += start.report.steps;
             measurements.record(&start)?;
-            if let Some(state) = &start.state {
-                if best
-                    .state
-                    .as_ref()
-                    .is_none_or(|b| state.evaluation.score < b.evaluation.score)
-                {
-                    best = start;
+            if let Some(state) = start.state {
+                // Stable ties keep the first seed, just like the report.
+                let index = states.partition_point(|s| {
+                    !s.evaluation
+                        .score
+                        .total_cmp(&state.evaluation.score)
+                        .is_gt()
+                });
+                if index == 0 {
+                    selected_seed = Some(seed);
+                    report = Some(start.report);
                 }
+                if index < retain {
+                    if states.len() == retain {
+                        states.pop();
+                    }
+                    states.insert(index, state);
+                }
+            } else if report.is_none() {
+                report = Some(start.report);
             }
         }
-        best.report.ensemble = Some(Box::new(GradientEnsemble {
+        let mut report = report.expect("at least one start was requested");
+        report.ensemble = Some(Box::new(GradientEnsemble {
             first_seed,
-            selected_seed: best.state.as_ref().map(|_| best.seed),
+            selected_seed,
             total_steps,
             statistics: measurements.finish(),
         }));
-        Ok(self.commit_gradient(best))
+        Ok((report, states))
     }
 
-    fn commit_gradient(&mut self, start: GradientStart) -> GradientReport {
-        let GradientStart { report, state, .. } = start;
+    fn commit_gradient(
+        &mut self,
+        report: GradientReport,
+        state: Option<EnsembleState>,
+    ) -> GradientReport {
         let cp = &mut self.checkpoint;
         if let Some(state) = state {
             if let Some(frame) = cp.trajectory.first_mut() {

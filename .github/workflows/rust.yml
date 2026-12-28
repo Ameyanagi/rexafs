@@ -78,7 +78,7 @@ jobs:
       run: |
         cargo +stable test --locked -p rexafs --features refeff-runner --lib \
           --example rmc_ensemble --example rmc_hypotheses --example rmc_mixture \
-          --example rmc_gradient --example rmc_posterior
+          --example rmc_gradient --example rmc_posterior --example rmc_search_benchmark
     - name: Check Windows benchmark portability
       if: runner.os == 'Windows'
       run: cargo +${{ matrix.toolchain }} check --locked -p rexafs --all-targets

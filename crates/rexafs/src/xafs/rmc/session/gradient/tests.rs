@@ -163,6 +163,122 @@ fn ensemble_commits_only_the_best_checked_start() -> Result<(), Box<dyn std::err
 }
 
 #[test]
+fn evolution_keeps_the_best_checked_starts_and_resumes_without_reseeding(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let original = serde_json::to_vec(&baseline.checkpoint())?;
+    let gradient = GradientSettings {
+        jitter: 0.015,
+        ..Default::default()
+    };
+    let evolution = EvolutionSettings {
+        population: 2,
+        elite: 1,
+        generations: 3,
+        local_steps: 2,
+        ..Default::default()
+    };
+    let mut search = baseline.prepare_gradient(&gradient, &mut calc)?;
+    let starts = (42..50)
+        .map(|seed| search.fit(seed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut checked: Vec<_> = starts.iter().filter_map(|s| s.state.clone()).collect();
+    checked.sort_by(|a, b| a.evaluation.score.total_cmp(&b.evaluation.score));
+    assert!(checked.len() > evolution.population);
+    for (count, jitter) in [(0, 0.015), (2, 0.)] {
+        assert!(EvolutionSession::new_with_gradient(
+            &baseline,
+            &evolution,
+            &GradientSettings { jitter, ..gradient },
+            count,
+            None,
+            &mut calc,
+        )
+        .is_err());
+    }
+    let mut run =
+        EvolutionSession::new_with_gradient(&baseline, &evolution, &gradient, 8, None, &mut calc)?;
+    assert_eq!(run.problem(), &problem);
+    assert_eq!(run.population(), &checked[..2]);
+    assert_eq!((run.completed(), run.local_completed()), (0, 0));
+    assert_eq!(serde_json::to_vec(&baseline.checkpoint())?, original);
+    let initial = run.checkpoint();
+    let report = initial.gradient_report().unwrap();
+    assert_eq!(
+        report.ensemble.as_ref().unwrap().statistics,
+        gradient_statistics(&problem, &starts, None)?
+    );
+    for (path, value) in [
+        ("/version", serde_json::json!(1)),
+        ("/gradient/ensemble/selected_seed", serde_json::json!(1234)),
+        ("/gradient/trial_score", serde_json::json!(-1.0)),
+    ] {
+        let mut bad = serde_json::to_value(&initial)?;
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(
+            EvolutionSession::resume(serde_json::from_value(bad)?, &mut calc).is_err(),
+            "{path}"
+        );
+    }
+    run.step(&mut calc)?;
+    let saved = serde_json::to_vec(&run.checkpoint())?;
+    let mut resumed = EvolutionSession::resume(serde_json::from_slice(&saved)?, &mut calc)?;
+    run.run(&mut calc)?;
+    resumed.run(&mut calc)?;
+    assert_eq!(resumed.local_completed(), 6);
+    assert_eq!(resumed.checkpoint().gradient_report(), Some(report));
+    assert_eq!(
+        serde_json::to_vec(&run.checkpoint())?,
+        serde_json::to_vec(&resumed.checkpoint())?
+    );
+    Ok(())
+}
+
+#[test]
+fn one_checked_start_leaves_room_for_the_reference_and_mutations(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let gradient = GradientSettings::default();
+    let expected = baseline
+        .prepare_gradient(&gradient, &mut calc)?
+        .fit(42)?
+        .state
+        .unwrap();
+    let evolution = EvolutionSettings {
+        population: 4,
+        elite: 1,
+        generations: 1,
+        mutation_probability: 1.,
+        ..Default::default()
+    };
+    let mut run =
+        EvolutionSession::new_with_gradient(&baseline, &evolution, &gradient, 1, None, &mut calc)?;
+    assert_eq!(run.population().len(), 4);
+    assert!(run.population().contains(&expected));
+    assert!(run.population().contains(baseline.initial()));
+    assert_eq!(
+        run.population()
+            .iter()
+            .filter(|s| **s != expected && *s != baseline.initial())
+            .count(),
+        2
+    );
+    let initial = serde_json::to_vec(&run.checkpoint())?;
+    let mut resumed = EvolutionSession::resume(serde_json::from_slice(&initial)?, &mut calc)?;
+    assert_eq!(resumed.completed(), 0);
+    assert_eq!(resumed.population(), run.population());
+    run.run(&mut calc)?;
+    resumed.run(&mut calc)?;
+    assert_eq!(
+        serde_json::to_vec(&run.checkpoint())?,
+        serde_json::to_vec(&resumed.checkpoint())?
+    );
+    Ok(())
+}
+
+#[test]
 fn signed_pair_energies_survive_statistics_and_continuation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (problem, mut settings, mut calc) = dimer()?;

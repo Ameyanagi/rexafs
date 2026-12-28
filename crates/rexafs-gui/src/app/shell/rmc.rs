@@ -37,6 +37,7 @@ enum RunPhase {
     Idle,
     Previewing,
     Gradient,
+    Seeding,
     Preparing,
     Restoring,
     Running,
@@ -52,6 +53,7 @@ impl RunPhase {
             Self::Idle => "Ready",
             Self::Previewing => "Preparing initial fit",
             Self::Gradient => "Running gradient fit",
+            Self::Seeding => "Seeding the population with gradient fits",
             Self::Preparing => "Preparing exact ReFEFF",
             Self::Restoring => "Rebuilding saved fit",
             Self::Running => "Running",
@@ -88,6 +90,7 @@ pub(crate) struct RmcState {
     diagnostic: Option<engine::diagnostics::DiagnosticControl>,
     diagnostic_generation: u64,
     calibration_focus: Option<gpui::FocusHandle>,
+    results_focus: Option<gpui::FocusHandle>,
     refining: bool,
     refinement_plots: Vec<Entity<RuvizPlot>>,
     pub live: Option<Progress>,
@@ -117,6 +120,8 @@ pub(crate) struct RmcState {
     hide_initial_curve: bool,
     full_history: bool,
     advanced: bool,
+    // Keep the requested extension until a checkpoint replaces this one.
+    // A cancelled resume restores the same controls.
     continuation: Option<Entity<NumericField>>,
     show_initial: bool,
     scene_key: Option<(usize, u64, bool)>,
@@ -195,7 +200,6 @@ impl RmcState {
         self.show_initial = false;
         self.hide_initial_curve = false;
         self.full_history = false;
-        self.continuation = None;
         self.scene_key = None;
         self.plots.clear();
         self.plotted_best = None;
@@ -229,6 +233,7 @@ impl RmcState {
     fn display_events(
         &self,
         action: RunAction,
+        restoring: bool,
         disconnected: bool,
         messages: Vec<Event>,
         recovery: &std::path::Path,
@@ -236,12 +241,23 @@ impl RmcState {
         if self.phase != RunPhase::Stopping || self.live.is_some() {
             return Some(messages);
         }
+        if restoring {
+            // Drop the acknowledgement without accepting the continuation.
+            // The worker keeps the prior checkpoint and reports Stopped.
+            return Some(
+                messages
+                    .into_iter()
+                    .filter(|event| matches!(event, Event::Stopped | Event::Error(_)))
+                    .collect(),
+            );
+        }
         if !disconnected {
             return None;
         }
         // Keep the file for inspection but exclude it from Recover latest.
         let cancelled = match action {
             RunAction::Gradient { .. } => "cancelled-gradient.json",
+            RunAction::SeedEvolution { .. } => "cancelled-seeding.json",
             RunAction::Preview => "cancelled-preview.json",
             RunAction::Optimize => "cancelled-preparation.json",
         };
@@ -255,6 +271,22 @@ impl RmcState {
         Some(vec![Event::Stopped])
     }
 
+    /// Publish a running checkpoint and its controls in the same UI update.
+    fn show_progress(&mut self, progress: Progress) -> bool {
+        self.search_start
+            .get_or_insert((progress.completed, progress.elapsed_seconds));
+        self.live = Some(progress);
+        if matches!(
+            self.phase,
+            RunPhase::Preparing | RunPhase::Seeding | RunPhase::Restoring
+        ) {
+            self.phase = RunPhase::Running;
+            true
+        } else {
+            false
+        }
+    }
+
     fn setup_step(&self) -> (FitStep, &'static str) {
         if self.project.structure.is_none() && self.project.configuration.is_none() {
             (FitStep::Structure, "Choose structure →")
@@ -266,14 +298,6 @@ impl RmcState {
         } else {
             (FitStep::Model, "Review fit settings →")
         }
-    }
-
-    fn gradient_starts(&self) -> Option<usize> {
-        let draft = &self.project.draft;
-        (draft.search == engine::search::Mode::Rmc
-            && !draft.refine_energy
-            && draft.options.polarization.is_none())
-        .then_some(draft.gradient_starts)
     }
 
     /// Records that the worker has ended with `phase` (for example "Stopped"
@@ -369,7 +393,11 @@ impl StudioApp {
         let stopping = *phase == RunPhase::Stopping;
         let preparing = matches!(
             phase,
-            RunPhase::Preparing | RunPhase::Previewing | RunPhase::Gradient | RunPhase::Restoring
+            RunPhase::Preparing
+                | RunPhase::Previewing
+                | RunPhase::Gradient
+                | RunPhase::Seeding
+                | RunPhase::Restoring
         ) || self.rmc.live.is_none();
         let preview = paused && self.rmc.live.as_ref().is_some_and(|p| p.completed == 0);
         let calculation = control.calculation_progress();
@@ -494,7 +522,7 @@ impl StudioApp {
                 )
                 .disabled(busy)
                 .when(busy, |d| d.opacity(0.45).cursor_default())
-                .on_click(cx.listener(|app, _, _, cx| app.resume_rmc(cx))),
+                .on_click(cx.listener(|app, _, window, cx| app.resume_rmc(window, cx))),
             );
         } else if !preparing && !stopping {
             let pausing = *phase == RunPhase::Pausing;
@@ -507,9 +535,10 @@ impl StudioApp {
                 )
                 .disabled(pausing)
                 .when(pausing, |d| d.opacity(0.45).cursor_default())
-                .on_click(cx.listener(|app, _, _, cx| {
+                .on_click(cx.listener(|app, _, window, cx| {
                     if let Some(c) = &app.rmc.control {
                         c.pause();
+                        app.focus_after_rmc_action(window, cx);
                         app.rmc.phase = RunPhase::Pausing;
                         app.status = "Pausing RMC after this step…".into();
                     }
@@ -521,6 +550,7 @@ impl StudioApp {
             RunPhase::Stopping => "Stopping…",
             RunPhase::Previewing => "Cancel preview",
             RunPhase::Gradient => "Cancel gradient fit",
+            RunPhase::Seeding => "Cancel seeding",
             RunPhase::Restoring => "Cancel resume",
             RunPhase::Preparing => "Cancel preparation",
             _ => "Stop and save",
@@ -529,9 +559,10 @@ impl StudioApp {
             button(&t, "rmc-stop", stop_label, false)
                 .disabled(stopping)
                 .when(stopping, |d| d.opacity(0.45).cursor_default())
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, window, cx| {
                     if let Some(c) = &app.rmc.control {
                         c.stop();
+                        app.focus_after_rmc_action(window, cx);
                         app.rmc.phase = RunPhase::Stopping;
                         app.status = if preparing {
                             "Cancelling RMC preparation…"
@@ -614,7 +645,20 @@ impl StudioApp {
             .ok_or("Pick a structure and build its supercell first.")?;
         Request::new(spectrum, config, &self.rmc.project.draft, self.rmc_source())
     }
-    fn begin_rmc(&mut self, start: RunStart, cx: &mut Context<Self>) {
+    // The activated button disappears on the next render. Move focus now so
+    // shortcuts still reach the workspace, without stealing focus on completion.
+    fn focus_after_rmc_action(&self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.rmc
+            .results_focus
+            .as_ref()
+            .filter(|_| {
+                self.fit_mode == FitMode::Rmc && self.stage_view.fit_step == FitStep::Results
+            })
+            .unwrap_or(&self.root_focus)
+            .focus(window, cx);
+    }
+
+    fn begin_rmc(&mut self, start: RunStart, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.rmc.loading {
             return;
         }
@@ -705,6 +749,7 @@ impl StudioApp {
         let phase = match action {
             RunAction::Preview => RunPhase::Previewing,
             RunAction::Gradient { .. } => RunPhase::Gradient,
+            RunAction::SeedEvolution { .. } => RunPhase::Seeding,
             RunAction::Optimize if restoring => RunPhase::Restoring,
             RunAction::Optimize => RunPhase::Preparing,
         };
@@ -720,6 +765,7 @@ impl StudioApp {
         self.status = format!("RMC · {}", phase.label()).into();
         self.rmc.phase = phase;
         self.stage_view.fit_step = FitStep::Results;
+        self.focus_after_rmc_action(window, cx);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -742,16 +788,13 @@ impl StudioApp {
                         if app.rmc.generation != generation || app.project_generation != project {
                             return false;
                         }
-                        // A restore writes a backup of the previous fit before
-                        // rebuilding the calculator. Always keep that backup.
-                        let messages = if restoring {
-                            messages
-                        } else if let Some(visible) =
-                            app.rmc
-                                .display_events(action, disconnected, messages, &recovery)
-                        {
-                            visible
-                        } else {
+                        let Some(messages) = app.rmc.display_events(
+                            action,
+                            restoring,
+                            disconnected,
+                            messages,
+                            &recovery,
+                        ) else {
                             return true;
                         };
                         let mut refresh = false;
@@ -760,18 +803,15 @@ impl StudioApp {
                             let finished = matches!(&message, Event::Finished(_));
                             let paused = matches!(&message, Event::Paused(_));
                             match message {
-                                Event::Progress(p) => {
-                                    app.rmc
-                                        .search_start
-                                        .get_or_insert((p.completed, p.elapsed_seconds));
-                                    app.rmc.live = Some(*p);
-                                    if matches!(
-                                        app.rmc.phase,
-                                        RunPhase::Preparing | RunPhase::Restoring
-                                    ) {
-                                        app.rmc.phase = RunPhase::Running;
+                                Event::Restored(p, accept) => {
+                                    if app.rmc.show_progress(*p) {
                                         app.status = "RMC optimization running".into();
                                     }
+                                    let _ = accept.send(());
+                                    refresh = true;
+                                }
+                                Event::Progress(p) => {
+                                    app.rmc.show_progress(*p);
                                     refresh = true;
                                 }
                                 Event::Saved(saved)
@@ -787,8 +827,10 @@ impl StudioApp {
                                         app.rmc.refinement_plots.clear();
                                     }
                                     app.rmc.recovery = Some(recovery.clone());
-                                    if finished || app.rmc.phase != RunPhase::Restoring {
+                                    if finished || paused {
                                         app.rmc.live = Some(saved.progress.clone());
+                                    } else if app.rmc.show_progress(saved.progress.clone()) {
+                                        app.status = "RMC optimization running".into();
                                     }
                                     if finished {
                                         app.status = app.rmc.end_run(saved.status.clone()).into();
@@ -808,6 +850,7 @@ impl StudioApp {
                                             "RMC paused · checkpoint saved".into()
                                         };
                                     }
+                                    app.rmc.continuation = None;
                                     app.rmc.project.saved = Some(saved);
                                     refresh = true;
                                 }
@@ -858,7 +901,7 @@ impl StudioApp {
         .detach();
         cx.notify();
     }
-    fn resume_rmc(&mut self, cx: &mut Context<Self>) {
+    fn resume_rmc(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.rmc.loading || self.rmc.diagnostic.is_some() {
             return;
         }
@@ -871,6 +914,7 @@ impl StudioApp {
             self.rmc.refinement_plots.clear();
             self.rmc.search_start = Some((p.completed, p.elapsed_seconds));
             c.resume(p.limit);
+            self.focus_after_rmc_action(window, cx);
             self.rmc.phase = RunPhase::Running;
             self.status = "RMC optimization running".into();
             cx.notify();
@@ -880,7 +924,7 @@ impl StudioApp {
             cx.notify();
             return;
         };
-        self.begin_rmc(RunStart::Resume(limits), cx);
+        self.begin_rmc(RunStart::Resume(limits), window, cx);
     }
     fn rmc_checkpoint_dialog(&mut self, cx: &mut Context<Self>) {
         let project = self.project_generation;
@@ -941,6 +985,7 @@ impl StudioApp {
                 match result {
                     Ok((path, saved)) => {
                         app.rmc.project.refinement = None;
+                        app.rmc.continuation = None;
                         app.rmc.project.saved = Some(Box::new(saved));
                         app.rmc.recovery = Some(path);
                         app.rmc.restore_saved();
@@ -1141,6 +1186,10 @@ impl StudioApp {
             .gap_2()
             .px_3()
             .py_2();
+        let results_focus = self
+            .rmc
+            .results_focus
+            .get_or_insert_with(|| cx.focus_handle());
         for (i, (dest, label)) in [
             (FitStep::Structure, "1 · Structure"),
             (FitStep::Calculate, "2 · Supercell"),
@@ -1151,13 +1200,15 @@ impl StudioApp {
         .enumerate()
         {
             nav = nav.child(
-                chip(&t, ("rmc-page", i), label, step == dest).on_click(cx.listener(
-                    move |app, _, _, cx| {
+                chip(&t, ("rmc-page", i), label, step == dest)
+                    .when(dest == FitStep::Results, |tab| {
+                        tab.track_focus(results_focus)
+                    })
+                    .on_click(cx.listener(move |app, _, _, cx| {
                         app.stage_view.fit_step = dest;
                         app.rmc.scene_key = None;
                         cx.notify();
-                    },
-                )),
+                    })),
             );
         }
         nav = nav.child(div().flex_1());
@@ -1170,13 +1221,19 @@ impl StudioApp {
                     button(&t, "rmc-open-run", "Open checkpoint…", false)
                         .disabled(busy)
                         .when(busy, |d| d.opacity(0.45).cursor_default())
-                        .on_click(cx.listener(|app, _, _, cx| app.rmc_checkpoint_dialog(cx))),
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.focus_after_rmc_action(window, cx);
+                            app.rmc_checkpoint_dialog(cx);
+                        })),
                 )
                 .child(
                     button(&t, "rmc-recover-latest", "Recover latest run", false)
                         .disabled(busy)
                         .when(busy, |d| d.opacity(0.45).cursor_default())
-                        .on_click(cx.listener(|app, _, _, cx| app.load_rmc_checkpoint(None, cx))),
+                        .on_click(cx.listener(|app, _, window, cx| {
+                            app.focus_after_rmc_action(window, cx);
+                            app.load_rmc_checkpoint(None, cx);
+                        })),
                 );
         }
         nav = nav.child(self.fit_mode_picker(cx));
@@ -1215,8 +1272,9 @@ impl StudioApp {
                                 cx.notify();
                             }))))
                     .child(button(&t, "rmc-dismiss-error", "Dismiss", false).flex_shrink_0().on_click(
-                        cx.listener(|app, _, _, cx| {
+                        cx.listener(|app, _, window, cx| {
                             app.rmc.error = None;
+                            app.focus_after_rmc_action(window, cx);
                             cx.notify();
                         }),
                     )),
@@ -1252,9 +1310,10 @@ impl StudioApp {
                     .child(hint(&t, body))
                     .child(
                         button(&t, "rmc-back-setup", label, true).on_click(cx.listener(
-                            move |app, _, _, cx| {
+                            move |app, _, window, cx| {
                                 app.stage_view.fit_step = setup;
                                 app.rmc.scene_key = None;
+                                app.focus_after_rmc_action(window, cx);
                                 cx.notify();
                             },
                         )),
@@ -1435,7 +1494,37 @@ impl StudioApp {
                 panel = panel
                     .child(section_label(&t, "Search method"))
                     .child(search_modes);
-                if let Some(selected) = self.rmc.gradient_starts() {
+                if evolutionary {
+                    let seeded = self.rmc.project.draft.enabled_gradient_starts().is_some();
+                    let available = self.rmc.project.draft.gradient_available();
+                    let mut toggle = segmented(&t);
+                    for (id, label, enabled) in
+                        [("rmc-seed-off", "Off", false), ("rmc-seed-on", "On", true)]
+                    {
+                        let disabled = enabled && !available;
+                        toggle = toggle.child(
+                            segment(&t, id, label, seeded == enabled, !enabled)
+                                .description(format!("Gradient seeds {label}"))
+                                .disabled(disabled)
+                                .when(disabled, |d| d.opacity(0.45).cursor_default())
+                                .on_click(cx.listener(move |app, _, _, cx| {
+                                    app.rmc.project.draft.seed_evolution = enabled;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    panel = panel.child(row("Gradient seeds", toggle)).child(hint(
+                        &t,
+                        if !available {
+                            "Gradient seeds require unpolarized scattering and fixed ΔE₀."
+                        } else if seeded {
+                            "The best fits that improve the full score seed the population. The input and its mutations fill any open slots. Generations start automatically."
+                        } else {
+                            "Turn on gradient seeds to fit starting structures before the first generation."
+                        },
+                    ));
+                }
+                if let Some(selected) = self.rmc.project.draft.enabled_gradient_starts() {
                     let mut choices = segmented(&t);
                     for starts in [1, 8, 32] {
                         let option = segment(
@@ -1453,7 +1542,7 @@ impl StudioApp {
                             describe(
                                 &t,
                                 option,
-                                "Each start independently perturbs the same structure with a different seed. The spread shows sensitivity to starting coordinates. It does not estimate measurement uncertainty.",
+                                "Each start perturbs the same structure independently. The initial displacement scale per coordinate is 0.003 Å for one start and 0.015 Å for several. The spread measures sensitivity to starting positions.",
                             )
                             .on_click(cx.listener(move |app, _, _, cx| {
                                 app.rmc.project.draft.gradient_starts = starts;
@@ -1755,6 +1844,12 @@ impl StudioApp {
     fn rmc_workflow_header(&self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
         let step = self.stage_view.fit_step;
+        let gradient_starts = self.rmc.project.draft.enabled_gradient_starts();
+        let run = match (self.rmc.project.draft.search, gradient_starts) {
+            (engine::search::Mode::Rmc, _) | (_, None) => RunAction::Optimize,
+            (_, Some(starts)) => RunAction::SeedEvolution { starts },
+        };
+        let seeded = matches!(run, RunAction::SeedEvolution { .. });
         let (action, blocker) = match step {
             FitStep::Structure => (
                 "Use structure →",
@@ -1784,6 +1879,8 @@ impl StudioApp {
             FitStep::Model => (
                 match self.rmc.project.draft.search {
                     engine::search::Mode::Rmc => "Run RMC →",
+                    engine::search::Mode::Genetic if seeded => "Run gradient-seeded EA →",
+                    engine::search::Mode::Hybrid if seeded => "Run gradient-seeded hybrid →",
                     engine::search::Mode::Genetic => "Run genetic search →",
                     engine::search::Mode::Hybrid => "Run hybrid search →",
                 },
@@ -1793,10 +1890,7 @@ impl StudioApp {
         };
         let enabled = blocker.is_none();
         let check_cell = step == FitStep::Model && self.rmc.setup_step().0 == FitStep::Calculate;
-        let gradient_starts = self
-            .rmc
-            .gradient_starts()
-            .filter(|_| step == FitStep::Model && !check_cell);
+        let show_preview = step == FitStep::Model && !check_cell && !seeded;
         div()
             .flex_none()
             .px_3()
@@ -1813,17 +1907,17 @@ impl StudioApp {
                     .text_color(t.warn)
                     .when_some(blocker, |d, reason| d.child(reason)),
             )
-            .when(step == FitStep::Model && !check_cell, |d| {
+            .when(show_preview, |d| {
                 d.child(
                     button(&t, "rmc-prepare", "Preview initial fit", false)
                         .disabled(!enabled)
                         .when(!enabled, |d| d.opacity(0.45).cursor_default())
                         .on_click(
-                            cx.listener(|app, _, _, cx| app.begin_rmc(RunStart::New(RunAction::Preview), cx)),
+                            cx.listener(|app, _, window, cx| app.begin_rmc(RunStart::New(RunAction::Preview), window, cx)),
                         ),
                 )
             })
-            .when_some(gradient_starts, |d, starts| {
+            .when_some(gradient_starts.filter(|_| show_preview), |d, starts| {
                 let label = if starts == 1 {
                     "Gradient fit".to_owned()
                 } else {
@@ -1837,8 +1931,8 @@ impl StudioApp {
                     )
                     .disabled(!enabled)
                     .when(!enabled, |d| d.opacity(0.45).cursor_default())
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        app.begin_rmc(RunStart::New(RunAction::Gradient { starts }), cx)
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.begin_rmc(RunStart::New(RunAction::Gradient { starts }), window, cx)
                     })),
                 )
             })
@@ -1848,7 +1942,7 @@ impl StudioApp {
                     .justify_center()
                     .disabled(!enabled)
                     .when(!enabled, |d| d.opacity(0.45).cursor_default())
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         if !enabled {
                             return;
                         }
@@ -1859,7 +1953,7 @@ impl StudioApp {
                                 app.rmc.scene_key = None;
                                 cx.notify();
                             }
-                            FitStep::Model => app.begin_rmc(RunStart::New(RunAction::Optimize), cx),
+                            FitStep::Model => app.begin_rmc(RunStart::New(run), window, cx),
                             _ => {
                                 app.stage_view.fit_step = FitStep::Model;
                                 app.rmc.advanced = false;
@@ -2237,6 +2331,10 @@ impl StudioApp {
                     "Running gradient fit",
                     "Trying bounded proposals. Only a better full ReFEFF score changes the structure. RMC waits for you to start it.",
                 ),
+                RunPhase::Seeding => (
+                    "Seeding the population with gradient fits",
+                    "Checking each candidate with the full ReFEFF score. Generations start automatically after the initial population is saved.",
+                ),
                 RunPhase::Previewing => (
                     "Calculating the initial fit",
                     "The curves will appear here. Optimization waits for you to start it.",
@@ -2272,18 +2370,13 @@ impl StudioApp {
         // The worker saves the new checkpoint before its first live update.
         // Until then the previous fit belongs only to recovery. A paused or
         // running continuation still carries its initialization record.
-        let gradient = self
-            .rmc
-            .project
-            .saved
-            .as_deref()
-            .and_then(engine::SavedRun::gradient_report)
-            .map(|report| {
-                (
-                    engine::gradient_summary(report),
-                    engine::gradient_spread(report),
-                )
-            });
+        let gradient = self.rmc.project.saved.as_deref().and_then(|run| {
+            let report = run.gradient_report()?;
+            Some((
+                engine::gradient_summary(report, &run.request),
+                engine::gradient_spread(report),
+            ))
+        });
         let initial_only = only_initial_fit(p);
         let export_disabled = self.rmc.loading
             || self.rmc.project.saved.is_none()
@@ -2408,9 +2501,9 @@ impl StudioApp {
                         button(&t, "rmc-preview-saved", "Preview new fit", false)
                             .disabled(disabled)
                             .when(disabled, |d| d.opacity(0.45).cursor_default())
-                            .on_click(cx.listener(move |app, _, _, cx| {
+                            .on_click(cx.listener(move |app, _, window, cx| {
                                 if !disabled {
-                                    app.begin_rmc(RunStart::PreviewSavedInputs, cx);
+                                    app.begin_rmc(RunStart::PreviewSavedInputs, window, cx);
                                 }
                             })),
                     ),
@@ -2510,7 +2603,7 @@ impl StudioApp {
                             t,
                             cx,
                         )
-                        .with_step(1_000.)
+                        .with_step(if evolutionary { 1. } else { 1_000. })
                     });
                     cx.subscribe(&field, |_, _, _: &FieldPreview, cx| cx.notify())
                         .detach();
@@ -2534,7 +2627,7 @@ impl StudioApp {
                     "rmc-resume-saved",
                     if complete {
                         "Continue optimization →"
-                    } else if p.completed == 0 && gradient.is_some() {
+                    } else if p.completed == 0 && gradient.is_some() && !evolutionary {
                         "Start RMC →"
                     } else if p.completed == 0 {
                         "Start optimization →"
@@ -2545,7 +2638,7 @@ impl StudioApp {
                 )
                 .disabled(disabled)
                 .when(disabled, |d| d.opacity(0.45).cursor_default())
-                .on_click(cx.listener(|app, _, _, cx| app.resume_rmc(cx))),
+                .on_click(cx.listener(|app, _, window, cx| app.resume_rmc(window, cx))),
             );
             if let Err(ResumeIssue::Limit(message)) = limits {
                 resume = resume.child(
@@ -3930,22 +4023,31 @@ fn result_plots(
 mod tests {
     use super::*;
     #[test]
-    fn gradient_starts_apply_only_to_fixed_energy_unpolarized_rmc() {
-        let mut state = RmcState::default();
-        assert_eq!(state.gradient_starts(), Some(1));
-        state.project.draft.gradient_starts = 8;
+    fn gradient_starts_require_fixed_energy_unpolarized_data_and_opt_in_for_evolution() {
+        let mut draft = engine::Draft::default();
+        assert_eq!(draft.enabled_gradient_starts(), Some(1));
+        draft.gradient_starts = 8;
         for mode in [engine::search::Mode::Genetic, engine::search::Mode::Hybrid] {
-            state.project.draft.search = mode;
-            assert_eq!(state.gradient_starts(), None);
+            draft.search = mode;
+            assert_eq!(draft.enabled_gradient_starts(), None);
+            draft.seed_evolution = true;
+            assert_eq!(draft.enabled_gradient_starts(), Some(8));
+            draft.refine_energy = true;
+            assert_eq!(draft.enabled_gradient_starts(), None);
+            draft.refine_energy = false;
+            draft.options.polarization = Some([1., 0., 0.]);
+            assert_eq!(draft.enabled_gradient_starts(), None);
+            draft.options.polarization = None;
+            draft.seed_evolution = false;
         }
-        state.project.draft.search = engine::search::Mode::Rmc;
-        state.project.draft.refine_energy = true;
-        assert_eq!(state.gradient_starts(), None);
-        state.project.draft.refine_energy = false;
-        state.project.draft.options.polarization = Some([1., 0., 0.]);
-        assert_eq!(state.gradient_starts(), None);
-        state.project.draft.options.polarization = None;
-        assert_eq!(state.gradient_starts(), Some(8));
+        draft.search = engine::search::Mode::Rmc;
+        draft.refine_energy = true;
+        assert_eq!(draft.enabled_gradient_starts(), None);
+        draft.refine_energy = false;
+        draft.options.polarization = Some([1., 0., 0.]);
+        assert_eq!(draft.enabled_gradient_starts(), None);
+        draft.options.polarization = None;
+        assert_eq!(draft.enabled_gradient_starts(), Some(8));
     }
 
     #[test]
@@ -4010,6 +4112,23 @@ mod tests {
             }
         }
         let mut state = RmcState::default();
+        // A single initial checkpoint is enough to leave the Cancel phase.
+        // A later progress update must not be needed to expose Stop and save.
+        for phase in [RunPhase::Preparing, RunPhase::Seeding, RunPhase::Restoring] {
+            state.phase = phase;
+            assert!(state.show_progress(saved.progress.clone()));
+            assert_eq!(state.phase, RunPhase::Running);
+            assert_eq!(
+                state.live.as_ref().unwrap().completed,
+                saved.progress.completed
+            );
+            assert_eq!(
+                state.search_start,
+                Some((saved.progress.completed, saved.progress.elapsed_seconds))
+            );
+            state.live = None;
+            state.reset_results();
+        }
         // The Stop button can be pressed while the paused event is still
         // queued. Nothing should replace the original recovery entry.
         let next = directory.path().join("run-next");
@@ -4018,19 +4137,19 @@ mod tests {
         state.phase = RunPhase::Stopping;
         assert!(
             state
-                .display_events(RunAction::Preview, false, vec![], &preview)
+                .display_events(RunAction::Preview, false, false, vec![], &preview)
                 .is_none()
         );
         std::fs::copy(&path, &preview).unwrap();
         let paused = || vec![Event::Paused(saved.clone())];
         assert!(
             state
-                .display_events(RunAction::Preview, false, paused(), &preview)
+                .display_events(RunAction::Preview, false, false, paused(), &preview)
                 .is_none()
         );
         assert!(preview.exists());
         let queued = state
-            .display_events(RunAction::Preview, true, paused(), &preview)
+            .display_events(RunAction::Preview, false, true, paused(), &preview)
             .unwrap();
         assert!(matches!(queued.as_slice(), [Event::Stopped]));
         assert!(!preview.exists());
@@ -4040,6 +4159,7 @@ mod tests {
         let queued = state
             .display_events(
                 RunAction::Gradient { starts: 32 },
+                false,
                 true,
                 vec![Event::Finished(saved.clone())],
                 &preview,
@@ -4057,22 +4177,69 @@ mod tests {
         };
         assert!(
             state
-                .display_events(RunAction::Optimize, false, prepared(), &preview)
+                .display_events(RunAction::Optimize, false, false, prepared(), &preview)
                 .is_none()
         );
         assert!(preview.is_file());
         let cancelled = state
-            .display_events(RunAction::Optimize, true, prepared(), &preview)
+            .display_events(RunAction::Optimize, false, true, prepared(), &preview)
             .unwrap();
         assert!(matches!(cancelled.as_slice(), [Event::Stopped]));
         assert!(next.join("cancelled-preparation.json").is_file());
         assert_eq!(engine::latest_recovery(directory.path()).unwrap(), path);
+        std::fs::copy(&path, &preview).unwrap();
+        let cancelled = state
+            .display_events(
+                RunAction::SeedEvolution { starts: 8 },
+                false,
+                true,
+                prepared(),
+                &preview,
+            )
+            .unwrap();
+        assert!(matches!(cancelled.as_slice(), [Event::Stopped]));
+        assert!(next.join("cancelled-seeding.json").is_file());
+        assert_eq!(engine::latest_recovery(directory.path()).unwrap(), path);
+        // A cold restore can finish while Cancel resume is still visible.
+        // Hold the ready event until cancellation to exercise this ordering
+        // deterministically, without sleeping or racing the worker.
+        state.project.saved = Some(saved.clone());
+        state.recovery = Some(path.clone());
+        let mut continuation = saved.request.clone();
+        continuation.set_limit(saved.progress.limit + 4);
+        let (resume, updates) = engine::spawn(
+            continuation,
+            Some(saved.clone()),
+            preview.clone(),
+            RunAction::Optimize,
+        );
+        let ready = updates.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(matches!(&ready, Event::Restored(p, _) if p.limit == saved.progress.limit + 4));
+        resume.stop();
+        let visible = state
+            .display_events(RunAction::Optimize, true, false, vec![ready], &preview)
+            .unwrap();
+        assert!(visible.is_empty());
+        let stopped = updates.recv_timeout(Duration::from_secs(60)).unwrap();
+        let visible = state
+            .display_events(RunAction::Optimize, true, true, vec![stopped], &preview)
+            .unwrap();
+        assert!(matches!(visible.as_slice(), [Event::Stopped]));
+        state.restore_saved();
+        assert_eq!(state.live.as_ref().unwrap().limit, saved.progress.limit);
+        assert_eq!(state.recovery.as_ref(), Some(&path));
+        assert_eq!(
+            serde_json::to_value(engine::load_run(&preview).unwrap()).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
         // Once the preview has been seen, stopping saves progress normally.
+        state.phase = RunPhase::Stopping;
         state.live = Some(saved.progress.clone());
         std::fs::copy(&path, &preview).unwrap();
         let visible = state
             .display_events(
                 RunAction::Preview,
+                false,
                 true,
                 vec![Event::Finished(saved.clone())],
                 &preview,
@@ -4080,7 +4247,7 @@ mod tests {
             .unwrap();
         assert!(matches!(visible.as_slice(), [Event::Finished(_)]));
         let visible = state
-            .display_events(RunAction::Optimize, true, prepared(), &preview)
+            .display_events(RunAction::Optimize, false, true, prepared(), &preview)
             .unwrap();
         assert!(matches!(
             visible.as_slice(),

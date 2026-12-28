@@ -142,6 +142,10 @@ name = "rmc_gradient"
 required-features = ["refeff-runner"]
 
 [[example]]
+name = "rmc_search_benchmark"
+required-features = ["refeff-runner"]
+
+[[example]]
 name = "rmc_hypotheses"
 required-features = ["refeff-runner"]
 

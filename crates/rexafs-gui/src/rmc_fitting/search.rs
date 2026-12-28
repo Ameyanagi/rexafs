@@ -71,50 +71,64 @@ impl Session {
         calculator: &mut PreparedRefeffCalculator,
         action: Action,
     ) -> Result<Self, RmcError> {
-        if matches!(action, Action::Gradient { .. })
-            && (request.evolution.is_some()
-                || request.settings.energy_refinement.is_some()
-                || request.calculator.polarization.is_some())
-        {
-            return Err(RmcError::Invalid(
-                "Gradient fit requires unpolarized RMC with fixed ΔE₀.".into(),
-            ));
-        }
-        let mut baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
-        if let Action::Gradient { starts } = action {
-            match starts {
-                1 => {
-                    baseline.initialize_gradient(&GradientSettings::default(), calculator)?;
-                }
-                8 | 32 => {
-                    let settings = GradientSettings {
-                        jitter: 0.015,
-                        ..Default::default()
-                    };
-                    let shell = request.structural.as_ref().map(|s| s.range);
-                    baseline.initialize_gradient_ensemble(&settings, calculator, starts, shell)?;
-                }
-                _ => {
+        let gradient = match action {
+            Action::Gradient { starts } | Action::SeedEvolution { starts } => {
+                if request.evolution.is_some() != matches!(action, Action::SeedEvolution { .. }) {
                     return Err(RmcError::Invalid(
-                        "Choose 1, 8 or 32 gradient starts.".into(),
+                        "Choose Gradient fit for RMC or gradient seeding for a population.".into(),
                     ));
                 }
+                if request.problem.structures.len() != 1
+                    || request.problem.datasets.len() != 1
+                    || request.settings.energy_refinement.is_some()
+                    || request.problem.datasets[0]
+                        .refeff
+                        .as_ref()
+                        .unwrap_or(&request.calculator)
+                        .polarization
+                        .is_some()
+                {
+                    return Err(RmcError::Invalid(
+                        "Gradient fitting requires one structure and one unpolarized spectrum with fixed ΔE₀.".into(),
+                    ));
+                }
+                let mut settings = GradientSettings::default();
+                match starts {
+                    1 => {}
+                    8 | 32 => settings.jitter = 0.015,
+                    _ => {
+                        return Err(RmcError::Invalid(
+                            "Choose 1, 8 or 32 gradient starts.".into(),
+                        ));
+                    }
+                }
+                Some((
+                    settings,
+                    starts,
+                    request.structural.as_ref().map(|s| s.range),
+                ))
             }
-        }
+            Action::Preview | Action::Optimize => None,
+        };
+        let mut baseline = RmcSession::new(&request.problem, &request.settings, calculator)?;
         Ok(if let Some(settings) = &request.evolution {
             let initial = Arc::new(baseline.initial().clone());
-            // The second initial evaluation reuses exact cached scattering. The
-            // baseline remains the user's input, not the best randomized member.
-            Self::Evolution {
-                session: EvolutionSession::new(
-                    &request.problem,
-                    &request.settings,
-                    settings,
-                    calculator,
-                )?,
-                initial,
-            }
+            let session = if let Some((options, starts, shell)) = gradient {
+                EvolutionSession::new_with_gradient(
+                    &baseline, settings, &options, starts, shell, calculator,
+                )?
+            } else {
+                EvolutionSession::new(&request.problem, &request.settings, settings, calculator)?
+            };
+            Self::Evolution { session, initial }
         } else {
+            if let Some((options, starts, shell)) = gradient {
+                if starts == 1 {
+                    baseline.initialize_gradient(&options, calculator)?;
+                } else {
+                    baseline.initialize_gradient_ensemble(&options, calculator, starts, shell)?;
+                }
+            }
             Self::Rmc(baseline)
         })
     }

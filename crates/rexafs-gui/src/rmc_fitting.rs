@@ -53,6 +53,9 @@ pub struct Draft {
     pub search: search::Mode,
     /// Number of independent seeded starts for the optional gradient fit.
     pub gradient_starts: usize,
+    /// Unreleased. Use checked gradient fits to seed a new genetic or hybrid
+    /// population. Off by default. Resuming always uses the saved population.
+    pub seed_evolution: bool,
     pub evolution: EvolutionSettings,
     pub step_size: f64,
     /// New drafts use bounded feedback and cooling; old projects stay fixed.
@@ -103,6 +106,7 @@ impl Default for Draft {
             steps: 10_000,
             search: search::Mode::Rmc,
             gradient_starts: 1,
+            seed_evolution: false,
             evolution: EvolutionSettings {
                 local_steps: 1,
                 ..Default::default()
@@ -145,6 +149,15 @@ impl Default for Draft {
     }
 }
 impl Draft {
+    pub fn gradient_available(&self) -> bool {
+        !self.refine_energy && self.options.polarization.is_none()
+    }
+
+    pub fn enabled_gradient_starts(&self) -> Option<usize> {
+        (self.gradient_available() && (self.search == search::Mode::Rmc || self.seed_evolution))
+            .then_some(self.gradient_starts)
+    }
+
     pub fn evolution_settings(&self) -> Result<Option<EvolutionSettings>, String> {
         if self.search == search::Mode::Rmc {
             return Ok(None);
@@ -199,6 +212,9 @@ impl Draft {
         memory::validate_catalogue_limit(self.max_total_paths)?;
         self.structural.validate()?;
         self.evolution_settings()?;
+        if !matches!(self.enabled_gradient_starts(), None | Some(1 | 8 | 32)) {
+            return Err("Choose 1, 8 or 32 gradient starts.".into());
+        }
         if spectrum.k().is_none() || spectrum.chi().is_none() {
             return Err("Prepare χ(k) in Process › Background before starting RMC.".into());
         }
@@ -604,7 +620,7 @@ impl SavedRun {
     pub fn gradient_report(&self) -> Option<&GradientReport> {
         match self.checkpoint.as_ref() {
             search::Checkpoint::Rmc(cp) => cp.gradient_report(),
-            search::Checkpoint::Evolution { .. } => None,
+            search::Checkpoint::Evolution { evolution } => evolution.gradient_report(),
         }
     }
 
@@ -629,6 +645,16 @@ impl SavedRun {
         ) {
             (2, Some(settings), search::Checkpoint::Evolution { evolution }) => {
                 validate_progress(&self.progress, &self.request)?;
+                evolution
+                    .validate_gradient_report()
+                    .map_err(|e| e.to_string())?;
+                if evolution.gradient_report().is_some_and(|report| {
+                    report.score_before != self.progress.initial.evaluation.score
+                }) {
+                    return Err(
+                        "Saved gradient baseline differs from the initial objective.".into(),
+                    );
+                }
                 settings.validate().map_err(|e| e.to_string())?;
                 if self.request.settings.energy_refinement.is_some() {
                     return Err("Evolutionary checkpoints require fixed ΔE₀.".into());
@@ -852,6 +878,10 @@ pub fn latest_recovery(root: &Path) -> Result<PathBuf, String> {
 
 pub enum Event {
     Progress(Box<Progress>),
+    /// Cold reconstruction succeeded. Acknowledge after switching from Cancel
+    /// resume to Stop and save. Dropping the sender keeps the original backup.
+    Restored(Box<Progress>, mpsc::Sender<()>),
+    /// The first save of a new optimization also publishes its live state.
     Saved(Box<SavedRun>),
     /// Publish a paused result and its recovery state together. The desktop
     /// can now switch from Cancel preview to Start optimization in one update.
@@ -1242,7 +1272,13 @@ pub fn load_run(path: &Path) -> Result<SavedRun, String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Preview,
-    Gradient { starts: usize },
+    Gradient {
+        starts: usize,
+    },
+    /// Seed a fresh population and continue directly into the generation budget.
+    SeedEvolution {
+        starts: usize,
+    },
     Optimize,
 }
 
@@ -1263,15 +1299,19 @@ pub fn spawn(
     let worker_telemetry = telemetry.clone();
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
-            if matches!(action, Action::Gradient { .. }) && resume.is_some() {
-                return Err("Gradient fit requires a new RMC session.".into());
+            if resume.is_some()
+                && matches!(
+                    action,
+                    Action::Gradient { .. } | Action::SeedEvolution { .. }
+                )
+            {
+                return Err("Gradient initialization requires a new session.".into());
             }
             if let Some(saved) = &resume {
                 saved.validate()?;
                 // Preserve the last durable result before cold reconstruction,
                 // including when preparation is cancelled or its backend fails.
                 save_run(&path, saved, None)?;
-                let _ = events.send(Event::Saved(saved.clone()));
             }
             let settings = request.acceleration_settings()?;
             let mut calculator = PreparedRefeffCalculator::new(
@@ -1382,6 +1422,7 @@ fn drive(
     stopping: &AtomicBool,
 ) -> Result<(), String> {
     let started = Instant::now();
+    let restoring = resume.is_some();
     let prior_structural = resume.as_ref().and_then(|s| s.progress.structural.clone());
     let (session, prior_elapsed, mut accepted, mut rejected) = if let Some(saved) = resume {
         // A saved request supplies the original reference and calculator settings.
@@ -1499,11 +1540,22 @@ fn drive(
         status: match action {
             Action::Preview => "Prepared",
             Action::Gradient { .. } => "Gradient fit finished",
-            Action::Optimize => "Running",
+            Action::Optimize | Action::SeedEvolution { .. } => "Running",
         }
         .into(),
     };
-    if !save_run(path, &saved, Some(stopping))? {
+    if restoring {
+        // A restored calculator can finish before the desktop's next poll.
+        // Keep the old file intact until the desktop accepts the continuation.
+        let (accept, accepted) = mpsc::channel();
+        let _ = events.send(Event::Restored(Box::new(saved.progress.clone()), accept));
+        if accepted.recv().is_err() {
+            let _ = events.send(Event::Stopped);
+            return Ok(());
+        }
+        active_started = Instant::now();
+    }
+    if !save_run(path, &saved, (!restoring).then_some(stopping))? {
         let _ = events.send(Event::Stopped);
         return Ok(());
     }
@@ -1514,9 +1566,7 @@ fn drive(
     if paused {
         let _ = events.send(Event::Paused(Box::new(saved)));
     } else {
-        let initial = saved.progress.clone();
         let _ = events.send(Event::Saved(Box::new(saved)));
-        let _ = events.send(Event::Progress(Box::new(initial)));
     }
     loop {
         let command = if paused {
@@ -1700,8 +1750,8 @@ fn create_csv(directory: &Path, name: &str) -> Result<BufWriter<std::fs::File>, 
         .map_err(|e| format!("Could not create {name}. {e}"))
 }
 
-/// Describe the one-time gradient trial independently of subsequent RMC scores.
-pub fn gradient_summary(report: &GradientReport) -> String {
+/// Describe the one-time gradient search separately from later moves or generations.
+pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
     if let Some(batch) = &report.ensemble {
         let stats = &batch.statistics;
         let result = match (batch.selected_seed, report.trial_score) {
@@ -1710,10 +1760,20 @@ pub fn gradient_summary(report: &GradientReport) -> String {
                 report.score_before
             ),
             _ if stats.skipped == stats.attempted => "initial fit met the target".into(),
+            _ if request.evolution.is_some() => "standard population used".into(),
             _ => "initial structure retained".into(),
         };
+        let label = match &request.evolution {
+            Some(settings) => format!(
+                "{} · gradient fits seeded {} of {} members",
+                request.mode().label(),
+                stats.accepted.min(settings.population),
+                settings.population
+            ),
+            None => "Gradient fit".to_owned(),
+        };
         return format!(
-            "Gradient fit · {} of {} starts improved · {} · {result}",
+            "{label} · {} of {} starts improved · {} · {result}",
             stats.accepted,
             stats.attempted,
             crate::text::plural(batch.total_steps, "proposal")
@@ -1739,7 +1799,7 @@ pub fn gradient_summary(report: &GradientReport) -> String {
 
 pub fn gradient_spread(report: &GradientReport) -> Option<String> {
     let stats = &report.ensemble.as_ref()?.statistics;
-    if stats.skipped == stats.attempted {
+    if stats.attempted == 1 || stats.skipped == stats.attempted {
         return None;
     }
     if stats.accepted < 2 {
@@ -1877,6 +1937,8 @@ pub fn export(
     let p = &saved.progress;
     let unit = saved.request.unit();
     let method = saved.request.mode().label();
+    let seeded = saved.request.evolution.is_some() && saved.gradient_report().is_some();
+    let initialization = if seeded { " with gradient seeds" } else { "" };
     let mut trace = create_csv(directory, "search-history.csv")?;
     let retained = if saved.request.evolution.is_some() {
         writeln!(trace, "generation,best_score,mean_score,diversity_angstrom,local_attempts,local_accepted,local_constraint_rejected")
@@ -1930,7 +1992,7 @@ pub fn export(
         }
     };
     let mut report = format!(
-        "# {method} result\n\n{} · {} · {} of {} {unit} completed\n\n\
+        "# {method} result{initialization}\n\n{} · {} · {} of {} {unit} completed\n\n\
         | Quantity | Value |\n| --- | ---: |\n\
         | Initial objective | {:.10} |\n| Best objective | {:.10} |\n\
         | Structural penalty at the best fit | {:.10} |\n\
@@ -1957,9 +2019,12 @@ pub fn export(
         )
         .map_err(|e| e.to_string())?;
         report.push_str(&format!(
-            "\n{}. The [gradient search](gradient-fit.json) uses single-scattering changes with higher orders held fixed. Only a lower exact score including all configured paths and structural penalties can replace the starting coordinates. Gradient proposals count as zero Monte Carlo attempts.\n",
-            gradient_summary(gradient),
+            "\n{}. The [gradient search](gradient-fit.json) uses single-scattering changes with higher orders held fixed. Only candidates that improve the exact initial score, including all configured paths and structural penalties, qualify. Gradient proposals count as zero Monte Carlo attempts.\n",
+            gradient_summary(gradient, &saved.request),
         ));
+        if seeded {
+            report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the gradient search.\n");
+        }
         if let Some(spread) = gradient_spread(gradient) {
             report.push_str(&format!("\n{spread}\n"));
         }
@@ -2103,6 +2168,7 @@ pub(crate) mod tests {
         let (control, events) = spawn(request, previous, path, Action::Optimize);
         loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Restored(_, accept) => accept.send(()).unwrap(),
                 Event::Finished(saved) => {
                     drop(control);
                     saved.validate().unwrap();
@@ -2143,7 +2209,7 @@ pub(crate) mod tests {
         );
         let exported = export(directory.path(), &loaded, None, None).unwrap();
         let note = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
-        assert!(note.contains(&gradient_summary(report)));
+        assert!(note.contains(&gradient_summary(report, &saved.request)));
         assert!(note.contains(&gradient_spread(report).unwrap()));
         let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
         assert_eq!(
@@ -2213,7 +2279,7 @@ pub(crate) mod tests {
             report
         );
         let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
-        assert!(markdown.contains(&gradient_summary(report)));
+        assert!(markdown.contains(&gradient_summary(report, &saved.request)));
 
         let resumed = run_to_completion(
             loaded.request.clone(),
@@ -2222,6 +2288,107 @@ pub(crate) mod tests {
         );
         assert_eq!(resumed.progress.completed, 2);
         assert_eq!(resumed.gradient_report(), Some(report));
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn seeded_population_runs_generations_and_resumes_from_generation_zero() {
+        let directory = tempfile::tempdir().unwrap();
+        for (local_steps, starts) in [(0, 1), (1, 8), (0, 32)] {
+            let mut request = request();
+            request.evolution = Some(EvolutionSettings {
+                population: 3,
+                elite: 1,
+                generations: 2,
+                local_steps,
+                ..Default::default()
+            });
+            let tracking = request.structural.as_mut().unwrap();
+            tracking.stride = 1;
+            tracking.generations = true;
+            let path = directory.path().join("seeded.json");
+            let action = Action::SeedEvolution { starts };
+            let (_control, events) = spawn(request.clone(), None, path.clone(), action);
+            let initial = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Saved(saved) => saved,
+                Event::Error(e) => panic!("{e}"),
+                _ => panic!("The first checkpoint must contain the seeded population"),
+            };
+            initial.validate().unwrap();
+            assert_eq!(initial.progress.completed, 0);
+            assert_eq!(initial.progress.local_attempts, 0);
+            assert_eq!(
+                initial.progress.initial.structures,
+                request.problem.structures
+            );
+            let report = initial.gradient_report().unwrap();
+            let stats = &report.ensemble.as_ref().unwrap().statistics;
+            assert_eq!(stats.attempted, starts);
+            assert_eq!(
+                stats.shell,
+                Some(request.structural.as_ref().unwrap().range)
+            );
+            assert_eq!(
+                report.settings.jitter,
+                if starts == 1 { 0.003 } else { 0.015 }
+            );
+            assert_eq!(
+                report.score_before,
+                initial.progress.initial.evaluation.score
+            );
+            if let Some(score) = stats.score {
+                assert!(initial.progress.best.evaluation.score <= score.min);
+            }
+            loop {
+                match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                    Event::Finished(_) => break,
+                    Event::Error(e) => panic!("{e}"),
+                    Event::Progress(_) => {}
+                    _ => panic!("Generations should start automatically after seeding"),
+                }
+            }
+            let finished = load_run(&path).unwrap();
+            assert_eq!(finished.progress.completed, 2);
+            assert_eq!(finished.progress.local_attempts, 4 * local_steps);
+            assert_eq!(finished.gradient_report(), Some(report));
+            let restored: SavedRun =
+                serde_json::from_value(serde_json::to_value(&initial).unwrap()).unwrap();
+            let resumed = run_to_completion(
+                request.clone(),
+                Some(Box::new(restored)),
+                directory.path().join("resumed.json"),
+            );
+            assert_eq!(
+                serde_json::to_value(&finished.checkpoint).unwrap(),
+                serde_json::to_value(&resumed.checkpoint).unwrap()
+            );
+            let exported = export(directory.path(), &resumed, None, None).unwrap();
+            let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+            assert!(markdown.contains(&gradient_summary(report, &request)));
+            assert!(markdown.contains("with gradient seeds"));
+            let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
+            assert_eq!(
+                &serde_json::from_slice::<GradientReport>(&json).unwrap(),
+                report
+            );
+
+            let mut inconsistent = finished.clone();
+            Arc::make_mut(&mut inconsistent.progress.initial)
+                .evaluation
+                .score += 1.;
+            assert!(
+                inconsistent
+                    .validate()
+                    .unwrap_err()
+                    .contains("gradient baseline")
+            );
+            let (_control, events) = spawn(request, Some(initial), path.clone(), action);
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(60)).unwrap(),
+                Event::Error(message) if message.contains("new session")
+            ));
+            assert_eq!(load_run(&path).unwrap().progress.completed, 2);
+        }
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -2240,6 +2407,7 @@ pub(crate) mod tests {
             request.structural.as_mut().unwrap().stride = 1;
             request.structural.as_mut().unwrap().generations = true;
             let all = run_to_completion(request.clone(), None, directory.path().join("all.json"));
+            assert!(all.gradient_report().is_none());
             let mut partial = request.clone();
             partial.set_limit(2);
             let first = run_to_completion(partial, None, directory.path().join("first.json"));
@@ -2381,6 +2549,7 @@ pub(crate) mod tests {
                 .is_none()
         );
         let old: Draft = serde_json::from_str("{}").unwrap();
+        assert!(!draft.seed_evolution && !old.seed_evolution);
         assert!(!old.refine_energy);
     }
 
@@ -2491,6 +2660,17 @@ pub(crate) mod tests {
         let mut draft = Draft::default();
         draft.ranges.rmin = 1.2;
         assert!(draft.validate_form(&spectrum, configuration).is_ok());
+        draft.gradient_starts = 4;
+        assert!(
+            draft
+                .validate_form(&spectrum, configuration)
+                .unwrap_err()
+                .contains("gradient starts")
+        );
+        draft.search = search::Mode::Genetic;
+        assert!(draft.validate_form(&spectrum, configuration).is_ok());
+        draft.search = search::Mode::Rmc;
+        draft.gradient_starts = 1;
         draft.ranges.rmin = 0.1;
         assert!(
             draft
@@ -3326,6 +3506,7 @@ pub(crate) mod tests {
         );
         let continued = loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Restored(_, accept) => accept.send(()).unwrap(),
                 Event::Finished(s) => break s,
                 Event::Error(e) => panic!("{e}"),
                 _ => {}
@@ -3397,21 +3578,16 @@ pub(crate) mod tests {
             Action::Preview,
         );
         control.stop();
-        let mut retained_before_preparation = false;
         loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-                Event::Saved(saved) => {
-                    assert_eq!(saved.progress.best.as_ref(), good.progress.best.as_ref());
-                    retained_before_preparation = true;
-                }
-                Event::Stopped | Event::Finished(_) => break,
+                Event::Stopped => break,
+                Event::Restored(_, _) => {}
                 Event::Error(error) => {
                     panic!("An explicit stop must not be a backend error: {error}")
                 }
-                _ => {}
+                _ => panic!("A cancelled restore must not publish a continuation"),
             }
         }
-        assert!(retained_before_preparation);
         assert_eq!(
             serde_json::to_value(load_run(&stopped_path).unwrap()).unwrap(),
             serde_json::to_value(good).unwrap(),

@@ -453,6 +453,73 @@ fn all_objectives_compare_whitened_residuals_and_fourier_matches_existing_engine
 }
 
 #[test]
+fn large_cells_keep_valid_mutations_and_preserve_legacy_replay() {
+    let (mut p, mut s) = (problem(), settings());
+    let atoms = &mut p.structures[0].configuration.atoms;
+    atoms.extend((2..256).map(|i| Atom {
+        atomic_number: 29,
+        position: [3. * i as f64, 0., 0.],
+    }));
+    s.moves.movable_atoms = (1..256).collect();
+    s.moves.step_size = 0.05;
+    s.moves.max_displacement = Some(0.2);
+    let mut calc = Toy::default();
+    let e = EvolutionSettings {
+        population: 6,
+        elite: 1,
+        generations: 1,
+        ..Default::default()
+    };
+    let fresh = EvolutionSession::new(&p, &s, &e, &mut calc).unwrap();
+    let original = &p.structures[0].configuration.atoms;
+    let check_changes = |run: &EvolutionSession| {
+        let mut changed = 0;
+        for state in run.population() {
+            let atoms = &state.structures[0].configuration.atoms;
+            assert_eq!(atoms[0], original[0]);
+            for (atom, reference) in atoms.iter().zip(original) {
+                let distance_squared: f64 = atom
+                    .position
+                    .iter()
+                    .zip(reference.position)
+                    .map(|(a, b)| (a - b).powi(2))
+                    .sum();
+                assert!(distance_squared <= 0.2 * 0.2);
+                changed += usize::from(distance_squared > 0.);
+            }
+        }
+        assert!(changed > 0);
+    };
+    check_changes(&fresh);
+    // Start both versions with exactly the same population and RNG. Under
+    // the old rule any one atom outside the sphere rejects all the others.
+    let uniform = EvolutionSession::new(
+        &p,
+        &s,
+        &EvolutionSettings {
+            mutation_probability: 0.,
+            ..e.clone()
+        },
+        &mut calc,
+    )
+    .unwrap();
+    let mut data = serde_json::to_value(uniform.checkpoint()).unwrap();
+    data["settings"]["mutation_probability"] = serde_json::json!(e.mutation_probability);
+    assert_eq!(data["version"], 2);
+    let mut current =
+        EvolutionSession::resume(serde_json::from_value(data.clone()).unwrap(), &mut calc).unwrap();
+    let record = current.step(&mut calc).unwrap().unwrap();
+    assert_eq!(record.constraint_fallbacks, 0);
+    check_changes(&current);
+    data["version"] = serde_json::json!(1);
+    let mut legacy =
+        EvolutionSession::resume(serde_json::from_value(data).unwrap(), &mut calc).unwrap();
+    let record = legacy.step(&mut calc).unwrap().unwrap();
+    assert_eq!(record.constraint_fallbacks, e.population - e.elite);
+    assert_eq!(legacy.population(), uniform.population());
+}
+
+#[test]
 fn evolutionary_elitism_resume_diversity_and_failure_are_transactional() {
     let (p, s) = (problem(), settings());
     let e = EvolutionSettings {
