@@ -1372,9 +1372,9 @@ impl XASSpectrum {
     /// before calculation, for MBACK (which checks its own regions) and for the
     /// legacy `ndarray-compat` backend. Calculates nothing.
     pub fn range_adjustments(&self) -> Vec<super::ranges::RangeAdjustment> {
-        let mut adjustments = Vec::new();
         #[cfg(not(feature = "ndarray-compat"))]
         if let Some(energy) = &self.energy {
+            let mut adjustments = Vec::new();
             if let Some(normalization::NormalizationMethod::PrePostEdge(method)) =
                 &self.normalization
             {
@@ -1387,8 +1387,9 @@ impl XASSpectrum {
                     adjustments.extend(method.range_adjustments(energy));
                 }
             }
+            return adjustments;
         }
-        adjustments
+        Vec::new()
     }
 
     /// Reasons not to trust the calculated normalization (since 0.2.15).
@@ -1739,7 +1740,8 @@ pub mod tests {
         let test_file = String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS.dat";
         let mut xafs_group = io::load_spectrum_QAS_trans(&test_file).unwrap();
 
-        let _ = xafs_group.normalize();
+        xafs_group.normalize().unwrap();
+        assert!(xafs_group.range_adjustments().is_empty());
 
         let reference_path =
             String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS_pre_post_edge_expected.dat";
@@ -1752,6 +1754,24 @@ pub mod tests {
         norm.iter()
             .zip(expected_norm.iter())
             .for_each(|(x, y)| assert_abs_diff_eq!(x, y, epsilon = TEST_TOL_LESS_ACC));
+    }
+
+    #[test]
+    #[cfg(not(feature = "ndarray-compat"))]
+    fn range_adjustments_report_only_calculated_limits() {
+        let test_file = String::from(TOP_DIR) + "/tests/testfiles/Ru_QAS.dat";
+        let mut spectrum = io::load_spectrum_QAS_trans(&test_file).unwrap();
+        spectrum
+            .set_normalization_method(normalization::NormalizationMethod::default())
+            .unwrap();
+        assert!(spectrum.range_adjustments().is_empty());
+
+        spectrum.normalize().unwrap();
+        let end = spectrum.energy.as_ref().unwrap().as_slice().last().unwrap();
+        let used = end - spectrum.e0().unwrap();
+        assert!(spectrum.range_adjustments().iter().any(|a| {
+            a.field == "norm_end" && a.requested == 2000.0 && (a.used - used).abs() < 1e-9
+        }));
     }
 
     #[test]
