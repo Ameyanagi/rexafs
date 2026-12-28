@@ -3,9 +3,10 @@
 ## Preview, run and recover a fit
 
 For a first coordinate fit in the **unreleased desktop**, choose **RMC** with
-unpolarized scattering and a fixed theoretical energy shift ΔE₀. In **3 · Fit
-settings**, leave **Gradient paths** on **Single + double**, **Gradient starts**
-at **1** and **Refinement passes** off. Select **Gradient fit**.
+unpolarized scattering. In **3 · Fit settings**, select **Gradient fit**.
+New fits use **Single + double**, **1** start, up to **4** extra passes
+and **ΔE₀ → Refine**. For a quick fit, turn **Structure passes** off.
+If you already know the theoretical energy shift, choose **Fixed**.
 The [live view](#following-a-gradient-fit) opens automatically.
 
 The default fit uses pair distances and bond angles to propose new atomic
@@ -31,8 +32,8 @@ Older [projects](../crates/rexafs-gui/src/rmc_fitting.rs) and
 without a path choice retain **Single**. To compare choices, start a new fit
 from the same input and seed. Resuming continues the saved run.
 
-To refine the best start, choose **4** or **32** refinement
-passes before fitting. Each pass starts from the latest checked structure.
+Choose **32** under **Structure passes** for a longer search.
+Each pass starts from the best checked structure and its matching ΔE₀.
 The app stops early when a pass fails to improve the full score. **Results**
 shows the original and checked scores. Zero attempts means that no Monte Carlo
 moves have run. Choose **Start RMC** only if you want to continue.
@@ -148,10 +149,10 @@ counts to see what is happening between changes to the fit plot.
 
 | Operation | What to watch |
 | --- | --- |
-| **Input spectrum** | The app builds paths and electronic tables, then calculates the absorber spectra. The first completed spectrum for the whole structure is check 0. |
+| **Input spectrum** | The app builds paths and electronic tables, then calculates the absorber spectra. With **Refine**, the app scans, narrows and verifies the initial ΔE₀. Check 0 is the verified starting score. |
 | **Derivatives** | The app builds distance tables, ranks paths if requested, and calculates how the signal changes with position. The site count tracks scanning. Several paths can share a derivative, so calculations can continue after the last site is scanned. |
 | **Trial moves** | The counter shows proposed moves and how many lowered the estimated loss. The trial limit is a maximum. These moves still need a full check. |
-| **Full check** | The app assembles the spectrum for every absorber and includes the configured paths and structural penalties. If a shorter move is tried, the retry number increases and the site counter starts again. |
+| **Full check** | The app assembles the spectrum for every absorber and includes the configured paths and structural penalties. With **Refine**, the app checks nearby shifts and verifies any change on its own grid. A shorter retry resets the site counter. |
 
 The progress bar applies to the current operation. It appears when the
 amount of work or the trial limit is known. Derivative calculations show
@@ -163,15 +164,24 @@ The [progress plot](../crates/rexafs-gui/src/app/shell/rmc/gradient_view.rs)
 tracks the lowest objective so far. Separate points mark trials that did
 not improve it. The vertical axis switches to a logarithmic scale when all
 scores are positive and span more than a factor of ten. The spectrum and
-R residual always describe the structure with the best objective. They
-can stay fixed while the latest score changes. A pass can require several
-checks. The quick approximate steps between checks do not produce points.
+R residuals always describe the structure with the best objective.
+**Fixed ΔE₀** means every pass holds the input shift constant.
+**Refined ΔE₀** shows the shift retained with the best structure.
+These values can stay fixed while the latest score changes. A structure
+pass can require several checks. The quick approximate steps between
+checks do not produce points.
+
+**Fit range residual** covers the whole selected interval.
+**Outer 1 Å residual** covers just its last ångström. The two values
+can move in opposite directions. The line below the cards explains
+how much of the outer error comes from phase differences that the
+magnitude plot hides. See the [copper example](validation/2026-12-28-path-gradients/README.md#energy-shift-and-phase-error).
 
 **Cancel gradient fit** discards the preview and restores the last saved
 run, if any. After a fit finishes, use **Results → Gradient progress** to
 review it, even after opening its checkpoint. With multiple starts, the
-saved plot shows only the selected start and its extra passes. The live
-plot covers all starts. To continue, choose **Fit plots → Start RMC**.
+saved plot shows the selected start and any extra passes. If none improved
+the starting score it shows the first start. The live plot covers all starts. To continue, choose **Fit plots → Start RMC**.
 After Monte Carlo moves begin, use **Convergence** to follow the chain.
 See the [desktop copper example](validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å).
 
@@ -198,6 +208,14 @@ the window is wider than 1 Å. Very weak or missing measured power can make
 this ratio unavailable or sensitive to noise. This diagnostic uses the same
 k window and weight as the plots. The objective separately applies its R
 window, normalization and any structural penalties.
+
+For measured and fitted complex values Y and F, the squared error splits
+into the squared magnitude difference `(|F| − |Y|)²` and the phase term
+`2 |F| |Y| (1 − cos(Δφ))`, where Δφ is their phase difference in radians.
+The phase share divides the summed phase term by the total squared error
+in the outer interval. It describes what fraction of that error would be
+removed by aligning phases at the current magnitudes. It is undefined for
+a perfect fit and does not identify the physical cause of the mismatch.
 
 **Maximum displacement (Å)** limits each atom's distance from its own
 original position across the entire run. The desktop default is 0.20 Å.
@@ -426,15 +444,33 @@ This is a numerical limit. Review it against your reference spectrum.
 Changing the fit window later leaves the search bounds unchanged. If a
 saved or edited scan exceeds the available range, adjust its bounds in
 **Advanced settings** or revise the fit window before estimating again.
+New drafts use a 1 Å⁻¹ taper and an upper limit of +8 eV for both searches
+until a spectrum supplies its transform settings. A calibration preview
+can be reused after switching search modes if its scientific inputs and
+the electronic support needed for its scan are unchanged.
 
-**ΔE₀: Fixed / Refine** selects optional energy refinement for a new run. **Fixed**
-is the default and preserves existing projects. **Refine** keeps S₀² fixed,
-searches ΔE₀ before the first coordinate move and then updates it periodically.
-**Advanced → Energy refinement** exposes inclusive bounds in eV and the update
-interval (250 attempts initially). The initial grid uses 0.5 eV spacing; subsequent
-local grids cover ±1 eV at 0.1 eV spacing. These are numerical settings, not
-uncertainties. Bounds must preserve the full Fourier taper. The measured spectrum's
+New desktop RMC drafts select **ΔE₀ → Refine**. **Fit ΔE₀** supplies
+the initial theoretical shift in eV. **Fixed** holds that value throughout
+the fit. Saved choices are preserved, and older projects without a choice
+open with **Fixed**. Both settings keep S₀² fixed. The measured spectrum's
 energy alignment and normalization E₀ are unchanged.
+
+- **Gradient fit** calibrates the input once, then [refines ΔE₀ locally](rmc-gradient.md#refine-the-energy-shift)
+  at every full check, including a shorter retry. The shift stays fixed during
+  the fast coordinate trials. Turning off extra passes still checks the
+  starting proposal. A rejected structure leaves the previous shift in place.
+- **Run RMC** calibrates the input on a new run. After a gradient fit,
+  **Start RMC** continues from the retained structure and shift. The
+  **RMC interval** in **Advanced → Energy refinement** controls subsequent
+  updates, initially every 250 attempts including rejections.
+- **Genetic / EA** and **Hybrid EA–RMC** use **Fixed**. Returning to RMC
+  restores your preference.
+
+The [energy search](../crates/rexafs/src/xafs/rmc/energy_refinement.rs)
+uses a 0.5 eV grid across the inclusive bounds, then searches within
+±1 eV of the best shift in 0.1 eV steps. Later checks use the local grid.
+The spacing controls numerical resolution. Bounds must preserve the
+full Fourier taper. Check a result at a bound against your calibration.
 
 Results display the best structure's matching ΔE₀ and fixed S₀², with a warning if
 the shift touches a bound. Only decreases verified by the full objective are kept.
@@ -728,9 +764,10 @@ Fourier R includes scattering phase shifts and is not an exact bond distance, so
 absence of this message does not establish adequate model coverage. Increasing
 the path radius can substantially increase calculation cost.
 
-S₀² and theoretical ΔE₀ remain fixed during coordinate-only RMC. Calibrate them
-with an appropriate reference or a justified path fit before structural
-refinement; the core calibration workflows are described in
+With **Fixed**, S₀² and theoretical ΔE₀ remain constant during coordinate
+fitting. With **Refine**, only ΔE₀ can change alongside the structure.
+Check both against an appropriate reference or a justified path fit before
+interpreting the result. The core calibration workflows are described in
 [the search guide](rmc-search-upgrade.md#four-parameter-first-shell-calibration).
 A completed attempt budget or numerical plateau does not establish physical
 accuracy or a unique structure. These messages are display changes; existing

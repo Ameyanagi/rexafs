@@ -78,22 +78,49 @@ impl RunPhase {
         &self,
         sites: usize,
         calc: &engine::CalculationProgress,
+        refine_energy: bool,
     ) -> (String, String, Option<f32>, Option<gradient_view::Stage>) {
         let mut title = self.label().to_owned();
         let elapsed =
             |activity: &str| format!("{activity} · {:.0} s elapsed", calc.elapsed_seconds);
         let mut fraction = None;
         let mut stage = None;
+        let calibrating = refine_energy
+            && matches!(
+                self,
+                Self::Gradient { .. } | Self::Previewing | Self::Preparing
+            );
+        let batches = if calibrating { 4 } else { 1 };
         if sites > 0 && calc.cache.requests < sites as u64 {
             if matches!(self, Self::Gradient { .. } | Self::Seeding { .. }) {
                 stage = Some(gradient_view::Stage::Input);
             }
-            fraction = Some(calc.cache.requests as f32 / sites as f32);
+            fraction = Some(calc.cache.requests as f32 / (sites * batches) as f32);
             title.push_str(&format!(
                 " · {} / {} sites calculated",
                 count(calc.cache.requests as usize),
                 count(sites)
             ));
+        } else if calibrating && sites > 0 && calc.cache.requests < (batches * sites) as u64 {
+            // The one-dataset desktop session first calculates the input.
+            // Each energy grid then shares one batch, followed by verification.
+            let done = calc.cache.requests as usize;
+            let action = match done / sites {
+                1 => "Scanning the ΔE₀ range",
+                2 => "Refining the initial ΔE₀",
+                _ => "Verifying the initial ΔE₀",
+            };
+            let progress = done % sites;
+            return (
+                title,
+                elapsed(&format!(
+                    "{action} · {} / {} sites",
+                    count(progress),
+                    count(sites)
+                )),
+                Some(done as f32 / (sites * batches) as f32),
+                matches!(self, Self::Gradient { .. }).then_some(gradient_view::Stage::Input),
+            );
         } else {
             // The worker owns one calculator. Its counters include checked
             // starts and passes that left the structure unchanged.
@@ -122,7 +149,7 @@ impl RunPhase {
                     && calc.gradient_passes < passes
                 {
                     title.push_str(&format!(
-                        " · Refinement pass {} of {passes}",
+                        " · Structure pass {} of {passes}",
                         calc.gradient_passes + 1
                     ));
                 }
@@ -485,12 +512,7 @@ impl StudioApp {
         }
         self.rmc.scene = None;
         if mode == FitMode::Rmc {
-            if !self.rmc.project.spectrum_defaults_applied
-                && self.rmc.project.saved.is_none()
-                && self.spectrum.is_some()
-            {
-                self.use_rmc_spectrum_ranges(cx);
-            }
+            self.initialize_rmc_ranges(cx);
             self.rmc.path_page = Some(self.stage_view.fit_step);
             self.stage_view.fit_step = self.rmc.page.unwrap_or(FitStep::Structure);
         } else {
@@ -569,8 +591,11 @@ impl StudioApp {
                 }
             }
         } else if let Some(calc) = &calculation {
-            (title, detail, fraction, stage) =
-                phase.preparation_progress(request.absorbers().len(), calc);
+            (title, detail, fraction, stage) = phase.preparation_progress(
+                request.absorbers().len(),
+                calc,
+                request.settings.energy_refinement.is_some(),
+            );
         } else if matches!(phase, RunPhase::Gradient { .. }) {
             stage = Some(gradient_view::Stage::Input);
             detail = "Preparing the initial spectrum · 0 s elapsed".into();
@@ -603,7 +628,9 @@ impl StudioApp {
             .child(
                 Control::new(
                     div().id("rmc-progress"),
-                    if detail.is_empty() {
+                    if let Some(stage) = stage {
+                        format!("{title} · {} · {detail}", stage.label())
+                    } else if detail.is_empty() {
                         title.clone()
                     } else {
                         format!("{title} · {detail}")
@@ -708,7 +735,7 @@ impl StudioApp {
             }
         }
         div().flex_none().flex().flex_col().child(bar).when_some(
-            fraction.filter(|v| *v > 0.),
+            fraction.filter(|v| *v > 0.).map(|v| v.min(1.)),
             |d, width| {
                 d.child(
                     div()
@@ -1122,6 +1149,28 @@ impl StudioApp {
         })
         .detach();
     }
+    pub(crate) fn initialize_rmc_ranges(&mut self, cx: &mut Context<Self>) {
+        if self.rmc.project.spectrum_defaults_applied
+            || self.rmc.project.saved.is_some()
+            || self.rmc.is_active()
+            || self
+                .spectrum
+                .as_ref()
+                .is_none_or(|s| s.k().is_none() || s.chi().is_none())
+        {
+            return;
+        }
+        // Users can edit the form before processing finishes. Keep pending
+        // edits and ranges loaded from older projects.
+        let Ok(draft) = self.pending_rmc_draft(cx) else {
+            return;
+        };
+        if draft.transform_settings.is_some() || draft.ranges != engine::Draft::default().ranges {
+            return;
+        }
+        self.rmc.project.draft = draft;
+        self.use_rmc_spectrum_ranges(cx);
+    }
     fn use_rmc_spectrum_ranges(&mut self, cx: &mut Context<Self>) {
         let recipe = self.ui_params().clone();
         let result = self
@@ -1267,9 +1316,7 @@ impl StudioApp {
         let Some(summary) = self.structure.summary.clone() else {
             return;
         };
-        if !self.rmc.project.spectrum_defaults_applied && self.spectrum.is_some() {
-            self.use_rmc_spectrum_ranges(cx);
-        }
+        self.initialize_rmc_ranges(cx);
         self.rmc.fields.clear();
         self.rmc.texts.clear();
         self.rmc.project.configuration = None;
@@ -1320,6 +1367,9 @@ impl StudioApp {
                         tab.track_focus(results_focus)
                     })
                     .on_click(cx.listener(move |app, _, _, cx| {
+                        if dest == FitStep::Model {
+                            app.initialize_rmc_ranges(cx);
+                        }
                         app.stage_view.fit_step = dest;
                         app.rmc.scene = None;
                         cx.notify();
@@ -1383,6 +1433,7 @@ impl StudioApp {
                     .when(error.contains("max_total_paths"), |bar| bar.child(
                         button(&t, "rmc-path-settings", "Path limit…", false).flex_shrink_0()
                             .on_click(cx.listener(|app, _, _, cx| {
+                                app.initialize_rmc_ranges(cx);
                                 app.stage_view.fit_step = FitStep::Model;
                                 app.rmc.scene = None;
                                 cx.notify();
@@ -1427,6 +1478,9 @@ impl StudioApp {
                     .child(
                         button(&t, "rmc-back-setup", label, true).on_click(cx.listener(
                             move |app, _, window, cx| {
+                                if setup == FitStep::Model {
+                                    app.initialize_rmc_ranges(cx);
+                                }
                                 app.stage_view.fit_step = setup;
                                 app.rmc.scene = None;
                                 app.focus_after_rmc_action(window, cx);
@@ -1488,7 +1542,7 @@ impl StudioApp {
             let is_cell = step == FitStep::Calculate;
             let search = self.rmc.project.draft.search;
             let evolutionary = search != engine::search::Mode::Rmc;
-            let refine_energy = self.rmc.project.draft.refine_energy;
+            let refine_energy = self.rmc.project.draft.refines_energy();
             let mut panel = div()
                 .id("rmc-settings")
                 .flex_1()
@@ -1632,10 +1686,8 @@ impl StudioApp {
                     }
                     panel = panel.child(row("Use gradients", toggle)).child(hint(
                         &t,
-                        if refine_energy {
-                            "Genetic and hybrid searches require fixed ΔE₀. Choose Fixed under Amplitude and energy, or return to RMC to refine ΔE₀."
-                        } else if !available {
-                            "Gradients require unpolarized scattering and fixed ΔE₀."
+                        if !available {
+                            "Gradients require unpolarized scattering."
                         } else if seeded {
                             "Checked fits seed the population. Gradients refine each new best structure."
                         } else {
@@ -1748,9 +1800,9 @@ impl StudioApp {
                             off,
                         )
                         .name_if_empty(if off {
-                            "Refinement passes off".to_owned()
+                            "Structure passes off".to_owned()
                         } else {
-                            format!("Up to {passes} refinement passes")
+                            format!("Up to {passes} structure passes")
                         })
                         .w(px(42.))
                         .justify_center()
@@ -1771,11 +1823,11 @@ impl StudioApp {
                             })),
                         );
                     }
-                    panel = panel.child(row("Refinement passes", choices));
+                    panel = panel.child(row("Structure passes", choices));
                     panel = panel.child(hint(
                         &t,
                         if selected == 0 {
-                            "One quick fit. For higher R, try 4 refinement passes and check the final 1 Å in Results → High R."
+                            "One quick fit. For higher R, try 4 structure passes and check the final 1 Å in Results → High R."
                         } else {
                             "Gradient fit refines the best start until it meets the target or stops improving. Start RMC separately in Results."
                         },
@@ -1783,7 +1835,7 @@ impl StudioApp {
                 } else if !evolutionary {
                     panel = panel.child(hint(
                         &t,
-                        "To use Gradient fit, choose fixed ΔE₀ and unpolarized scattering.",
+                        "To use Gradient fit, choose unpolarized scattering.",
                     ));
                 }
                 panel = panel
@@ -1857,6 +1909,7 @@ impl StudioApp {
                     .child(row("ΔE₀", segmented(&t)
                         .child(describe(&t, segment(&t, "rmc-energy-fixed", "Fixed", !refine_energy, true),
                             "S₀² and ΔE₀ stay fixed throughout the search.")
+                            .disabled(evolutionary)
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.rmc.project.draft.refine_energy = false; cx.notify();
                             })))
@@ -1864,14 +1917,21 @@ impl StudioApp {
                             if evolutionary {
                                 "Select RMC to refine ΔE₀. Genetic and hybrid searches require Fixed."
                             } else {
-                                "Refines theory ΔE₀ with S₀² fixed. Bounds and interval are in Advanced settings."
+                                "Refine the theoretical shift with S₀² fixed. Adjust the bounds in Advanced settings."
                             })
                             .disabled(evolutionary)
                             .when(evolutionary, |d| d.opacity(0.45).cursor_default())
                             .on_click(cx.listener(|app, _, _, cx| {
                                 app.rmc.project.draft.refine_energy = true; cx.notify();
                             })))))
-                    .child(self.rmc.fields[13].clone());
+                    .child(self.rmc.fields[13].clone())
+                    .when(!refine_energy && !evolutionary, |panel| panel.child(hint(&t,
+                        "ΔE₀ stays fixed through every structure pass. Select Refine to update it at each full check."
+                    )))
+                    .when(refine_energy, |panel| panel.child(hint(&t, format!(
+                        "Gradient fit refines ΔE₀ at the start and at each full check. RMC updates it every {} attempts. S₀² stays fixed.",
+                        count(self.rmc.project.draft.energy_refinement.interval)
+                    ))));
                 // Keep keyboard focus across the swap. Distinct action IDs prevent
                 // a delayed accessibility click on Cancel from starting a new estimate.
                 let calibration_focus = self
@@ -2040,7 +2100,7 @@ impl StudioApp {
                                 cx.notify();
                             })),
                         );
-                    if refine_energy && !evolutionary {
+                    if refine_energy {
                         panel = panel.child(section_label(&t, "Energy refinement"));
                         for i in 24..27 {
                             panel = panel.child(self.rmc.fields[i].clone());
@@ -2199,6 +2259,7 @@ impl StudioApp {
                             }
                             FitStep::Model => app.begin_rmc(RunStart::New(run), window, cx),
                             _ => {
+                                app.initialize_rmc_ranges(cx);
                                 app.stage_view.fit_step = FitStep::Model;
                                 app.rmc.scene = None;
                                 app.rmc.advanced = false;
@@ -2321,7 +2382,10 @@ impl StudioApp {
             ("S₀² maximum", d.calibration_amplitude[1]),
             ("ΔE₀ minimum (eV)", d.energy_refinement.bounds[0]),
             ("ΔE₀ maximum (eV)", d.energy_refinement.bounds[1]),
-            ("Every N attempts", d.energy_refinement.interval as f64),
+            (
+                "RMC interval (attempts)",
+                d.energy_refinement.interval as f64,
+            ),
             (
                 "CPU workers",
                 d.workers.unwrap_or_else(engine::available_workers) as f64,
@@ -3911,7 +3975,7 @@ impl StudioApp {
             if preview.needs_refresh() {
                 return Err("Estimate calibration again with this version of ReFEFF.".into());
             }
-            if engine::diagnostics::input_key(&request)? != preview.input {
+            if !preview.matches_request(&request, false)? {
                 return Err(
                     "Inputs changed. Estimate calibration again before applying it.".into(),
                 );
@@ -3933,7 +3997,8 @@ impl StudioApp {
                 &draft,
                 request.source,
             )?;
-            preview.applied_input = Some(engine::diagnostics::input_key(&applied)?);
+            let options = engine::diagnostics::calibration_options(&applied, &preview.settings)?;
+            preview.applied_input = Some(engine::diagnostics::input_key(&applied, Some(options))?);
             self.rmc.project.draft = draft;
             self.rmc.fields.clear();
             self.rmc.texts.clear();
@@ -4021,7 +4086,7 @@ const FIELD_LABELS: [&str; 39] = [
     "S₀² maximum",
     "ΔE₀ minimum",
     "ΔE₀ maximum",
-    "Every N attempts",
+    "RMC interval",
     "CPU workers",
     "Cache memory",
     "Distance min",
@@ -4553,17 +4618,34 @@ mod tests {
             starts: 1,
             passes: 4,
         };
-        let (_, _, fraction, stage) = single.preparation_progress(2, &calc);
+        let (_, _, fraction, stage) = single.preparation_progress(2, &calc, false);
         assert_eq!(fraction, Some(0.5));
         assert_eq!(stage, Some(gradient_view::Stage::Input));
+        for (done, activity) in [(3, "Scanning"), (5, "Refining"), (7, "Verifying")] {
+            calc.cache.requests = done;
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, true);
+            assert!(detail.contains(activity) && detail.contains("ΔE₀"));
+            assert_eq!(fraction, Some(done as f32 / 8.));
+            assert_eq!(stage, Some(gradient_view::Stage::Input));
+        }
+        // Even a one-absorber model should show progress between scans.
+        for phase in [RunPhase::Previewing, RunPhase::Preparing] {
+            for done in 1..=3 {
+                calc.cache.requests = done;
+                let (_, detail, fraction, stage) = phase.preparation_progress(1, &calc, true);
+                assert!(detail.contains("ΔE₀"));
+                assert_eq!(fraction, Some(done as f32 / 4.));
+                assert_eq!(stage, None);
+            }
+        }
         calc.cache.requests = 2;
-        let (_, detail, fraction, _) = single.preparation_progress(2, &calc);
+        let (_, detail, fraction, _) = single.preparation_progress(2, &calc, false);
         assert!(detail.contains("Preparing results"));
         assert_eq!(fraction, None);
         calc.gradient_starts = 1;
         calc.gradient_passes = 3;
-        let (title, _, fraction, _) = single.preparation_progress(2, &calc);
-        assert!(!title.contains("Refinement pass"));
+        let (title, _, fraction, _) = single.preparation_progress(2, &calc, false);
+        assert!(!title.contains("Structure pass"));
         assert_eq!(fraction, None);
 
         #[cfg(feature = "refeff-runner")]
@@ -4575,8 +4657,8 @@ mod tests {
                 sites: 2,
                 calculations: 1024,
             });
-            let (title, detail, fraction, stage) = single.preparation_progress(2, &calc);
-            assert!(title.contains("Refinement pass 4 of 4"));
+            let (title, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
+            assert!(title.contains("Structure pass 4 of 4"));
             assert_eq!(stage, Some(Stage::Derivatives));
             assert!(detail.contains("1,024 path derivatives"));
             assert!(detail.contains("2 / 2 sites scanned"));
@@ -4586,7 +4668,7 @@ mod tests {
                 limit: 64,
                 improved: 7,
             });
-            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc);
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
             assert_eq!(stage, Some(Stage::Moves));
             assert!(detail.contains("32 / 64 trials"));
             assert_eq!(fraction, Some(0.5));
@@ -4595,21 +4677,29 @@ mod tests {
                 total: 2,
                 retry: 1,
             });
-            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc);
+            let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, false);
             assert_eq!(stage, Some(Stage::Check));
             assert!(detail.contains("retry 1"));
             assert!(detail.contains("1 / 2 sites calculated"));
             assert_eq!(fraction, Some(0.5));
+            for (sites, action) in [(1, "Refining"), (2, "Refining"), (3, "Verifying")] {
+                calc.cache.requests = 24;
+                calc.gradient = Some(GradientActivity::Energy { sites, total: 2 });
+                let (_, detail, fraction, stage) = single.preparation_progress(2, &calc, true);
+                assert_eq!(stage, Some(Stage::Check));
+                assert!(detail.contains(action) && detail.contains("ΔE₀"));
+                assert_eq!(fraction, Some(sites as f32 / 4.));
+            }
             calc.gradient = None;
         }
         let seeding = RunPhase::Seeding { starts: 8 };
         calc.gradient_passes = 0;
         calc.gradient_starts = 6;
-        let (title, _, _, _) = seeding.preparation_progress(2, &calc);
+        let (title, _, _, _) = seeding.preparation_progress(2, &calc, false);
         assert!(title.contains("Start 7 of 8"));
         calc.gradient_starts = 8;
         calc.description = "Calculating scattering".into();
-        let (title, detail, fraction, _) = seeding.preparation_progress(2, &calc);
+        let (title, detail, fraction, _) = seeding.preparation_progress(2, &calc, false);
         assert_eq!(title, "Filling the initial population");
         assert_eq!(detail, "Calculating scattering · 7 s elapsed");
         assert_eq!(fraction, None);
@@ -4625,12 +4715,13 @@ mod tests {
     }
 
     #[test]
-    fn gradient_starts_require_fixed_energy_unpolarized_data_and_opt_in_for_evolution() {
+    fn gradient_defaults_refine_energy_and_preserve_the_choice_across_search_modes() {
         let mut draft = engine::Draft::default();
         assert_eq!(draft.gradient_paths, GradientPaths::SingleAndDouble);
         assert_eq!(draft.options.max_legs, 4);
         assert_eq!(draft.enabled_gradient_starts(), Some(1));
-        assert_eq!(draft.enabled_gradient_passes(), Some(0));
+        assert!(draft.refines_energy());
+        assert_eq!(draft.enabled_gradient_passes(), Some(4));
         draft.gradient_paths = GradientPaths::All;
         draft.gradient_starts = 8;
         draft.gradient_passes = 32;
@@ -4641,18 +4732,17 @@ mod tests {
             draft.seed_evolution = true;
             assert_eq!(draft.enabled_gradient_starts(), Some(8));
             assert_eq!(draft.enabled_gradient_passes(), None);
-            draft.refine_energy = true;
-            assert_eq!(draft.enabled_gradient_starts(), None);
-            draft.refine_energy = false;
+            assert!(!draft.refines_energy());
+            assert_eq!(draft.enabled_gradient_starts(), Some(8));
             draft.options.polarization = Some([1., 0., 0.]);
             assert_eq!(draft.enabled_gradient_starts(), None);
             draft.options.polarization = None;
             draft.seed_evolution = false;
         }
         draft.search = engine::search::Mode::Rmc;
-        draft.refine_energy = true;
-        assert_eq!(draft.enabled_gradient_starts(), None);
-        assert_eq!(draft.enabled_gradient_passes(), None);
+        assert!(draft.refines_energy());
+        assert_eq!(draft.enabled_gradient_starts(), Some(8));
+        assert_eq!(draft.enabled_gradient_passes(), Some(32));
         draft.refine_energy = false;
         draft.options.polarization = Some([1., 0., 0.]);
         assert_eq!(draft.enabled_gradient_starts(), None);

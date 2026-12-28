@@ -11,6 +11,9 @@ pub struct Comparison {
     pub full: Option<f64>,
     /// Last 1 Å, omitted if the whole span is at most 1 Å.
     pub outer: Option<f64>,
+    /// Fraction of the outer squared error due to phase differences.
+    /// Undefined for a perfect match or an interval with negligible signal.
+    pub outer_phase_share: Option<f64>,
 }
 
 // Decimal bounds such as 1.14 and 2.14 can span one representable
@@ -34,11 +37,14 @@ pub fn compare(
         let start = grid[..end].partition_point(|&r| r < lower);
         let mut power = 0.;
         let mut error = 0.;
+        let mut magnitude_error = 0.;
         for i in start..end {
             let re = measured.chir_re[i];
             let im = measured.chir_im[i];
             power += re * re + im * im;
-            error += (fitted.chir_re[i] - re).powi(2) + (fitted.chir_im[i] - im).powi(2);
+            let (x, y) = (fitted.chir_re[i], fitted.chir_im[i]);
+            error += (x - re).powi(2) + (y - im).powi(2);
+            magnitude_error += (x.hypot(y) - re.hypot(im)).powi(2);
         }
         // Numerical display floor on mean power in the plotted units. This
         // is independent of FFT sampling density and is not a noise estimate.
@@ -46,21 +52,33 @@ pub fn compare(
             return None;
         }
         let fraction = error / power;
-        (100. * fraction).is_finite().then_some(fraction)
+        if !(100. * fraction).is_finite() {
+            return None;
+        }
+        // |a-b|² = (|a|-|b|)² + 2|a||b|(1-cos(Δφ)). The second term
+        // also vanishes when either magnitude is zero. No phase unwrapping
+        // is needed. Avoid assigning a phase fraction to roundoff alone.
+        let phase = (fraction > f64::EPSILON).then(|| (1. - magnitude_error / error).clamp(0., 1.));
+        Some((fraction, phase))
     };
+    let outer = has_outer_interval(rmin, rmax)
+        .then(|| ratio(rmax - 1.))
+        .flatten();
     Comparison {
         rmin,
         rmax,
-        full: ratio(rmin),
-        outer: if has_outer_interval(rmin, rmax) {
-            ratio(rmax - 1.)
-        } else {
-            None
-        },
+        full: ratio(rmin).map(|(fraction, _)| fraction),
+        outer: outer.map(|(fraction, _)| fraction),
+        outer_phase_share: outer.and_then(|(_, phase)| phase),
     }
 }
 
 impl Comparison {
+    /// Indicate when the outer 1 Å is distinct from the selected fit range.
+    pub fn has_outer(&self) -> bool {
+        has_outer_interval(self.rmin, self.rmax)
+    }
+
     /// Format the same interval percentages for the plot and Markdown report.
     pub fn summary(&self) -> String {
         let interval = |lower: f64, fraction: Option<f64>| {
@@ -69,9 +87,15 @@ impl Comparison {
             format!("{lower:.2}–{:.2} Å {value}", self.rmax)
         };
         let mut text = format!("Complex R residual · {}", interval(self.rmin, self.full));
-        if has_outer_interval(self.rmin, self.rmax) {
+        if self.has_outer() {
             text.push_str(" · ");
             text.push_str(&interval(self.rmax - 1., self.outer));
+            if let Some(share) = self.outer_phase_share {
+                text.push_str(&format!(
+                    " · Phase accounts for {:.1}% of the outer error",
+                    100. * share
+                ));
+            }
         }
         text
     }
@@ -104,6 +128,17 @@ mod tests {
         let comparison = compare(&measured, &fitted, 1.15, 5.);
         assert_eq!(comparison.full, Some(3. / 26.));
         assert_eq!(comparison.outer, Some(2.));
+        assert_eq!(comparison.outer_phase_share, Some(1.));
+        assert!(comparison.summary().contains("100.0% of the outer error"));
+        let mut scaled = measured.clone();
+        scaled.chir_re[4] *= 2.;
+        let amplitude = compare(&measured, &scaled, 1.15, 5.);
+        assert_eq!(amplitude.outer, Some(1.));
+        assert_eq!(amplitude.outer_phase_share, Some(0.));
+        assert_eq!(
+            compare(&measured, &measured, 1.15, 5.).outer_phase_share,
+            None
+        );
         assert!(comparison.summary().contains("4.00–5.00 Å 200.0000%"));
         let narrow = compare(&measured, &fitted, 4., 5.);
         assert_eq!(narrow.full, comparison.outer);

@@ -73,7 +73,8 @@ pub struct Draft {
     /// Number of independent seeded starts for the optional gradient fit.
     pub gradient_starts: usize,
     /// Upper limit on further passes from the best checked gradient start.
-    /// Zero keeps the quick fit. Only the separate RMC gradient fit uses this.
+    /// Four by default for new fits. Zero keeps the quick fit. Only the
+    /// separate RMC gradient fit uses this.
     #[serde(default, skip_serializing_if = "no_passes")]
     pub gradient_passes: usize,
     /// Unreleased. Use checked gradient fits to seed a new genetic or hybrid
@@ -109,19 +110,37 @@ pub struct Draft {
     pub absorber_atoms: String,
     pub s02: f64,
     pub delta_e0: f64,
-    /// Since 0.2.11: opt in to fixed-S₀² energy refinement. Old projects stay fixed.
+    /// Refine theory ΔE₀ with fixed S₀² for new RMC and gradient fits.
+    /// Projects predating this setting keep their original fixed calibration.
+    #[serde(default)]
     pub refine_energy: bool,
+    #[serde(default)]
     pub energy_refinement: EnergyRefinement,
+    #[serde(default = "legacy_scan_bounds")]
     pub calibration_range: [f64; 2],
     pub calibration_step: f64,
     pub calibration_amplitude: [f64; 2],
     pub options: RefeffOptions,
+    #[serde(default = "legacy_rmc_ranges")]
     pub ranges: FitRanges,
     /// Copied Transform window and sampling settings. Older projects retain the
     /// historical fitting defaults until Use spectrum ranges is selected.
     pub transform_settings: Option<rexafs::xafs::fitting::FeffFitTransform>,
     pub constraints: Constraints,
 }
+fn legacy_scan_bounds() -> [f64; 2] {
+    EnergyRefinement::default().bounds
+}
+
+fn legacy_rmc_ranges() -> FitRanges {
+    FitRanges {
+        follow_transform: false,
+        follow_window: false,
+        kweights: vec![2.],
+        ..Default::default()
+    }
+}
+
 impl Default for Draft {
     fn default() -> Self {
         Self {
@@ -130,7 +149,7 @@ impl Default for Draft {
             search: search::Mode::Rmc,
             gradient_paths: GradientPaths::default(),
             gradient_starts: 1,
-            gradient_passes: 0,
+            gradient_passes: 4,
             seed_evolution: false,
             evolution: EvolutionSettings {
                 local_steps: 1,
@@ -153,9 +172,15 @@ impl Default for Draft {
             absorber_atoms: String::new(),
             s02: 1.,
             delta_e0: 0.,
-            refine_energy: false,
-            energy_refinement: EnergyRefinement::default(),
-            calibration_range: [-15., 15.],
+            refine_energy: true,
+            // Until a spectrum supplies the actual window, k_min = 2,
+            // dk = 1 and a 0.05 Å⁻¹ margin leave support from 1.45 Å⁻¹.
+            // At 0.5 eV spacing the last supported positive shift is +8 eV.
+            energy_refinement: EnergyRefinement {
+                bounds: [-15., 8.],
+                ..Default::default()
+            },
+            calibration_range: [-15., 8.],
             calibration_step: 0.5,
             calibration_amplitude: [0.5, 1.2],
             options: RefeffOptions {
@@ -163,10 +188,8 @@ impl Default for Draft {
                 ..Default::default()
             },
             ranges: FitRanges {
-                follow_transform: false,
-                follow_window: false,
-                kweights: vec![2.],
-                ..Default::default()
+                dk: 1.,
+                ..legacy_rmc_ranges()
             },
             transform_settings: None,
             constraints: Constraints::default(),
@@ -174,8 +197,14 @@ impl Default for Draft {
     }
 }
 impl Draft {
+    /// Population searches use a common fixed shift. Retain the user's
+    /// preference when switching back to RMC or Gradient fit.
+    pub fn refines_energy(&self) -> bool {
+        self.search == search::Mode::Rmc && self.refine_energy
+    }
+
     pub fn gradient_available(&self) -> bool {
-        !self.refine_energy && self.options.polarization.is_none()
+        self.options.polarization.is_none()
     }
 
     pub fn enabled_gradient_starts(&self) -> Option<usize> {
@@ -191,9 +220,6 @@ impl Draft {
     pub fn evolution_settings(&self) -> Result<Option<EvolutionSettings>, String> {
         if self.search == search::Mode::Rmc {
             return Ok(None);
-        }
-        if self.refine_energy {
-            return Err("Genetic and hybrid search currently require fixed ΔE₀. Disable energy refinement or select RMC.".into());
         }
         let mut settings = self.evolution.clone();
         if self.search == search::Mode::Genetic {
@@ -249,7 +275,7 @@ impl Draft {
             .enabled_gradient_passes()
             .is_some_and(|p| !GRADIENT_PASSES.contains(&p))
         {
-            return Err("Choose Off, 4 or 32 refinement passes.".into());
+            return Err("Choose Off, 4 or 32 structure passes.".into());
         }
         if spectrum.k().is_none() || spectrum.chi().is_none() {
             return Err("Prepare χ(k) in Process › Background before starting RMC.".into());
@@ -263,13 +289,16 @@ impl Draft {
         if !self.delta_e0.is_finite() {
             return Err("Set a finite fit ΔE₀ in eV.".into());
         }
-        if self.refine_energy {
+        if self.refines_energy() {
             self.energy_refinement
                 .validate()
                 .map_err(|e| e.to_string())?;
             let [lo, hi] = self.energy_refinement.bounds;
             if self.delta_e0 < lo || self.delta_e0 > hi {
-                return Err("Starting ΔE₀ must lie inside the refinement bounds.".into());
+                return Err(format!(
+                    "Starting ΔE₀ ({:+.2} eV) is outside {lo:+.2} to {hi:+.2} eV. Adjust the refinement bounds in Advanced settings or choose Fixed.",
+                    self.delta_e0
+                ));
             }
         }
         for (name, value) in [
@@ -337,7 +366,7 @@ impl Draft {
     fn k_support(&self, spectrum: &Spectrum) -> Result<[f64; 2], String> {
         use rexafs::xafs::xafsutils::constants::ETOK;
         let ([first, last], margin) = self.measured_k_window(spectrum)?;
-        let [shift_min, shift_max] = if self.refine_energy {
+        let [shift_min, shift_max] = if self.refines_energy() {
             self.energy_refinement
                 .validate()
                 .map_err(|e| e.to_string())?;
@@ -348,6 +377,11 @@ impl Draft {
         let shifted = first.powi(2) - ETOK * shift_max;
         if shifted < 0. {
             let minimum = (ETOK * shift_max).max(0.).sqrt() + margin;
+            if self.refines_energy() {
+                return Err(format!(
+                    "The ΔE₀ maximum ({shift_max:+.2} eV) needs k min above {minimum:.2} Å⁻¹ to retain the Fourier taper. Increase k min or reduce the maximum in Advanced settings."
+                ));
+            }
             return Err(format!(
                 "This ΔE₀ needs k min above {minimum:.2} Å⁻¹ to retain the Fourier taper. Increase k min or review the calibration."
             ));
@@ -494,16 +528,18 @@ impl Project {
             let step = defaults.calibration_step;
             let lower = ((last * last - 30. * 30.) / ETOK / step).ceil() * step;
             let upper = (first * first / ETOK / step).floor() * step;
-            let bounds = [
-                defaults.calibration_range[0].max(lower),
-                defaults.calibration_range[1].min(upper),
-            ];
-            if self.draft.calibration_range == defaults.calibration_range
+            let [min, max] = EnergyRefinement::default().bounds;
+            let bounds = [min.max(lower), max.min(upper)];
+            if bounds[0] < bounds[1]
+                && self.draft.calibration_range == defaults.calibration_range
                 && self.draft.calibration_step == step
             {
                 self.draft.calibration_range = bounds;
             }
-            if self.draft.energy_refinement == defaults.energy_refinement {
+            if bounds[0] < bounds[1]
+                && (bounds[0]..=bounds[1]).contains(&self.draft.delta_e0)
+                && self.draft.energy_refinement == defaults.energy_refinement
+            {
                 self.draft.energy_refinement.bounds = bounds;
             }
         }
@@ -524,6 +560,10 @@ pub struct Request {
     pub problem: EnsembleProblem,
     pub settings: SessionSettings,
     pub calculator: RefeffOptions,
+    /// Original k limit in Å⁻¹ when the fit expanded it automatically.
+    /// A separate calibration scan derives its own support from this value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured_kmax: Option<f64>,
     pub catalogue: PathCatalogueSettings,
     /// New jobs share exactly matching canonical electronic inputs. Older saved
     /// requests retain historical ordering and calculator identity on resume.
@@ -623,14 +663,17 @@ pub struct GradientTrace {
     pub scores: Vec<f64>,
     pub best: usize,
     pub chi: Arc<[f64]>,
+    /// ΔE₀ in eV for the same best spectrum, present only when refined.
+    pub best_shift: Option<f64>,
 }
 
 impl GradientTrace {
     #[cfg(any(feature = "refeff-runner", test))]
-    fn record(&mut self, score: f64, chi: &[f64]) {
+    fn record(&mut self, score: f64, chi: &[f64], shift: Option<f64>) {
         if self.scores.is_empty() || score < self.scores[self.best] {
             self.best = self.scores.len();
             self.chi = Arc::from(chi);
+            self.best_shift = shift;
         }
         self.scores.push(score);
     }
@@ -654,6 +697,7 @@ impl GradientTrace {
                 .unwrap_or(0),
             scores,
             chi: Arc::from(best.evaluation.datasets[0].chi.as_slice()),
+            best_shift: best.delta_e0.first().copied(),
         }
     }
 }
@@ -1206,7 +1250,7 @@ impl Request {
         let mut dataset = RmcDataset::from_spectrum(spectrum, input).map_err(|e| e.to_string())?;
         dataset.exafs.name = source.label.clone();
         let mut coverage = dataset.exafs.clone();
-        if draft.refine_energy {
+        if draft.refines_energy() {
             coverage.delta_e0 = draft.energy_refinement.bounds[0];
         }
         let theoretical_k = coverage.theoretical_k().map_err(|e| e.to_string())?;
@@ -1227,7 +1271,9 @@ impl Request {
                 movable_atoms,
             },
             constraints: draft.constraints.clone(),
-            energy_refinement: draft.refine_energy.then(|| draft.energy_refinement.clone()),
+            energy_refinement: draft
+                .refines_energy()
+                .then(|| draft.energy_refinement.clone()),
             history_capacity: 10_000,
             ..Default::default()
         };
@@ -1245,6 +1291,7 @@ impl Request {
         Ok(Self {
             problem,
             settings,
+            configured_kmax: (calculator.kmax > draft.options.kmax).then_some(draft.options.kmax),
             calculator,
             catalogue,
             reuse_electronic_inputs: true,
@@ -1530,7 +1577,11 @@ pub fn spawn(
                     worker_gradient
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .record(fit.score, &fit.datasets[0].chi);
+                        .record(
+                            fit.score,
+                            &fit.datasets[0].chi,
+                            state.delta_e0.first().copied(),
+                        );
                 })));
             }
             drive(
@@ -1985,6 +2036,11 @@ pub fn gradient_path_summary(report: &GradientReport, request: &Request) -> Stri
 /// Describe the one-time gradient search separately from later moves or generations.
 pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
     let paths = gradient_path_summary(report, request);
+    let baseline = if report.energy_updates.is_empty() {
+        "input"
+    } else {
+        "calibrated input"
+    };
     let outcome = match report.outcome {
         GradientOutcome::Accepted => "accepted",
         GradientOutcome::AlreadyFit => "skipped, initial fit met the target",
@@ -2010,7 +2066,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
             _ => "no improved start".into(),
         };
         return format!(
-            "Gradient fit · {paths}{starts} · input {:.7e} · {checked} · {} of {} refinement passes · retained gradient score {:.7e}",
+            "Gradient fit · {paths}{starts} · {baseline} {:.7e} · {checked} · {} of {} structure passes · retained gradient score {:.7e}",
             report.score_before,
             refinement.passes.len(),
             refinement.pass_limit,
@@ -2021,7 +2077,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
         let stats = &batch.statistics;
         let result = match (batch.selected_seed, report.trial_score) {
             (Some(seed), Some(score)) => format!(
-                "best seed {seed} · exact score {:.7e} → {score:.7e}",
+                "best seed {seed} · {baseline} {:.7e} → exact score {score:.7e}",
                 report.score_before
             ),
             _ if stats.skipped == stats.attempted => "initial fit met the target".into(),
@@ -2049,7 +2105,7 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
         None => "no exact candidate evaluation".into(),
     };
     format!(
-        "Gradient fit {outcome} · {paths} · {} · exact initial {:.7e} · {candidate}",
+        "Gradient fit {outcome} · {paths} · {} · exact {baseline} {:.7e} · {candidate}",
         crate::text::plural(report.steps, "proposal"),
         report.score_before,
     )
@@ -2313,14 +2369,20 @@ pub fn export(
             }
         };
         report.push_str(&format!(
-            "\n{}. The [gradient search](gradient-fit.json) {model}. The full calculation includes paths with a half-length of at most {} Å and up to {} legs. Only candidates that improve the exact initial score, including structural penalties, qualify. Gradient proposals count as zero Monte Carlo attempts.\n",
+            "\n{}. The [gradient search](gradient-fit.json) {model}. The full calculation includes paths with a half-length of at most {} Å and up to {} legs. Candidates must improve the full starting score after any energy calibration, including structural penalties. Gradient proposals count as zero Monte Carlo attempts.\n",
             gradient_summary(gradient, &saved.request),
             saved.request.catalogue.radius,
             saved.request.catalogue.max_legs,
         ));
         if gradient.settings.paths != GradientPaths::Single && saved.request.catalogue.max_legs > 2
         {
-            report.push_str("\nThe fit estimates derivatives of selected longer paths by displacing coordinates in both directions. Path counts include each direction separately. If the full score rejects a starting fit or a refinement pass with multiple scattering, the search can halve the displacement twice. The JSON records any earlier rejected scores.\n");
+            report.push_str("\nThe fit estimates derivatives of selected longer paths by displacing coordinates in both directions. Path counts include each direction separately. If the full score rejects a starting fit or a structure pass with multiple scattering, the search can halve the displacement twice. The JSON records any earlier rejected scores.\n");
+        }
+        if let Some(calibration) = gradient.energy_updates.first() {
+            report.push_str(&format!(
+                "\nThe starting structure was calibrated at ΔE₀ = {:+.6} eV, giving a full score of {:.7e}. Each full check refines ΔE₀ locally with S₀² fixed. A rejected geometry also discards its shift. The `energy_updates` in [gradient-fit.json](gradient-fit.json) list the initial calibration and the checks for the recorded start and passes, including shorter retries. The before and after scores in each update refer to the same geometry. The RMC interval applies only to subsequent Monte Carlo attempts.\n",
+                calibration.after[0], calibration.score_after,
+            ));
         }
         if gradient.refinement.is_some() {
             report.push_str("\nThe start scores and any spread describe the fits before refinement. Each pass starts from the best checked improvement, tries up to 64 proposals using the selected gradient paths and checks the candidate against the full objective. A missing trial score means no candidate reached that check. Refinement stops at the pass limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
@@ -2368,7 +2430,7 @@ pub fn export(
     if let Some(comparison) = residual {
         report.push_str(&format!(
             "\n**Best fit** · {}\n\n\
-            Each percentage divides the summed squared differences in real and imaginary χ(R) by the measured power in the same interval. Use the experimental and best columns of [the R curves](fit-r.csv), including the lower endpoint and excluding the upper one. The comparison keeps the fit’s k weight and k window and omits the R taper, noise scaling and structural penalties. The objective used for optimization can therefore differ. Empty intervals or negligible measured power give no percentage.\n",
+            Each percentage divides the summed squared differences in real and imaginary χ(R) by the measured power in the same interval. Use the experimental and best columns of [the R curves](fit-r.csv), including the lower endpoint and excluding the upper one. To separate phase and magnitude in the last 1 Å, subtract the squared differences in magnitudes from the squared complex differences, sum over the interval and divide by the summed squared complex differences. This phase share describes the error, not the signal. The comparison keeps the fit’s k weight and k window and omits the R taper, noise scaling and structural penalties. The objective used for optimization can therefore differ. Empty intervals or negligible measured power give no percentage.\n",
             comparison.summary(),
         ));
     }
@@ -2412,10 +2474,7 @@ pub fn export(
     if let Some(preview) = calibration
         && let Some(version) = saved.refeff_version()
         && preview.refeff_version() == Some(version)
-        && {
-            let input = diagnostics::input_key(&saved.request)?;
-            preview.input == input || preview.applied_input.as_ref() == Some(&input)
-        }
+        && preview.matches_request(&saved.request, true)?
     {
         std::fs::write(
             directory.join("calibration-preview.json"),
@@ -2483,14 +2542,25 @@ pub(crate) mod tests {
     }
     pub(crate) fn request() -> Request {
         let spectrum = spectrum();
-        let mut draft = Draft::default();
-        draft.ranges.kmin = 3.;
-        draft.ranges.kmax = 10.;
-        draft.ranges.rmin = 1.2;
-        draft.ranges.rmax = 3.;
-        draft.options.max_legs = 2;
-        draft.options.path_radius = 3.;
-        draft.steps = 8;
+        // Fixed calibration fixture for historical checkpoints and populations.
+        let defaults = Draft::default();
+        let draft = Draft {
+            refine_energy: false,
+            ranges: FitRanges {
+                kmin: 3.,
+                kmax: 10.,
+                rmin: 1.2,
+                rmax: 3.,
+                ..legacy_rmc_ranges()
+            },
+            options: RefeffOptions {
+                max_legs: 2,
+                path_radius: 3.,
+                ..defaults.options
+            },
+            steps: 8,
+            ..defaults
+        };
         let config = Configuration {
             atoms: vec![
                 Atom {
@@ -2542,17 +2612,19 @@ pub(crate) mod tests {
     #[test]
     fn gradient_trace_keeps_the_first_best_curve_across_ties_and_rejections() {
         let mut trace = GradientTrace::default();
-        trace.record(3., &[1., 2.]);
-        trace.record(0.25, &[2., 4.]);
+        trace.record(3., &[1., 2.], Some(0.));
+        trace.record(0.25, &[2., 4.], Some(1.2));
         let earlier = trace.clone();
-        trace.record(0.25, &[8., 9.]);
-        trace.record(2., &[4., 3.]);
+        trace.record(0.25, &[8., 9.], Some(3.));
+        trace.record(2., &[4., 3.], Some(-3.));
+        assert_eq!(trace.best_shift, Some(1.2));
         assert_eq!(trace.scores, [3., 0.25, 0.25, 2.]);
         assert_eq!(trace.best, 1);
         assert!(Arc::ptr_eq(&trace.chi, &earlier.chi));
         assert_eq!(&*trace.chi, &[2., 4.]);
         assert_eq!(earlier.scores.len(), 2);
-        trace.record(-0.5, &[7., 5.]);
+        trace.record(-0.5, &[7., 5.], Some(-1.));
+        assert_eq!(trace.best_shift, Some(-1.));
         assert_eq!(trace.best, 4);
         assert_eq!(&*trace.chi, &[7., 5.]);
     }
@@ -2600,6 +2672,10 @@ pub(crate) mod tests {
                 assert_eq!(trace.scores[0], report.score_before);
                 assert_eq!(trace.scores[trace.best], report.best_score());
                 assert_eq!(
+                    trace.best_shift,
+                    saved.progress.best.delta_e0.first().copied()
+                );
+                assert_eq!(
                     trace.chi.as_ref(),
                     saved.progress.best.evaluation.datasets[0].chi
                 );
@@ -2607,6 +2683,7 @@ pub(crate) mod tests {
                     let restored = GradientTrace::saved(report, &saved.progress.best);
                     assert_eq!(restored.scores, trace.scores);
                     assert_eq!(restored.best, trace.best);
+                    assert_eq!(restored.best_shift, trace.best_shift);
                 }
                 saved
             }
@@ -2794,7 +2871,7 @@ pub(crate) mod tests {
                 assert!(markdown.contains("half-length of at most 3 Å and up to 3 legs"));
                 assert!(!markdown.contains("holds multiple scattering fixed"));
             }
-            assert!(markdown.contains(&format!("of {passes} refinement passes")));
+            assert!(markdown.contains(&format!("of {passes} structure passes")));
             assert!(markdown.contains(&format!(
                 "retained gradient score {:.7e}",
                 report.best_score()
@@ -2853,7 +2930,7 @@ pub(crate) mod tests {
             report.trial_score = score;
             let summary = gradient_summary(&report, &saved.request);
             assert!(summary.contains(reason), "{summary}");
-            assert!(summary.contains("0 of 4 refinement passes"));
+            assert!(summary.contains("0 of 4 structure passes"));
         }
     }
 
@@ -3114,14 +3191,12 @@ pub(crate) mod tests {
             assert!(corrupted.validate().is_err());
         }
         let mut draft = Draft::default();
+        assert!(draft.refines_energy());
         draft.search = search::Mode::Hybrid;
-        draft.refine_energy = true;
-        assert!(
-            draft
-                .evolution_settings()
-                .unwrap_err()
-                .contains("fixed ΔE₀")
-        );
+        assert!(draft.evolution_settings().unwrap().is_some());
+        assert!(!draft.refines_energy());
+        draft.search = search::Mode::Rmc;
+        assert!(draft.refines_energy());
     }
 
     #[test]
@@ -3172,6 +3247,60 @@ pub(crate) mod tests {
         let old: Draft = serde_json::from_str("{}").unwrap();
         assert!(!draft.seed_evolution && !old.seed_evolution);
         assert!(!old.refine_energy);
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn gradient_worker_refines_energy_saves_and_continues_with_the_same_calibration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gradient-energy.json");
+        let mut request = gradient_request(GradientPaths::SingleAndDouble);
+        request.settings.energy_refinement = Some(EnergyRefinement {
+            bounds: [-2., 2.],
+            interval: 2,
+            ..Default::default()
+        });
+        request.set_limit(2);
+        let original = serde_json::to_value(&request.problem).unwrap();
+        let saved = run_gradient(request, &path, GradientPaths::SingleAndDouble, 1, 4);
+        let report = saved.gradient_report().unwrap();
+        assert_eq!(saved.progress.completed, 0);
+        assert_eq!(
+            report.energy_updates[0].score_before,
+            saved.progress.initial.evaluation.score
+        );
+        assert_eq!(report.energy_updates[0].score_after, report.score_before);
+        assert_eq!(saved.progress.best.evaluation.score, report.best_score());
+        assert_eq!(
+            serde_json::to_value(&saved.request.problem).unwrap(),
+            original
+        );
+        let loaded = load_run(&path).unwrap();
+        assert_eq!(saved.progress.best, loaded.progress.best);
+        let exported = export(directory.path(), &loaded, None, None, None).unwrap();
+        let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
+        assert_eq!(
+            &serde_json::from_slice::<GradientReport>(&json).unwrap(),
+            report
+        );
+        let parameters: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(exported.join("fit-parameters.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            parameters["best_delta_e0"],
+            serde_json::to_value(&saved.progress.best.delta_e0).unwrap()
+        );
+        let note = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+        assert!(note.contains("Each full check refines ΔE₀"));
+        let resumed = run_to_completion(
+            loaded.request.clone(),
+            Some(Box::new(loaded)),
+            directory.path().join("resumed.json"),
+        );
+        assert_eq!(resumed.gradient_report(), Some(report));
+        assert_eq!(resumed.progress.completed, 2);
+        assert!(resumed.progress.history[0].energy.is_none());
+        assert!(resumed.progress.history[1].energy.is_some());
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -3278,6 +3407,7 @@ pub(crate) mod tests {
         let mut project: Project =
             serde_json::from_str(r#"{"draft":{"gradient_starts":8}}"#).unwrap();
         assert_eq!(project.draft.gradient_paths, GradientPaths::Single);
+        assert!(!project.draft.refines_energy());
         assert_eq!(project.draft.enabled_gradient_passes(), Some(0));
         assert_eq!(project.draft.enabled_gradient_starts(), Some(8));
         assert!(
@@ -3315,7 +3445,7 @@ pub(crate) mod tests {
             draft
                 .validate_form(&spectrum, configuration)
                 .unwrap_err()
-                .contains("refinement passes")
+                .contains("structure passes")
         );
         draft.search = search::Mode::Hybrid;
         assert!(draft.validate_form(&spectrum, configuration).is_ok());
@@ -3411,6 +3541,8 @@ pub(crate) mod tests {
         let reference = request();
         let mut draft = Draft {
             delta_e0: 8.76,
+            refine_energy: false,
+            ranges: legacy_rmc_ranges(),
             ..Default::default()
         };
         draft.ranges.kmin = 4.;
@@ -3458,6 +3590,10 @@ pub(crate) mod tests {
             template.source,
         )
         .unwrap();
+        assert_eq!(
+            built.settings.energy_refinement.as_ref(),
+            Some(&project.draft.energy_refinement)
+        );
         let mut data = built.problem.datasets[0].exafs.clone();
         for &shift in &scan.delta_e0 {
             data.delta_e0 = shift;
@@ -3604,6 +3740,10 @@ pub(crate) mod tests {
         assert_eq!(draft.transform().dk, 1.4);
         let legacy: Draft = serde_json::from_str("{}").unwrap();
         assert_eq!(legacy.transform().dk, 4.);
+        assert_eq!(legacy.energy_refinement, EnergyRefinement::default());
+        assert_eq!(legacy.calibration_range, [-15., 15.]);
+        assert_eq!(Draft::default().transform().dk, 1.);
+        assert!(Draft::default().k_support(&spectrum).is_ok());
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -3695,9 +3835,9 @@ pub(crate) mod tests {
             restored.acceleration_settings().unwrap().max_total_paths,
             3_000_000
         );
-        let key = diagnostics::input_key(&request).unwrap();
+        let key = diagnostics::input_key(&request, None).unwrap();
         request.max_total_paths = Some(4_000_000);
-        assert_eq!(diagnostics::input_key(&request).unwrap(), key);
+        assert_eq!(diagnostics::input_key(&request, None).unwrap(), key);
         let mut old = encoded;
         old.as_object_mut().unwrap().remove("max_total_paths");
         let legacy: Request = serde_json::from_value(old.clone()).unwrap();
@@ -4209,14 +4349,20 @@ pub(crate) mod tests {
             .unwrap();
         let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
+        let mut refining = saved.request.clone();
+        refining.settings.energy_refinement = Some(EnergyRefinement {
+            bounds: [-1., 1.],
+            ..Default::default()
+        });
+        assert!(preview.matches_request(&refining, false).unwrap());
         let mut other = saved.request.clone();
         other.source.fingerprint += 1;
-        preview.input = diagnostics::input_key(&other).unwrap();
+        preview.input = diagnostics::input_key(&other, None).unwrap();
         let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(!path.join("calibration-preview.json").exists());
         let report = std::fs::read_to_string(path.join("REPORT.md")).unwrap();
         assert!(!report.contains("calibration-preview.json"));
-        preview.applied_input = Some(diagnostics::input_key(&saved.request).unwrap());
+        preview.applied_input = Some(diagnostics::input_key(&saved.request, None).unwrap());
         let path = export(directory.path(), &saved, None, Some(&preview), None).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
         assert!(!preview.needs_refresh());
