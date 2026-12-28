@@ -5,11 +5,16 @@
 //! or replace `alloy` with `nanoparticle`. No external data files are needed.
 //! An optional second argument selects the generating label. For an alloy,
 //! use `Cu8Pd24-ordered` (default) or `Cu8Pd24-random`.
+//! Use `swaps [LABEL]` to add `Cu8Pd24-swapped`, which exchanges a Cu
+//! corner with one neighboring Pd face center while preserving composition.
+//! Each decoration has its own absorber list and electronic potentials.
 //! Use `sizes [LABEL]` for a nanoparticle manifest with two motifs per size.
 //! The default generating label is `Cu13-cuboctahedron`. Alternatives are
 //! `Cu13-icosahedron`, `Cu19-octahedron` and `Cu19-double-icosahedron`.
 //! The label selects only the origin of the synthetic data. All four
 //! hypotheses remain in the same order for every recovery trial.
+//! Put `--four-legs` before the mode to score paths up to four legs at
+//! 5.6 Å effective radius. The default uses three legs at 4.1 Å.
 //!
 //! These are ideal, unrelaxed coordinates. Counting neighbors within 3 Å,
 //! surface atoms have five neighbors in the cuboctahedron, four or seven
@@ -19,7 +24,7 @@
 //! Pentagon diagonals are about 4.14 Å, close enough to the 4.1 Å path
 //! cutoff for disorder to move single-scattering paths across the boundary.
 //!
-//! Both alloys have eight Cu absorbers in a periodic 32-site cell. The finite
+//! All alloy models have eight Cu absorbers in a periodic 32-site cell. The finite
 //! particles have 13 and 19 absorbers. Each spectrum is the mean over all Cu
 //! sites. Every candidate in a group fits the same dimensionless χ(k) using
 //! the mean squared k²-weighted residual over 3–10 Å⁻¹ and unit noise scales.
@@ -40,7 +45,7 @@ const DECORATION_SEED: u64 = 104_729;
 const TRUTH_SEED: u64 = 71_903;
 const HALF_WIDTH: f64 = 0.035;
 const BOUND: f64 = 0.12;
-const USAGE: &str = "usage: rmc_hypotheses {alloy|nanoparticle|sizes} [LABEL]";
+const USAGE: &str = "usage: rmc_hypotheses [--four-legs] {alloy|swaps|nanoparticle|sizes} [LABEL]";
 
 type Hypothesis = (&'static str, Configuration);
 
@@ -155,6 +160,11 @@ fn select_cases(
             large,
             ("Cu19-double-icosahedron", icosahedron(true)),
         ]
+    } else if mode == "swaps" {
+        let [ordered, random] = references("alloy")?;
+        // Sites 0 and 2 in fcc() are (0,0,0) and (0,1,1) in half cells.
+        let swapped = ordered.1.swapped_species(0, 2)?;
+        vec![ordered, ("Cu8Pd24-swapped", swapped), random]
     } else {
         references(mode)?.into()
     };
@@ -189,21 +199,24 @@ fn problem(configuration: Configuration, chi: Vec<f64>) -> EnsembleProblem {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(1).peekable();
+    // Keep the historical three-leg examples reproducible. A wider catalogue
+    // is essential here, since a 4.1 Å cutoff excludes Cu four-leg paths.
+    let four = args.next_if(|s| s == "--four-legs").is_some();
     let invocation = args.next().ok_or(USAGE)?;
     let (cases, generating_index) = select_cases(&invocation, args.next().as_deref())?;
     if args.next().is_some() {
         return Err(USAGE.into());
     }
-    let mode = if invocation == "sizes" {
-        "nanoparticle"
-    } else {
-        invocation.as_str()
+    let mode = match invocation.as_str() {
+        "sizes" => "nanoparticle",
+        "swaps" => "alloy",
+        other => other,
     };
     let options = RefeffOptions {
-        cluster_radius: 4.5,
-        path_radius: 4.1,
-        max_legs: 3,
+        cluster_radius: if four { 6. } else { 4.5 },
+        path_radius: if four { 5.6 } else { 4.1 },
+        max_legs: if four { 4 } else { 3 },
         path_criteria: [0.; 2],
         kmax: 12.,
         ..Default::default()
@@ -267,7 +280,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "mode": mode,
             "truth": {
                 "label": label, "configuration": truth,
-                "model": "Exact prepared Cu K through three legs, fixed electronic inputs from the ideal generating hypothesis",
+                "model": format!("Exact prepared Cu K through {} legs, fixed electronic inputs from the ideal generating hypothesis", options.max_legs),
+                "max_legs": options.max_legs, "path_radius": options.path_radius,
                 "disorder_seed": TRUTH_SEED, "uniform_half_width_angstrom_per_axis": HALF_WIDTH,
                 "random_alloy_seed": (mode == "alloy").then_some(DECORATION_SEED),
             },
@@ -316,6 +330,24 @@ mod tests {
                 8
             );
         }
+    }
+
+    #[test]
+    fn neighboring_swap_reselects_the_absorbers_and_is_reversible() {
+        let (cases, index) = select_cases("swaps", Some("Cu8Pd24-swapped")).unwrap();
+        assert_eq!(index, 1);
+        let ordered = &cases[0].1;
+        let swapped = &cases[1].1;
+        assert_eq!(swapped.atoms[0].atomic_number, PD);
+        assert_eq!(swapped.atoms[2].atomic_number, CU);
+        assert_eq!(swapped.atoms[2].position, [0., 1.88, 1.88]);
+        assert_eq!(swapped.swapped_species(2, 0).unwrap(), *ordered);
+        assert!(ordered.swapped_species(0, 0).is_err());
+        assert!(ordered.swapped_species(0, ordered.atoms.len()).is_err());
+        let sites = &problem(swapped.clone(), vec![0.; 71]).datasets[0]
+            .exafs
+            .absorbers;
+        assert!(!sites.contains(&0) && sites.contains(&2) && sites.len() == 8);
     }
 
     #[test]

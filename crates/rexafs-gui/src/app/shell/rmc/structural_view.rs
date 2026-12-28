@@ -56,7 +56,10 @@ impl StudioApp {
                     i == pair,
                 )
                 .on_click(cx.listener(move |app, _, _, cx| {
-                    app.rmc.structural_pair = i;
+                    if app.rmc.structural_pair != i {
+                        app.rmc.shell = None;
+                        app.rmc.structural_pair = i;
+                    }
                     cx.notify();
                 })),
             );

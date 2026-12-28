@@ -94,8 +94,11 @@ and requires explicit opt-in with exact accuracy audits. See the
 [RMC guide](../../doc/rmc.md) for Rust examples, performance measurements,
 scientific assumptions and validation limits. The desktop offers guided
 single-spectrum RMC, genetic and hybrid searches with live results and
-saved-run recovery. In 0.2.18, [gradient fits](../../doc/rmc-gradient.md)
-can refine the best start before RMC or initialize a population. The native Rust library
+saved-run recovery. [Gradient fits](../../doc/rmc-gradient.md) can refine
+the best start before RMC or initialize a population. In 0.3.0, the
+default derivatives include pair distances and bond angles. The Rust
+default keeps the energy shift fixed. See the [Rust migration notes](../../doc/release-notes-0.3.0.md#update-rust-code)
+for changes to settings and reports. The native Rust library
 also supports weighted structures and [phase comparisons](../../doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals)
 for an independently measured spectrum with calibrated uncertainties.
 

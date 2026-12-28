@@ -1,4 +1,6 @@
 //! Run independent gradient fits from one reference per structural hypothesis.
+//! Put `--all-paths` before the input for derivatives of multiple-scattering
+//! paths. The initial path derivatives are shared and timed as setup.
 //! Each seed perturbs movable coordinates with the requested standard deviation
 //! in Å before the displacement cap. Shell bounds in Å include the lower bound
 //! and exclude the upper bound. See `doc/rmc-gradient.md` for the score check.
@@ -10,9 +12,16 @@
 //! hypothesis, or the reference with a null seed. χ(k) includes S₀² on the
 //! original grid in Å⁻¹. Use independent observations with matching calibration
 //! for subsequent comparisons. The alternatives need not coexist as phases.
+//! Each library column includes the exact winning geometry and absorber indices
+//! in `structures`. Use `rmc_posterior --structures DIR` to export the models.
+//! New fits differentiate pairs and triangles. Pass `--single` first for
+//! the radial model used in 0.2.18, or `--important-paths` for screening.
+//! The saved radius and leg limits still govern the full score.
 #[path = "rmc_input/digest.rs"]
 mod digest;
 mod rmc_input;
+#[path = "rmc_input/structure.rs"]
+mod structure;
 #[path = "rmc_input/uncertainty.rs"]
 mod uncertainty;
 use digest::sha256;
@@ -22,10 +31,10 @@ use rexafs::rmc::{
 };
 use rmc_input::Request;
 use serde_json::{from_value, json, Value};
-use std::{collections::HashSet, env, error::Error, fs, time::Instant};
+use std::{collections::HashSet, error::Error, fs, time::Instant};
 
 const USAGE: &str =
-    "usage: rmc_ensemble INPUT.json START_COUNT FIRST_SEED JITTER_ANGSTROM [SHELL_MIN SHELL_MAX [PAIRS.json]]";
+    "usage: rmc_ensemble [--single|--single-double|--important-paths|--all-paths] INPUT.json START_COUNT FIRST_SEED JITTER_ANGSTROM [SHELL_MIN SHELL_MAX [PAIRS.json]]";
 
 struct Hypothesis {
     label: String,
@@ -70,7 +79,7 @@ fn hypotheses(input: &mut Value) -> Result<Vec<Hypothesis>, Box<dyn Error>> {
             settings,
             calculator,
             mut acceleration,
-        } = Request::parse(row["request"].take()).map_err(|e| format!("{label}: {e}"))?;
+        } = Request::parse(row["request"].take(), false).map_err(|e| format!("{label}: {e}"))?;
         let ([structure], [data]) = (problem.structures.as_slice(), problem.datasets.as_slice())
         else {
             return Err(format!("{label}: expected one structure and one spectrum").into());
@@ -192,7 +201,7 @@ fn hypotheses(input: &mut Value) -> Result<Vec<Hypothesis>, Box<dyn Error>> {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = env::args().skip(1).collect();
+    let (paths, args) = rmc_input::gradient_args();
     if !matches!(args.len(), 4 | 6 | 7) {
         return Err(USAGE.into());
     }
@@ -202,6 +211,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("expected at least one start and seeds in the u64 range".into());
     }
     let gradient = GradientSettings {
+        paths: paths.unwrap_or_default(),
         jitter: args[3].parse()?,
         ..Default::default()
     };
@@ -227,6 +237,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "k":data.k, "edge":data.edge, "name":data.name, "absorber_z":jobs[0].absorber_z,
     });
     let mut spectra = Vec::new();
+    let mut structures = Vec::new();
     let mut labels = Vec::new();
     let mut winning_seeds = Vec::new();
     let mut results = Vec::new();
@@ -272,6 +283,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         spectra.push(json!(best.evaluation.datasets[0].chi));
+        let dataset = &job.problem.datasets[0];
+        structures.push(structure::LibraryStructure {
+            label: label.clone(),
+            seed: winner,
+            configuration: best.structures[0].configuration.clone(),
+            absorbers: dataset
+                .absorbers_by_structure
+                .first()
+                .unwrap_or(&dataset.exafs.absorbers)
+                .clone(),
+        });
         winning_seeds.push(winner);
         let mut paired_seconds = 0.;
         if let (Some(pairs), Some(shell)) = (&pairs, shell) {
@@ -303,6 +325,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     library["labels"] = json!(labels);
     library["seeds"] = json!(winning_seeds);
     library["spectra"] = Value::Array(spectra);
+    library["structures"] = json!(structures);
     let summary =
         pairs.map(|p| uncertainty::summary(p, uncertainty, input["mode"] == "nanoparticle"));
     let mut output = json!({
@@ -310,7 +333,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "input": args[0], "input_sha256": sha256(&bytes),
         "mode": input["mode"], "truth": input["truth"],
         "start_count": count, "first_seed": first_seed,
-        "jitter_angstrom": gradient.jitter, "max_steps": gradient.max_steps,
+        "gradient_paths": gradient.paths, "jitter_angstrom": gradient.jitter, "max_steps": gradient.max_steps,
         "shell_angstrom": shell, "uncertainty": summary,
     });
     output["hypotheses"] = Value::Array(results);

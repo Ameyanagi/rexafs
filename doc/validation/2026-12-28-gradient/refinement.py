@@ -4,6 +4,10 @@ Use NumPy 2.0.2 and the release examples rmc_hypotheses and rmc_gradient.
 Run with --binaries to create the experiment or omit it for offline verification.
 The optimizer sees only the training spectrum. Noise-free rows are controls,
 so validation equals training loss there. Each motif has a single true geometry.
+
+The later --all-paths, --important-paths and --paired-single experiments use the same inputs
+and seeds, with separate directories for zero and four passes. Omitting them
+reproduces the original 0.2.18 study, including the 32-pass runs.
 """
 import argparse
 import copy
@@ -23,7 +27,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
     parser.add_argument("--binaries", type=Path)
+    methods = parser.add_mutually_exclusive_group()
+    methods.add_argument("--all-paths", action="store_true")
+    methods.add_argument("--important-paths", action="store_true")
+    methods.add_argument("--paired-single", action="store_true")
     args = parser.parse_args()
+    path_mode = "Important" if args.important_paths else "All" if args.all_paths else "Single"
+    modes = (0, 4) if path_mode != "Single" or args.paired_single else (0, 4, 32)
+    flags = ["--single"] if args.paired_single else []
+    if path_mode != "Single":
+        flags = [f"--{path_mode.lower()}-paths"]
     if args.binaries:
         args.out.mkdir()
 
@@ -63,20 +76,30 @@ def main():
                         json.dump(case, f)
                 assert json.loads(request.read_bytes()) == case
                 previous = None
-                for limit in (0, 4, 32):
+                for limit in modes:
                     result = run(args.out / f"{stem.name}-{limit}.json",
-                                 "rmc_gradient", request, 16, 0, fit_seed, "-", limit)
+                                 "rmc_gradient", *flags, request, 16, 0, fit_seed, "-", limit)
                     cp = result["checkpoint"]
                     assert cp["calculator"].startswith("rexafs-prepared-refeff-0.6.0-v1/")
                     settings = cp["settings"]["moves"]
                     assert settings["seed"] == fit_seed and cp["completed"] == 0
                     assert cp["history"] == [] and cp["current"] == cp["best"]
                     report = cp["gradient"]
+                    assert report["settings"].get("paths", "Single") == path_mode
                     assert report["settings"]["jitter"] == 0.003
                     assert report["settings"]["max_steps"] == 16
                     record = report.pop("refinement", None)
                     assert (record is not None) == (limit > 0)
                     checks = record["passes"] if record else []
+                    for item in [report, *checks]:
+                        retries = item.get("rejected_scores", [])
+                        assert len(retries) <= 2 and all(
+                            s >= item["score_before"] and math.isfinite(s) for s in retries
+                        )
+                        if retries:
+                            assert path_mode != "Single"
+                            assert item.get("multiple_paths", 0) + item.get("skipped_multiple_paths", 0) > 0
+                            assert item["trial_score"] is not None
                     if record:
                         assert record["pass_limit"] == limit and len(checks) <= limit
                     if previous is not None:
@@ -128,7 +151,7 @@ def main():
             writer.writeheader()
             writer.writerows(rows)
     with path.open() as f:
-        assert len(rows) == 972
+        assert len(rows) == 324 * len(modes)
         assert list(csv.DictReader(f)) == [{k: str(v) for k, v in row.items()} for row in rows]
 
 

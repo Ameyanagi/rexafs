@@ -71,8 +71,13 @@ impl Session {
         calculator: &mut PreparedRefeffCalculator,
         action: Action,
     ) -> Result<Self, RmcError> {
+        if request.evolution.is_some() && request.settings.energy_refinement.is_some() {
+            return Err(RmcError::Invalid(
+                "Genetic and hybrid searches require fixed ΔE₀.".into(),
+            ));
+        }
         let gradient = match action {
-            Action::Gradient { starts, .. } | Action::SeedEvolution { starts } => {
+            Action::Gradient { paths, starts, .. } | Action::SeedEvolution { paths, starts } => {
                 if request.evolution.is_some() != matches!(action, Action::SeedEvolution { .. }) {
                     return Err(RmcError::Invalid(
                         "Choose Gradient fit for RMC or gradient seeding for a population.".into(),
@@ -82,12 +87,11 @@ impl Session {
                     && !GRADIENT_PASSES.contains(&passes)
                 {
                     return Err(RmcError::Invalid(
-                        "Choose Off, 4 or 32 refinement passes.".into(),
+                        "Choose Off, 4 or 32 structure passes.".into(),
                     ));
                 }
                 if request.problem.structures.len() != 1
                     || request.problem.datasets.len() != 1
-                    || request.settings.energy_refinement.is_some()
                     || request.problem.datasets[0]
                         .refeff
                         .as_ref()
@@ -96,10 +100,14 @@ impl Session {
                         .is_some()
                 {
                     return Err(RmcError::Invalid(
-                        "Gradient fitting requires one structure and one unpolarized spectrum with fixed ΔE₀.".into(),
+                        "Gradient fitting requires one structure and one unpolarized spectrum."
+                            .into(),
                     ));
                 }
-                let mut settings = GradientSettings::default();
+                let mut settings = GradientSettings {
+                    paths,
+                    ..Default::default()
+                };
                 match starts {
                     1 => {}
                     8 | 32 => settings.jitter = 0.015,

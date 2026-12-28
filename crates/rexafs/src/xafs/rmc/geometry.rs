@@ -25,6 +25,29 @@ pub struct Configuration {
 }
 
 impl Configuration {
+    /// Exchange the elements at two zero-based site indices in a new model.
+    /// Positions, site order, composition and any periodic cell stay fixed.
+    /// Returns an error for an invalid configuration, an unknown site or two
+    /// sites of the same element.
+    ///
+    /// Use the result as a separate alloy hypothesis. Select absorbers again
+    /// and prepare a new calculator and session for its chemical environment.
+    /// Do not resume a checkpoint or reuse electronic inputs from the old model.
+    pub fn swapped_species(&self, first: usize, second: usize) -> Result<Self, RmcError> {
+        self.validate()?;
+        require(
+            first < self.atoms.len() && second < self.atoms.len(),
+            "swap indices must refer to existing sites",
+        )?;
+        let a = self.atoms[first].atomic_number;
+        let b = self.atoms[second].atomic_number;
+        require(a != b, "select sites of different elements for a swap")?;
+        let mut result = self.clone();
+        result.atoms[first].atomic_number = b;
+        result.atoms[second].atomic_number = a;
+        Ok(result)
+    }
+
     /// Copy a parsed XYZ cluster, retaining atom order and Cartesian coordinates.
     /// Validates atomic numbers, symbol consistency and finite coordinates.
     pub fn from_xyz(xyz: &Xyz) -> Result<Self, RmcError> {
@@ -136,11 +159,11 @@ impl Configuration {
     }
 
     /// Export one frame in plain XYZ, retaining unwrapped coordinates and order.
-    /// Periodic cell information is not represented; retain the JSON result too.
+    /// Use [`Self::to_extxyz`] or JSON to retain the periodic cell.
     pub fn to_xyz(&self) -> Result<String, RmcError> {
         self.validate()?;
         let mut out = format!(
-            "{}\nrexafs RMC; Cartesian Å; cell retained in JSON only\n",
+            "{}\nrexafs RMC, Cartesian Å, plain XYZ omits the periodic cell\n",
             self.atoms.len()
         );
         for atom in &self.atoms {
@@ -149,6 +172,38 @@ impl Configuration {
                 "{} {x:.12} {y:.12} {z:.12}\n",
                 Element::from_z(atom.atomic_number).unwrap().symbol
             ));
+        }
+        Ok(out)
+    }
+
+    /// Return one [Extended XYZ](https://docs.ase-lib.org/ase/io/formatoptions.html#extxyz)
+    /// frame with element symbols and unwrapped Cartesian positions in Å.
+    /// This export is available since 0.3.0.
+    /// Atom order and floating-point precision are preserved. Periodic frames
+    /// list the Cartesian components of a, b and c in Å, in that order. Finite
+    /// clusters omit the lattice and mark all three axes as nonperiodic.
+    ///
+    /// Returns an error if the atoms or cell fail [`Self::validate`].
+    pub fn to_extxyz(&self) -> Result<String, RmcError> {
+        use std::fmt::Write as _;
+
+        self.validate()?;
+        let mut out = format!("{}\n", self.atoms.len());
+        let pbc = if let Some([[ax, ay, az], [bx, by, bz], [cx, cy, cz]]) = self.cell {
+            write!(
+                out,
+                "Lattice=\"{ax:?} {ay:?} {az:?} {bx:?} {by:?} {bz:?} {cx:?} {cy:?} {cz:?}\" "
+            )
+            .unwrap();
+            "T T T"
+        } else {
+            "F F F"
+        };
+        writeln!(out, "Properties=species:S:1:pos:R:3 pbc=\"{pbc}\"").unwrap();
+        for atom in &self.atoms {
+            let symbol = Element::from_z(atom.atomic_number).unwrap().symbol;
+            let [x, y, z] = atom.position;
+            writeln!(out, "{symbol} {x:?} {y:?} {z:?}").unwrap();
         }
         Ok(out)
     }
@@ -256,6 +311,55 @@ pub(crate) fn distances_allowed(
 mod tests {
     use super::super::{analysis::visit_neighbors, paths::neighbor_images, AtomImage};
     use super::*;
+
+    #[test]
+    fn extxyz_keeps_skew_vectors_and_unwrapped_cartesian_precision() {
+        let configuration = Configuration {
+            cell: Some([[4., 0.25, -0.5], [0.75, 5., 0.125], [-0.375, 0.625, 6.]]),
+            atoms: vec![
+                Atom {
+                    atomic_number: 29,
+                    position: [6.123456789012345, -1.234567890123456e-13, -0.0],
+                },
+                Atom {
+                    atomic_number: 8,
+                    position: [0.5, -1.25, 2.],
+                },
+            ],
+        };
+        let text = configuration.to_extxyz().unwrap();
+        let frame = crate::structure::parse_xyz(&text).unwrap();
+        assert_eq!(
+            frame.comment,
+            "Lattice=\"4.0 0.25 -0.5 0.75 5.0 0.125 -0.375 0.625 6.0\" Properties=species:S:1:pos:R:3 pbc=\"T T T\""
+        );
+        assert!(text.starts_with("2\n"));
+        assert!(text.lines().nth(2).unwrap().starts_with("Cu "));
+        assert!(text.lines().nth(3).unwrap().starts_with("O "));
+        for (parsed, original) in frame.atoms.iter().zip(&configuration.atoms) {
+            assert_eq!(
+                parsed.cart.map(f64::to_bits),
+                original.position.map(f64::to_bits)
+            );
+        }
+    }
+
+    #[test]
+    fn extxyz_omits_the_lattice_for_a_finite_cluster_and_checks_elements() {
+        let mut configuration = Configuration {
+            cell: None,
+            atoms: vec![Atom {
+                atomic_number: 8,
+                position: [0.; 3],
+            }],
+        };
+        assert_eq!(
+            configuration.to_extxyz().unwrap(),
+            "1\nProperties=species:S:1:pos:R:3 pbc=\"F F F\"\nO 0.0 0.0 0.0\n"
+        );
+        configuration.atoms[0].atomic_number = 0;
+        assert!(configuration.to_extxyz().is_err());
+    }
 
     #[test]
     fn centered_searches_match_wide_image_enumeration() {

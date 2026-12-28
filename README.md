@@ -16,10 +16,12 @@ scattering calculations, joint fits and large measurement series; Python and
 TypeScript expose spectrum processing. Browser analysis is in development, with
 a [processing preview](https://rexafs.com/app/).
 
-For atomic refinement in 0.2.18, [start with a checked gradient fit](doc/rmc-gradient.md)
-and optionally [refine its best start](doc/rmc-gradient.md#refine-the-best-start)
-or use several fits to initialize a genetic search. The [desktop guide](doc/rmc-desktop-workflow.md)
-explains how to inspect the starting model, continue a fit and export results.
+For atomic refinement in 0.3.0, [start with a gradient fit](doc/rmc-gradient.md).
+Watch the measured and fitted spectra as each structure is checked.
+The [desktop guide](doc/rmc-desktop-workflow.md) explains how to inspect
+the outer peaks, save coordinates as Extended XYZ and continue with reverse
+Monte Carlo. See the [release notes](doc/release-notes-0.3.0.md) for the
+new defaults and Rust migration steps.
 
 The [public website](https://rexafs.com/) has installation guides, illustrated
 workflows and API references.

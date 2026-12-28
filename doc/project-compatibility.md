@@ -8,6 +8,13 @@ Projects store processing settings, overrides, derived spectra, fit models/histo
 joint assignments and publication settings, including figure sizes and captions.
 Materials Project credentials remain in machine-local settings.
 
+Version 0.3.0 keeps format 1. [Gradient fits](rmc-gradient.md) saved in
+0.2.18 keep their single-scattering derivatives. A new fit can store the
+path selection, energy shifts and full checks. The
+[0.2.18 reader](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/rmc/session/gradient.rs)
+rejects unknown fields in a gradient report. Use **Save As** to keep a
+separate copy if you plan to reopen the original with 0.2.18.
+
 Saving is explicit; `.rxs.bak` contains the previous completed save, not edits
 made since then. The session's undo/redo stack and action journal are reset on
 project open. Export an analysis folder before closing if you need its journal

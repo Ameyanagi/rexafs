@@ -99,7 +99,7 @@ fn default_scale() -> f64 {
     1.
 }
 
-/// One attempt to improve the best member with an updated radial model.
+/// One attempt to improve the best member with updated scattering derivatives.
 /// The elite survives unchanged. A strictly better full score admits the
 /// candidate to a child slot before any local Metropolis moves.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -449,6 +449,10 @@ impl EvolutionSession {
     ) -> Result<Self, RmcError> {
         validate(settings)?;
         let (problem, session, _, _) = baseline.audit_context();
+        require(
+            session.energy_refinement.is_none(),
+            "gradient-seeded evolution requires a fixed energy shift",
+        )?;
         let mut seeds =
             baseline.gradient_starts(gradient, calculator, count, shell, settings.population)?;
         if seeds.states.len() < settings.population {
@@ -659,10 +663,13 @@ impl EvolutionSession {
 
     /// Continue a gradient-seeded genetic or hybrid fit in reXAFS 0.2.18.
     ///
-    /// Reserve one child for up to 64 radial trials from each new best
-    /// member. Update the omitted scattering at that member
-    /// and keep the original displacement bounds. A candidate must improve
-    /// the complete objective. Otherwise keep a nonelite in that slot and use
+    /// Reserve one child for up to 64 gradient trials from each new best
+    /// member. Refresh higher-order scattering and the selected derivatives
+    /// there. Keep the original displacement bounds.
+    /// Score the guided child once, in the same batch as its siblings. Unlike
+    /// standalone refinement, a generation has no extra half-step checks.
+    /// Only a strictly lower full score admits the child.
+    /// Otherwise keep a nonelite in that slot and use
     /// [Self::step_with_elite_mutations] until a better member appears.
     /// If space permits, one child uses ordinary
     /// tournament crossover. The rest perturb one site of successive elites
@@ -697,23 +704,32 @@ impl EvolutionSession {
         }
         if self.radial.is_none() {
             let baseline = RmcSession::new(&cp.problem, &cp.session, calculator)?;
+            // Only the derivatives at the current best member will be used.
+            let deadline = calculator.gradient_deadline(&cp.problem);
             self.radial = baseline
-                .prepare_gradient(&report.settings, calculator)?
+                .prepare_gradient_until(&report.settings, calculator, deadline)?
                 .search
                 .map(Box::new);
         }
         let search = self.radial.as_ref().ok_or_else(|| {
             RmcError::Invalid("gradient reference no longer matches the saved search".into())
         })?;
-        let (steps, structures) = search.correction(
+        let correction = search.correction(
             &cp.problem,
             &cp.session,
             &self.prepared,
             &cp.population[0],
-            report.settings.step_size,
+            calculator,
             &calculator.gradient_control(&cp.problem),
         )?;
-        self.advance(calculator, true, Some(GuidedChild { steps, structures }))
+        self.advance(
+            calculator,
+            true,
+            Some(GuidedChild {
+                steps: correction.steps,
+                structures: correction.structures,
+            }),
+        )
     }
 
     fn advance<C: ExafsCalculator + ?Sized>(

@@ -171,7 +171,7 @@ npm --prefix js-rexafs test
 cd js-rexafs
 npm pack
 # From your application directory, install the resulting file:
-# npm install /path/to/rexafs/js-rexafs/rexafs-0.2.18.tgz
+# npm install /path/to/rexafs/js-rexafs/rexafs-0.3.0.tgz
 ```
 
 Starting in 0.2.18, packing checks that both engines match the latest

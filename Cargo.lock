@@ -6793,7 +6793,7 @@ checksum = "26c301690eb006f320690710c034b16ae9951e083276b5c0adc6dce26be3d1ae"
 
 [[package]]
 name = "py-rexafs"
-version = "0.2.18"
+version = "0.3.0"
 dependencies = [
  "ndarray",
  "numpy",
@@ -7444,7 +7444,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs"
-version = "0.2.18"
+version = "0.3.0"
 dependencies = [
  "apex-solver",
  "approx",
@@ -7490,7 +7490,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs-gui"
-version = "0.2.18"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -7532,7 +7532,7 @@ dependencies = [
 
 [[package]]
 name = "rexafs-wasm"
-version = "0.2.18"
+version = "0.3.0"
 dependencies = [
  "js-sys",
  "rexafs",

@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+## 0.3.0
+
+See the [release notes](doc/release-notes-0.3.0.md) for the new fit defaults,
+project compatibility and Rust migration steps.
+
+- New desktop RMC fits default to **ΔE₀ → Refine** and allow four extra
+  [gradient passes](doc/rmc-gradient.md#refine-the-energy-shift).
+  **Gradient fit** calibrates the input, then refines the theoretical shift
+  with S₀² fixed at each full check. The live and saved views display the
+  shift matching the best structure, full and outer residuals and the
+  share of the outer error due to phase differences. Saved choices and the fixed-shift
+  Rust default are preserved. Rust struct literals for `GradientReport`
+  and `GradientFitMetrics` now need `energy_updates` and `delta_e0`,
+  respectively. Old records deserialize with those fields absent.
+- [Energy scans](doc/rmc-acceleration.md#curve-reuse-and-gradient-fits-in-030)
+  reduce memory use by summing exact prepared path signals before
+  interpolation. The new optional `ExafsCalculator::calibration_grid`
+  method defaults to the original union grid. A gradient trial reuses
+  its full calculation if the energy stays fixed.
+- The desktop now [plots gradient fits as they run](doc/rmc-desktop-workflow.md#following-a-gradient-fit).
+  Results shows the measured spectrum immediately, then the best fit and
+  the score after each full calculation. The run bar tracks derivative
+  calculations, proposed moves and absorber sites between checks. You
+  can reopen the history before starting Monte Carlo moves. Rust callers
+  can use `PreparedRefeffMonitor::snapshot_with_gradient` for progress and
+  `PreparedRefeffCalculator::set_gradient_observer` for full scores.
+- [RMC results](doc/rmc-desktop-workflow.md#inspecting-the-outer-part-of-the-fit)
+  now show the residual in the final 1 Å, atoms at the displacement limit,
+  coordination, distance variance and angle distributions. Save the initial,
+  best, current or separately refined structure as Extended XYZ, including
+  the periodic cell when present.
+- [Structural comparisons](doc/rmc-gradient.md#inspect-sizes-shapes-and-coordinates)
+  link model probabilities to fitted coordinate files, test proposed metal
+  swaps and report discrete particle sizes, shapes and number fractions.
+  `PhaseVariantProbability` adds `joint_edge_means` and `model_fit`.
+  Older JSON remains readable. Rust code using struct literals must supply
+  these fields.
+- New [gradient fits](doc/rmc-gradient.md#choose-the-gradient-paths) use
+  single and double scattering to fit distances and bond angles. The
+  acceptance score still includes every configured path, up to four legs
+  by default. Saved fits keep their original derivative model. The desktop
+  also offers radial, importance-screened and all-path derivatives.
+  Rust callers can use `..Default::default()` in `GradientSettings` or set
+  `paths: GradientPaths::Single` to keep the previous behavior. Code that
+  constructs `GradientReport` or `GradientPass` directly must also provide
+  `multiple_paths`, `skipped_multiple_paths` and `rejected_scores`.
+- Large EXAFS calculations reuse exact path spectra after the shared index
+  fills. The full score keeps the original path order and summation.
+
 ## 0.2.18
 
 - **Gradient fit** in the reverse Monte Carlo (RMC) workspace can move many

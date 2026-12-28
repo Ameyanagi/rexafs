@@ -8,6 +8,62 @@ use errorfunctions::RealErrorFunctions;
 use nalgebra::{DMatrix, SVD};
 use serde::{Deserialize, Serialize};
 
+/// Absolute fit of the allowed structures and mixtures in rexafs 0.3.0.
+/// See [super::PhaseEvidence::compare_variants].
+///
+/// For fixed spectra and the true mixture fractions, under known Gaussian
+/// measurement covariance, whitening the residual gives independent standard normal
+/// errors. Their squared sum has a
+/// [chi-square distribution](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3666.htm)
+/// with one degree of freedom per measured k point. Estimating the component
+/// spectra, calibration or covariance on this observation invalidates the test.
+///
+/// For each allowed model with m components, subtract up to m − 1 times
+/// its largest whitened change per grid step from the smallest residual
+/// norm, flooring the result at zero. Any true fractions have a positive
+/// grid allocation within that distance. In grid units, round up to at
+/// least one when a component is below one and round down otherwise.
+/// Restore the total by distributing any deficit or removing any surplus
+/// from components above one. If units were added, the total loss from
+/// rounded-down components is at most m − 1. If units were removed, the
+/// total gain of the rounded-up components is at most m − 1. Each unit
+/// transfer costs at most the largest step by the triangle inequality.
+/// Taking the minimum adjusted norm over allowed models therefore cannot
+/// exceed the residual norm at the true fractions when a model is correct.
+///
+/// These upper tails ignore prior weights. They measure lack of fit under
+/// fixed predictions and do not assign probabilities to the structures.
+/// Even with a small [PhaseConfidence::residual_chi_square], all allowed
+/// structures can fit poorly along differences between their spectra.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PhaseModelFit {
+    /// Degrees of freedom for each fixed prediction.
+    pub df: usize,
+    /// Squared minimum adjusted residual norm. For exclusive structures this
+    /// equals the smallest chi-square. Coarse mixture grids weaken the check.
+    pub test_chi_square: f64,
+    /// Chi-square upper tail at [Self::test_chi_square]. This conservative
+    /// p-value is at least the p-value at the true prediction if the library
+    /// contains the true model. A small value casts doubt on every allowed
+    /// model under the stated measurement assumptions.
+    pub best_p_value: f64,
+    /// One result per [model](super::PhaseEvidence::models) in input order
+    /// when all models are singletons. Empty for comparisons allowing mixtures.
+    pub candidates: Vec<ExclusiveCandidateFit>,
+}
+
+/// Full-spectrum lack of fit for one fixed candidate in [PhaseModelFit].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExclusiveCandidateFit {
+    /// Zero-based component index in [super::PhaseEvidence::spectra].
+    pub phase: usize,
+    /// Squared norm of the whitened difference from the measured χ.
+    pub chi_square: f64,
+    /// Probability under this candidate of a discrepancy at least this
+    /// large. Extremely small values can round to zero.
+    pub p_value: f64,
+}
+
 /// Simultaneous 95% confidence bounds for *edge contributions* in reXAFS 0.2.18.
 ///
 /// These bounds use all supplied spectra, including those excluded by the

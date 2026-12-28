@@ -14,6 +14,13 @@ successful app launch alone does not qualify the updater. The
 0.2.10/0.2.11 failure and the source correction. Do not reuse the older qualification
 as evidence that signed in-app updates work.
 
+## 0.3.0
+
+The [release notes](release-notes-0.3.0.md) describe gradient path selection,
+energy refinement, structure export and the changes to Rust struct literals.
+The [qualification record](validation/2026-12-29-release-0.3.0/review.md)
+identifies the project fixtures, numerical comparisons and build checks.
+
 ## 0.2.18
 
 The [release notes](release-notes-0.2.18.md) and
@@ -397,8 +404,9 @@ nightly signing. `sign-macos.yml` itself still requires `main`. Its secrets are
 `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_ID` and
 `APPLE_APP_SPECIFIC_PASSWORD`; its variables are `APPLE_TEAM_ID` and
 `MACOS_SIGNING_IDENTITY`. The signing workflow uses a temporary keychain and
-deletes it in a `finally` block. Only signed archives and their checksums are
-uploaded. Credentials are never release artifacts. Setup follows
+deletes it in a `finally` block. The [signing workflow](../.github/workflows/sign-macos.yml) uploads
+the signed ZIP and DMG, their checksums and the installer record in
+`.dmg.json`. Credentials are never release artifacts. Setup follows
 [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 and [GitHub's certificate guidance](https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications).
 
@@ -408,10 +416,12 @@ gh workflow run sign-macos.yml --ref main -f release_tag=v0.1.0 -f build_run_id=
 
 The signing run records its own run ID, signing-tools commit, original build
 commit/run ID, unsigned archive hash and Apple submission ID inside `build.json`.
-When preparing a GitHub draft, replace the original macOS ZIP and its checksum
-file with the signing run's outputs and regenerate `SHA256SUMS`. Record both build
-and signing runs in the release notes. Do not promote the unsigned matrix ZIPs as
-the signed downloads.
+Once the GitHub draft exists, verify its original assets against the build.
+Replace the original macOS ZIP and its checksum with the signed copies.
+Add the DMG, its checksum and its installer record. Regenerate `SHA256SUMS`
+over the final desktop files. Record both runs in the release notes.
+Rerunning the draft workflow restores the unsigned build assets, so repeat
+the replacement and verification if you rerun that workflow.
 
 ### Completing the rejected 0.1.0 Python source upload
 

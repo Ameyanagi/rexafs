@@ -5482,6 +5482,9 @@ impl StudioApp {
         }
         self.show_range_adjustments(ix, &sp, cx);
         self.spectrum = Some(sp.clone());
+        if self.fit_mode == crate::rmc_fitting::FitMode::Rmc {
+            self.initialize_rmc_ranges(cx);
+        }
         // A newly merged target may finish after its alignment reference.
         // Resume the preview now rather than requiring a field edit or reopen.
         if self.tools.open.is_some() {

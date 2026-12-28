@@ -14,9 +14,8 @@ Legendre normalization and the GENFMT driver setup. Later explicit paths call
 the public ReFEFF numerical kernels directly, without rerunning those stages or
 creating intermediate files. The source checkout uses the published
 [ReFEFF 0.6.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.6.0)
-library and 0.5.0 component crates. The optional
-[gradient fit](rmc-gradient.md) reuses these prepared contexts to generate
-radial tables, then checks the result with the full prepared calculator.
+library and 0.5.0 component crates. The optional [gradient fit](rmc-gradient.md)
+reuses these contexts for both coordinate derivatives and full-score checks.
 
 The adapter is implemented in
 [`prepared.rs`](../crates/rexafs/src/xafs/rmc/prepared.rs). It calls
@@ -63,8 +62,9 @@ candidate still undergoes the original Cartesian distance check.
 `AccelerationSettings::default()` selects **exact caching**: `ScatteringBasis::Exact`,
 a 256 MiB snapshot cache, `adaptive: None` and `moments: None`. Omitted JSON
 settings select the same mode. This is the recommended default.
-`ScatteringBasis::Exact` reuses unchanged paths. It computes any missing
-curves for affected paths using the typed kernels.
+`ScatteringBasis::Exact` reuses unchanged paths and can also reuse a curve
+for a changed path when its [scattering inputs match](#determinism-and-resources).
+It computes missing curves using the typed kernels.
 “Exact” refers to these path evaluations at **fixed reference potentials**; it
 does not mean exact electronic physics, infinite scattering order or equality
 with the rounded file pipeline.
@@ -125,8 +125,9 @@ effect. Results and cache updates still follow request order.
 
 In `ScatteringBasis::Exact`, even two paths at one site can use the same
 sampled curve. Sharing between equivalent sites requires shared electronic
-inputs. All requests in a batch must borrow the same wave-number grid k
-(in Å⁻¹). The [curve index](../crates/rexafs/src/xafs/rmc/prepared.rs)
+inputs. The calculator enables this sharing when all requests in a batch
+borrow the same wave-number grid k (in Å⁻¹). The
+[curve index](../crates/rexafs/src/xafs/rmc/prepared.rs)
 matches the electronic context and ordered potential indices in ReFEFF's
 canonical path direction. The leg lengths in bohr and all rotation angles
 in radians must agree bit for bit, including the additional rotation for
@@ -135,12 +136,13 @@ polarized light. These are the inputs to
 Each directed path keeps its own index, radius test, reported half-length
 in Å and place in the sum. No distance or angle bins enter this comparison.
 
-Workers computing the same curve wait for a single calculation. The index
+Workers requesting the same indexed curve can share one calculation. The index
 holds at most 16,384 weak references, which do not keep evicted curves alive.
-If one snapshot per site exceeds the budget, the next batch can use this
-index on a bit-identical k grid. A full index starts afresh on the next
-batch. Clearing the cache drops the index. The budget counts the geometry,
-grid, path entries and direct sum when present. Each distinct sampled array
+If one snapshot per site exceeds the budget and some snapshots remain,
+the next batch can reuse the index on a bit-identical k grid. In 0.2.18
+a full index started afresh on the next batch. Clearing the cache drops
+the index. The budget counts the geometry, grid, path entries and direct
+sum when present. Each distinct sampled array
 counts once within a snapshot. If two snapshots share an array, both count
 it so either snapshot can be evicted independently. The reported payload can
 therefore exceed the physical storage of those arrays. See the
@@ -169,6 +171,63 @@ one million χ samples (or one larger candidate). Its crossover, selection and
 hypermutation policy remains distinct from Metropolis cooling.
 
 Include preparation when reporting end-to-end RMC performance.
+
+<a id="curve-reuse-and-gradient-fits-in-the-unreleased-build"></a>
+
+### Curve reuse and gradient fits in 0.3.0
+
+The [prepared calculator](../crates/rexafs/src/xafs/rmc/accelerated.rs)
+now clears a full curve index before the next worker group, even within
+one batch. This lets later groups share newly computed curves. The reset
+keeps the allocated index storage and all spectra still owned by snapshots.
+The exact matching rules and the order of the path sum stay the same.
+
+During an energy scan, [exact prepared paths](../crates/rexafs/src/xafs/rmc/prepared.rs)
+use linear interpolation between native FF2X output samples spaced
+0.05 Å⁻¹ apart. The [calibration](../crates/rexafs/src/xafs/rmc/calibration.rs)
+keeps the two requested endpoints and every interior native sample when
+this uses fewer points. The interpolation weights depend only on the wave
+numbers, so the calculator can sum paths, absorbers and mixture components
+first and interpolate the result once. This reduces temporary curve storage.
+It preserves the support checks, path limits and weights. Rounding can
+change the order of nearly tied candidates. A shift change always requires
+a full evaluation on its own grid before the session retains it.
+
+During a [gradient check](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
+with one dataset, one structure and no saved path snapshots, the
+calculator samples the retained shift and the search grid in the same
+pass over the absorbers. The retained shift uses its original wave numbers
+directly. Other configurations evaluate the scan separately. When the
+shift stays fixed, the calculation at the retained shift already supplies
+the full score for the trial coordinates.
+
+The optional [gradient fit](rmc-gradient.md) requires exact prepared scattering
+and unpolarized data. With [energy refinement](rmc-gradient.md#refine-the-energy-shift),
+a change in ΔE₀ requires fresh tables on the new theoretical grid before
+the next pass. Independent starts at the same reference share
+[radial tables](../crates/rexafs/src/xafs/rmc/accelerated/radial.rs) and
+[derivatives](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs).
+New fits add three-leg derivatives to the two-leg model used in 0.2.18.
+Each further pass recomputes the selected multiple-scattering derivatives
+at its starting structure. Every candidate that reaches a full check uses
+all active paths within the configured half-length and leg limits, including
+four-leg paths by default.
+
+The [derivative calculation](../crates/rexafs/src/xafs/rmc/accelerated/multiple.rs)
+can share evaluations of small coordinate displacements across equivalent
+paths. For paths with four or more legs, the [adapter](../crates/rexafs/src/xafs/rmc/prepared.rs)
+groups probe coordinates in steps of 2⁻⁴³ bohr (about 6 × 10⁻¹⁴ Å) to
+absorb roundoff from periodic translations. It evaluates the first geometry
+in each group without rounding. This grouping applies only to derivatives.
+The full score and radius test use the original geometry of each path.
+
+Use **Top 95%** to reduce derivative work when **All** is expensive. The
+[ranking](../crates/rexafs/src/xafs/rmc/accelerated/multiple/importance.rs)
+can read individual spectra from a snapshot matching the absorber, atomic
+coordinates and theory grid. Otherwise it calculates the needed path spectra again,
+so a small cache may reduce the savings. The ranking estimates distance
+sensitivity and can miss angular effects. Compare against **All** on the
+same inputs to assess the effect on your fit.
 
 ### Transition storage in 0.2.18
 
@@ -227,8 +286,9 @@ report transitions. The prepared module also checks Cu₂O path-family membershi
 and explicit records against the ReFEFF pipeline.
 `path_reports` attaches stable atom/image membership, reference-family labels,
 k-weighted importance norms and optional direct-path accuracy to active paths.
-Importance is a diagnostic, not a rigorous screening bound: no weak family is
-silently discarded. `transform_path_fourier` returns complex R and real filtered-q
+These norms describe contributions to the full spectrum. **Top 95%** uses
+a separate distance-sensitivity estimate for derivatives only.
+`transform_path_fourier` returns complex R and real filtered-q
 contributions; `LocalSpectrumTransform::transform` accepts k-weighted path arrays.
 Complex contributions add, while their magnitudes do not. Numerical agreement is a
 software check; it does not establish physical model adequacy or uniqueness.
@@ -243,9 +303,12 @@ optimization policy, not equilibrium sampling at a physical temperature. The
 attempt index and diagnostic state are checkpointed; errors commit no move or RNG
 state. Default settings preserve the original random-draw sequence.
 
-`calibrate_dataset` keeps geometry and mixture fractions fixed, computes a union
-of requested theoretical k points once per absorber, searches an explicit ΔE₀ grid,
-and solves the bounded S₀² optimum at each energy. The result includes the full
+[`calibrate_dataset`](../crates/rexafs/src/xafs/rmc/calibration.rs) keeps geometry
+and mixture fractions fixed. It scans an explicit ΔE₀ grid and solves the
+bounded S₀² optimum at each energy. By default, one batch covers the union
+of all requested theoretical k points. Exact prepared paths can use fewer
+[interpolation knots](#curve-reuse-and-gradient-fits-in-030)
+through `ExafsCalculator::calibration_grid`. The result includes the full
 candidate trace and calculator identity. `fit_report` reports χ RMSE and a
 noise-scaled, k-weighted normalized residual separately from the chosen objective.
 These are numerical measures, not reduced chi-square or confidence intervals.

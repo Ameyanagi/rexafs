@@ -29,6 +29,8 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
 - [Experimental RMC with ReFEFF](rmc.md) covers atomic-coordinate refinement,
   Rust examples, resumable mixtures, evolutionary search and scientific limitations.
   See also [checked gradient fits for RMC and genetic searches](rmc-gradient.md),
+  [outer residuals and energy shifts in copper](validation/2026-12-28-path-gradients/README.md),
+  [reopening coordinates and checking particle models](validation/2026-12-28-structures/README.md),
   [Cu replay and phase coverage tests](validation/2026-12-28-gradient/README.md),
   [measured acceleration and validation](rmc-performance.md),
   [prepared paths and current Rust additions](rmc-acceleration.md),
@@ -49,6 +51,8 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
 
 ## Release and migration
 
+- [Version 0.3.0](release-notes-0.3.0.md) covers live gradient fits, energy shifts,
+  structure export and changes to the Rust API.
 - [Version 0.2.18](release-notes-0.2.18.md) covers gradient fitting and saved runs.
 - [Rebranding plan](rebranding-plan.md): decisions, implementation order and release gates.
 - [Migration guide](migration.md): imports, packages and existing desktop data.
