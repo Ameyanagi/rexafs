@@ -235,6 +235,170 @@ fn evolution_keeps_the_best_checked_starts_and_resumes_without_reseeding(
     Ok(())
 }
 
+fn guided_search(
+    baseline: &RmcSession,
+    calc: &mut PreparedRefeffCalculator,
+) -> Result<EvolutionSession, RmcError> {
+    // A small first step leaves a known distance error for the next pass.
+    let gradient = GradientSettings {
+        max_steps: 1,
+        step_size: 0.002,
+        jitter: 0.,
+        ..Default::default()
+    };
+    let evolution = EvolutionSettings {
+        population: 2,
+        elite: 1,
+        generations: 3,
+        ..Default::default()
+    };
+    EvolutionSession::new_with_gradient(baseline, &evolution, &gradient, 1, None, calc)
+}
+
+#[test]
+fn guided_search_rechecks_each_elite_and_rebuilds_the_same_model_on_resume(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, mut settings, mut calc) = dimer()?;
+    settings.history_capacity = 2;
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let origin = &problem.structures[0].configuration.atoms;
+    let mut run = guided_search(&baseline, &mut calc)?;
+    let start = run.best().clone();
+    assert!(start.evaluation.score < baseline.initial().evaluation.score);
+    run.step_with_gradient(&mut calc)?;
+    let improved = run.best().evaluation.score;
+    assert!(improved < start.evaluation.score);
+    assert_eq!(run.population()[1], start);
+    assert_eq!(run.local_completed(), 0);
+    let cp = run.checkpoint();
+    let first = &cp.gradient_updates()[0];
+    assert_eq!(first.generation, 1);
+    assert!((1..=64).contains(&first.steps));
+    assert_eq!(first.score_before, start.evaluation.score);
+    assert_eq!(first.trial_score, Some(improved));
+    let mut invalid = serde_json::to_value(&cp)?;
+    invalid["gradient_updates"][0]["generation"] = 2.into();
+    assert!(EvolutionSession::resume(serde_json::from_value(invalid)?, &mut calc).is_err());
+    let mut cold = calculator(vec![problem.structures[0].configuration.clone()], 3., 2)?;
+    let mut resumed = EvolutionSession::resume(
+        serde_json::from_slice(&serde_json::to_vec(&cp)?)?,
+        &mut cold,
+    )?;
+    for _ in 1..3 {
+        run.step_with_gradient(&mut calc)?;
+        resumed.step_with_gradient(&mut cold)?;
+        assert_eq!(
+            serde_json::to_vec(&run.checkpoint())?,
+            serde_json::to_vec(&resumed.checkpoint())?
+        );
+        let atoms = &run.best().structures[0].configuration.atoms;
+        assert_eq!(atoms[0], origin[0]);
+        let d = std::array::from_fn::<_, 3, _>(|i| atoms[1].position[i] - origin[1].position[i]);
+        assert!(d.iter().map(|x| x * x).sum::<f64>().sqrt() <= 0.04);
+    }
+    assert!(run.step_with_gradient(&mut calc)?.is_none());
+    // The second update stalled. The third generation used crossover.
+    let cp = run.checkpoint();
+    assert_eq!(cp.gradient_updates().len(), 2);
+    assert_eq!(cp.gradient_updates()[1].generation, 2);
+    cp.validate_gradient_report()?;
+    let mut invalid = serde_json::to_value(&cp)?;
+    invalid["session"]["history_capacity"] = 1.into();
+    let oversized: EvolutionCheckpoint = serde_json::from_value(invalid)?;
+    assert!(oversized.validate_gradient_report().is_err());
+    Ok(())
+}
+
+#[test]
+fn guided_rejection_keeps_distinct_elites_and_does_not_retry_after_resume(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, mut settings, mut calc) = dimer()?;
+    settings.constraints.bonds.push(BondRestraint {
+        structure: 0,
+        atoms: [0, 1],
+        bounds: None,
+        target: 2.5,
+        strength: 1e6,
+    });
+    let evolution = EvolutionSettings {
+        population: 4,
+        elite: 2,
+        mutation_probability: 1.,
+        generations: 2,
+        ..Default::default()
+    };
+    for capacity in [0, 1] {
+        settings.history_capacity = capacity;
+        let initial = RmcSession::new(&problem, &settings, &mut calc)?;
+        let mut run = EvolutionSession::new_with_gradient(
+            &initial,
+            &evolution,
+            &GradientSettings::default(),
+            1,
+            None,
+            &mut calc,
+        )?;
+        run.step_with_gradient(&mut calc)?;
+        let cp = run.checkpoint();
+        assert_eq!(run.best(), initial.initial());
+        assert_ne!(
+            run.population()[0].structures,
+            run.population()[1].structures
+        );
+        if capacity > 0 {
+            let update = &cp.gradient_updates()[0];
+            assert!(update.trial_score.unwrap() > update.score_before);
+        }
+        let mut cold = calculator(vec![problem.structures[0].configuration.clone()], 3., 2)?;
+        let mut resumed = EvolutionSession::resume(
+            serde_json::from_slice(&serde_json::to_vec(&cp)?)?,
+            &mut cold,
+        )?;
+        run.step_with_elite_mutations(&mut calc)?;
+        resumed.step_with_gradient(&mut cold)?;
+        assert_eq!(
+            resumed.checkpoint().gradient_updates(),
+            cp.gradient_updates()
+        );
+        assert_eq!(
+            serde_json::to_vec(&resumed.checkpoint())?,
+            serde_json::to_vec(&run.checkpoint())?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn guided_hybrid_preserves_elites_and_local_counts_on_cancellation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let evolution = EvolutionSettings {
+        population: 8,
+        elite: 2,
+        local_steps: 1,
+        generations: 2,
+        ..Default::default()
+    };
+    let mut run = EvolutionSession::new_with_gradient(
+        &baseline,
+        &evolution,
+        &GradientSettings::default(),
+        8,
+        None,
+        &mut calc,
+    )?;
+    let first = run.best().clone();
+    run.step_with_gradient(&mut calc)?;
+    assert!(run.population().contains(&first));
+    assert_eq!(run.local_completed(), 6);
+    let saved = serde_json::to_vec(&run.checkpoint())?;
+    calc.cancellation_token().cancel();
+    assert!(run.step_with_gradient(&mut calc).is_err());
+    assert_eq!(serde_json::to_vec(&run.checkpoint())?, saved);
+    Ok(())
+}
+
 #[test]
 fn one_checked_start_leaves_room_for_the_reference_and_mutations(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -278,16 +442,47 @@ fn one_checked_start_leaves_room_for_the_reference_and_mutations(
     Ok(())
 }
 
-#[test]
-fn signed_pair_energies_survive_statistics_and_continuation(
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (problem, mut settings, mut calc) = dimer()?;
+fn attractive_dimer(
+) -> Result<(EnsembleProblem, SessionSettings, PreparedRefeffCalculator), RmcError> {
+    let (problem, mut settings, calc) = dimer()?;
     settings.constraints.lennard_jones.push(LennardJones {
         elements: [29, 29],
         sigma: 2.25,
         epsilon: 10.,
         cutoff: 3.5,
     });
+    Ok((problem, settings, calc))
+}
+
+#[test]
+fn guided_search_resumes_with_negative_elite_and_trial_scores(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = attractive_dimer()?;
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let mut run = guided_search(&baseline, &mut calc)?;
+    run.step_with_gradient(&mut calc)?;
+    let cp = run.checkpoint();
+    let update = &cp.gradient_updates()[0];
+    assert!(update.score_before < 0.);
+    assert!(update.trial_score.unwrap() < update.score_before);
+    cp.validate_gradient_report()?;
+    let bytes = serde_json::to_vec(&cp)?;
+    let mut cold = calculator(vec![problem.structures[0].configuration.clone()], 3., 2)?;
+    let mut resumed = EvolutionSession::resume(serde_json::from_slice(&bytes)?, &mut cold)?;
+    assert_eq!(serde_json::to_vec(&resumed.checkpoint())?, bytes);
+    run.step_with_gradient(&mut calc)?;
+    resumed.step_with_gradient(&mut cold)?;
+    assert_eq!(
+        serde_json::to_vec(&run.checkpoint())?,
+        serde_json::to_vec(&resumed.checkpoint())?
+    );
+    Ok(())
+}
+
+#[test]
+fn signed_pair_energies_survive_statistics_and_continuation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = attractive_dimer()?;
     let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
     let gradient = GradientSettings::default();
     let mut search = session.prepare_gradient(&gradient, &mut calc)?;
@@ -641,8 +836,7 @@ fn rejected_or_skipped_starts_preserve_state() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-#[test]
-fn skew_cell_gradient_checks_all_paths_and_leaves_isolated_sites_still() -> Result<(), RmcError> {
+fn skew_cell() -> (Configuration, SessionSettings) {
     // The first lattice vector gives the absorber two self-images and two
     // equidistant images of site 1 in the next layer. Site 2 can move in RMC
     // but cannot enter any path within the displacement envelope.
@@ -655,7 +849,6 @@ fn skew_cell_gradient_checks_all_paths_and_leaves_isolated_sites_still() -> Resu
             })
             .to_vec(),
     };
-    let mut calc = calculator(vec![reference.clone()], 3.8, 3)?;
     let settings = SessionSettings {
         moves: RmcSettings {
             movable_atoms: vec![0, 2],
@@ -666,6 +859,48 @@ fn skew_cell_gradient_checks_all_paths_and_leaves_isolated_sites_still() -> Resu
         retain_paths: true,
         ..Default::default()
     };
+    (reference, settings)
+}
+
+#[test]
+fn guided_search_keeps_a_displaced_isolated_site_at_the_elite_position(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (reference, settings) = skew_cell();
+    let mut calc = calculator(vec![reference.clone()], 3.8, 3)?;
+    let mut target = reference.clone();
+    target.atoms[0].position[2] += 0.024;
+    let data = observation(&mut calc, &target, "Cu K", 2.)?;
+    let problem = EnsembleProblem::single(reference, data.into());
+    let baseline = RmcSession::new(&problem, &settings, &mut calc)?;
+    let mut control = guided_search(&baseline, &mut calc)?;
+    // Simulate a legal 0.02 Å mutation outside the path catalogue. Resume
+    // independently verifies that the elite's complete spectrum is unchanged.
+    let mut elite = control.best().clone();
+    elite.structures[0].configuration.atoms[2].position[0] = 0.02;
+    let mut saved = serde_json::to_value(control.checkpoint())?;
+    saved["population"][0] = serde_json::to_value(elite)?;
+    let mut shifted = EvolutionSession::resume(serde_json::from_value(saved)?, &mut calc)?;
+    control.step_with_gradient(&mut calc)?;
+    shifted.step_with_gradient(&mut calc)?;
+    let expected = control.checkpoint();
+    assert!(expected.gradient_updates()[0].trial_score.is_some());
+    assert_eq!(
+        shifted.checkpoint().gradient_updates(),
+        expected.gradient_updates()
+    );
+    let atoms = &shifted.best().structures[0].configuration.atoms;
+    assert_eq!(
+        atoms[0],
+        control.best().structures[0].configuration.atoms[0]
+    );
+    assert_eq!(atoms[2].position, [0.02, 0., 7.]);
+    Ok(())
+}
+
+#[test]
+fn skew_cell_gradient_checks_all_paths_and_leaves_isolated_sites_still() -> Result<(), RmcError> {
+    let (reference, settings) = skew_cell();
+    let mut calc = calculator(vec![reference.clone()], 3.8, 3)?;
     // Opposite targets let the same seeded jitter help in one direction.
     // Check the jitter independently of any subsequent line search.
     let jitter_only = GradientSettings {

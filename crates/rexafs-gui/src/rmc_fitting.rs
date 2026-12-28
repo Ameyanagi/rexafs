@@ -624,6 +624,13 @@ impl SavedRun {
         }
     }
 
+    pub fn gradient_updates(&self) -> &[EvolutionGradientUpdate] {
+        match self.checkpoint.as_ref() {
+            search::Checkpoint::Rmc(_) => &[],
+            search::Checkpoint::Evolution { evolution } => evolution.gradient_updates(),
+        }
+    }
+
     pub fn incompatible_refeff(&self) -> Option<&str> {
         #[cfg(feature = "refeff-runner")]
         {
@@ -2023,7 +2030,23 @@ pub fn export(
             gradient_summary(gradient, &saved.request),
         ));
         if seeded {
-            report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the gradient search.\n");
+            report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the initial fits.\n");
+            let updates = saved.gradient_updates();
+            if !updates.is_empty() {
+                std::fs::write(
+                    directory.join("gradient-updates.json"),
+                    serde_json::to_vec_pretty(updates).map_err(|e| e.to_string())?,
+                )
+                .map_err(|e| e.to_string())?;
+                let wins = updates
+                    .iter()
+                    .filter(|g| g.trial_score.is_some_and(|s| s < g.score_before))
+                    .count();
+                report.push_str(&format!(
+                    "\nOf the {} retained [gradient updates](gradient-updates.json), {} improved the full objective before local moves. Each uses up to 64 trials from the previous best member, with higher-order scattering fixed at that member. A missing trial score means no admissible candidate went to the full calculation.\n",
+                    updates.len(), wins,
+                ));
+            }
         }
         if let Some(spread) = gradient_spread(gradient) {
             report.push_str(&format!("\n{spread}\n"));
@@ -2351,6 +2374,23 @@ pub(crate) mod tests {
             assert_eq!(finished.progress.completed, 2);
             assert_eq!(finished.progress.local_attempts, 4 * local_steps);
             assert_eq!(finished.gradient_report(), Some(report));
+            let updates = finished.gradient_updates();
+            assert_eq!(updates[0].generation, 1);
+            assert_eq!(
+                updates[0].score_before,
+                initial.progress.best.evaluation.score
+            );
+            if let [first, second] = updates {
+                assert_eq!(second.generation, 2);
+                assert!(second.score_before < first.score_before);
+            } else {
+                assert_eq!(updates.len(), 1);
+                assert!(
+                    updates[0]
+                        .trial_score
+                        .is_none_or(|s| s >= updates[0].score_before)
+                );
+            }
             let restored: SavedRun =
                 serde_json::from_value(serde_json::to_value(&initial).unwrap()).unwrap();
             let resumed = run_to_completion(
@@ -2366,6 +2406,12 @@ pub(crate) mod tests {
             let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
             assert!(markdown.contains(&gradient_summary(report, &request)));
             assert!(markdown.contains("with gradient seeds"));
+            assert!(markdown.contains("gradient-updates.json"));
+            let updates = std::fs::read(exported.join("gradient-updates.json")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Vec<EvolutionGradientUpdate>>(&updates).unwrap(),
+                resumed.gradient_updates()
+            );
             let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
             assert_eq!(
                 &serde_json::from_slice::<GradientReport>(&json).unwrap(),

@@ -5,7 +5,11 @@
 //! seeds. Preparation counts against the budget. File I/O, plotting, checkpoint
 //! serialization and the first *incomplete* unit of work do not earn credit.
 //! A unit is one gradient start, one generation or one RMC attempt. A seeded
-//! population enters as one unit when all eight starting fits have completed.
+//! population enters as one unit after its starting fits have completed.
+//! The corrected control starts once and admits only a new gradient proposal
+//! beside the unchanged elite, with no crossover or local moves. It stops
+//! at the first failed update. Its best score remains available thereafter.
+//! The local controls use the guided mutation rules without radial updates.
 //! The last unit may finish after the deadline. Its result is excluded and its
 //! work still appears in the process time and cache statistics.
 //!
@@ -29,13 +33,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let seed: u64 = seed.parse()?;
     let budget: f64 = budget.parse()?;
-    let (population, seeded, local_steps) = match method.as_str() {
-        "gradient" | "rmc" => (false, false, 0),
-        "genetic" => (true, false, 0),
-        "seeded" => (true, true, 0),
-        "hybrid" => (true, false, 1),
-        "seeded-hybrid" => (true, true, 1),
-        _ => return Err("use gradient, rmc, genetic, seeded, hybrid or seeded-hybrid".into()),
+    let (population, starts, guided, local_steps) = match method.as_str() {
+        "gradient" | "rmc" => (false, 0, false, 0),
+        "genetic" => (true, 0, false, 0),
+        "seeded" => (true, 8, false, 0),
+        "local" => (true, 8, false, 0),
+        "guided" => (true, 8, true, 0),
+        "hybrid" => (true, 0, false, 1),
+        "seeded-hybrid" => (true, 8, false, 1),
+        "local-hybrid" => (true, 8, false, 1),
+        "guided-hybrid" => (true, 8, true, 1),
+        "corrected" => (true, 1, true, 0),
+        _ => return Err("use gradient, rmc, genetic, hybrid, seeded, seeded-hybrid, local, local-hybrid, guided, guided-hybrid or corrected".into()),
     };
     let mut input: Value = serde_json::from_slice(&fs::read(path)?)?;
     let Request {
@@ -52,6 +61,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("supply a positive, finite time budget in seconds".into());
     }
     settings.moves.seed = seed;
+    // The saved cooling and adaptation schedules have their own limits.
+    settings.moves.steps = 1_000_000;
     settings.stopping = Default::default();
     let sites = dataset
         .absorbers_by_structure
@@ -64,7 +75,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
     let evolution = EvolutionSettings {
-        population: 8,
+        population: if starts == 1 { 2 } else { 8 },
+        elite: if starts == 1 { 1 } else { 2 },
         generations: 1_000_000,
         local_steps,
         ..Default::default()
@@ -100,22 +112,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         true
     };
     let mut best_start = None;
+    let mut stalled = false;
+    let mut updates = 0;
     if population {
-        let mut run = if seeded {
+        let mut run = if starts > 0 {
             EvolutionSession::new_with_gradient(
-                &baseline,
-                &evolution,
-                &gradient,
-                evolution.population,
-                Some([0., 8.]),
-                &mut calc,
+                &baseline, &evolution, &gradient, starts, None, &mut calc,
             )?
         } else {
             EvolutionSession::new(&problem, &settings, &evolution, &mut calc)?
         };
-        while record(Some(run.best())) && run.step(&mut calc)?.is_some() {}
-        if seeded {
+        while record(Some(run.best())) {
+            let before = run.best().evaluation.score;
+            let step = if guided {
+                run.step_with_gradient(&mut calc)?
+            } else if matches!(method.as_str(), "local" | "local-hybrid") {
+                run.step_with_elite_mutations(&mut calc)?
+            } else {
+                run.step(&mut calc)?
+            };
+            if step.is_none() {
+                break;
+            }
+            if method == "corrected" && run.best().evaluation.score == before {
+                stalled = record(Some(run.best()));
+                break;
+            }
+        }
+        if starts > 0 {
             let checkpoint = run.checkpoint();
+            updates = checkpoint.gradient_updates().len();
             let report = checkpoint.gradient_report().expect("seeded population");
             best_start = Some(
                 report
@@ -143,7 +169,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "budget_s":budget, "elapsed_s":elapsed, "trace":trace, "best":best,
             "initial":baseline.initial(), "stats":calc.stats(),
             "best_start":best_start,
-            "gradient":(seeded || method == "gradient").then_some(gradient),
+            "gradient":(starts > 0 || method == "gradient").then_some(gradient),
+            "guided":guided,
+            "stalled":stalled, "retained_updates":updates,
             "evolution":population.then_some(evolution),
         }),
     )?;

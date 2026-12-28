@@ -12,6 +12,15 @@ moves have run. Choose **Start RMC** only if you want to continue. The
 **Export result…** includes `gradient-fit.json` with the search settings,
 proposal counts and outcome.
 
+To explore several structures together, select **Genetic / EA** or
+**Hybrid EA–RMC** and turn **Use gradients** on. Choose **8** starts for
+a first comparison. The [combined search](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+checks each start and tries to improve each new best structure.
+**Moves per child** sets the number of local RMC attempts
+in hybrid mode. **Cancel resume** keeps the previous fit and the requested
+number of extra generations. Once the run bar
+shows **Stop and save**, the app can save the new progress.
+
 1. Open a processed spectrum and choose **Fit → Method → RMC**. For a first
    run, try **Open Cu example** and select **Cu · Copper** in **1 · Structure**.
    Choose **Use structure →** and check the repeat counts and total atoms in
@@ -247,7 +256,7 @@ choose **Use calibration** explicitly. Changed inputs invalidate the preview.
 (default 0.5…1.2). A poor structural reference can bias either value.
 S₀² remains fixed. ΔE₀ stays fixed unless refinement is selected.
 
-In the unreleased desktop, the first spectrum in a new fit sets the
+In the 0.2.18 desktop, the first spectrum in a new fit sets the
 initial calibration and refinement intervals. The [desktop](../crates/rexafs-gui/src/rmc_fitting.rs)
 starts at −15…+15 eV, moving the endpoints inward in 0.5 eV steps so that
 the [shifted wave numbers](rmc.md#geometry-data-and-weighted-structures)

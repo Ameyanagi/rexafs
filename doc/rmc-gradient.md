@@ -63,6 +63,109 @@ the current and best states and the starting trajectory frame. It consumes
 no RMC random numbers and adds no Metropolis acceptance events. Ordinary
 RMC skips the gradient search unless you explicitly request it.
 
+## Start a genetic search with gradient fits
+
+For one unpolarized spectrum, one structure and fixed ΔE₀, you can use
+several checked fits as parents. In **3 · Fit settings**, select
+**Genetic / EA** or **Hybrid EA–RMC**, then set **Use gradients** to **On**.
+Try **8** starts. Select **Run EA with gradients →** or
+**Run hybrid with gradients →**. The app builds the population and begins
+the requested generations in one run. To inspect a single fit first, use
+**RMC → Gradient fit**. Starting a new population uses the original input.
+
+The [evolutionary algorithm](rmc.md#evolutionary-search) ranks improved
+structures by their checked score, including restraints and all path orders.
+It keeps up to the population size, breaking ties by the earlier seed. If
+space remains it includes the original structure, then independent mutations
+of that structure. A checked start can still lose to one of those mutations.
+Generation zero contains the full population. The hybrid mode also runs
+local Monte Carlo moves on each new nonelite child. These moves count
+separately from generations and gradient trials.
+
+The [desktop](../crates/rexafs-gui/src/rmc_fitting/search.rs) also guides
+each generation. It preserves the highest-ranked members, called elites,
+and fills the other slots as follows. These are reXAFS design choices.
+
+1. One child starts at the best structure. The [radial search](../crates/rexafs/src/xafs/rmc/session/gradient/starts.rs)
+   makes up to 64 gradient trials without another random perturbation.
+   It keeps the **original** displacement limits and tests every hard
+   constraint again. A trial enters the population only when it improves
+   the full objective. Otherwise this slot keeps the previous best
+   nonelite before any local RMC moves.
+2. If another slot is available, one child uses ordinary selection,
+   crossover and mutation. This can combine many sites from two parents.
+3. Other children each start from an elite, cycling through the elites in
+   score order. Each can mutate one uniformly chosen movable atom at a
+   quarter of the usual step size. For `M` movable atoms and ordinary
+   per-atom mutation probability `p`, the chance of a mutation is
+   `1 − (1 − p)^M`, the chance of at least one success in `M` independent
+   trials. This limits disruption of an already good structure. It can
+   reduce exploration, particularly in small populations.
+
+The first child uses a fresh estimate of the scattering missing from the
+radial model. Let `F(x)` denote the full prediction at the best coordinates
+`x`, `S(x)` the single-scattering prediction and `y` the observation,
+all in the same weighted fitting space. During this generation the gradient
+search compares `S(z)` at trial positions `z` with `y − F(x) + S(x)`.
+This holds the omitted contribution `F(x) − S(x)` fixed at the latest
+best structure. If that structure lies outside the common radial
+displacement bound, the update is skipped. A drop in the approximate
+loss alone never qualifies the trial. An unchanged elite would produce
+exactly the same update. After a failed trial the algorithm uses the
+mutation and crossover rules for all children until the best score
+improves. This behavior survives saving and resuming a fit.
+In Rust, `step_with_elite_mutations` runs these same mutation and
+crossover rules without trying further gradients.
+
+**Continue optimization** restores the saved population and random stream.
+A cold resume rebuilds the radial tables once and skips the initial fits.
+The tables stay in memory during the search, in addition to the scattering
+cache. The export includes `gradient-fit.json` for the starts and, when
+available, `gradient-updates.json` for the retained generation checks.
+Each entry lists the previous best score and any full candidate score
+before local moves. A missing score means no admissible candidate went
+to the full calculation. Leave **Use gradients** off for ordinary EA.
+
+In Rust 0.2.18, pass a fresh session to
+[`EvolutionSession::new_with_gradient`](../crates/rexafs/src/xafs/rmc/evolution.rs).
+This example limits the initial population to eight individuals. Each start
+uses the same inputs and displacement limits as the baseline.
+
+```rust
+use rexafs::rmc::{EvolutionSession, EvolutionSettings, GradientSettings, RmcSession};
+
+let baseline = RmcSession::new(&problem, &settings, &mut calculator)?;
+let evolution = EvolutionSettings { population: 8, ..Default::default() };
+let gradient = GradientSettings { jitter: 0.015, ..Default::default() };
+let mut search = EvolutionSession::new_with_gradient(
+    &baseline, &evolution, &gradient, 8, None, &mut calculator,
+)?;
+while search.step_with_gradient(&mut calculator)?.is_some() {}
+println!("Best checked score {}", search.best().evaluation.score);
+```
+
+Use `search.run(&mut calculator)?` or `search.step(&mut calculator)?` for
+ordinary generations after gradient initialization. On resume choose
+the same stepping method to reproduce the trajectory.
+
+To compare methods on the same saved input, run the
+[search benchmark](../crates/rexafs/examples/rmc_search_benchmark.rs) in a
+fresh process for each method and seed. Replace `gradient` with `genetic`,
+`seeded`, `guided`, `hybrid`, `seeded-hybrid`, `guided-hybrid`, `corrected`
+or `rmc`. The [comparison protocol](validation/2026-12-28-gradient/README.md#equal-time-search)
+distinguishes initialization from ongoing guidance. The last argument gives the
+time budget in seconds. It includes preparation. The trace records the
+elapsed time and best checked score after preparation and each completed
+start, population, generation or RMC attempt. An unfinished generation
+receives no credit. A smaller score means a better fit to this objective.
+The score alone does not establish a unique structure.
+
+```sh
+cargo run --release --locked -p rexafs --features refeff-runner \
+  --example rmc_search_benchmark -- doc/validation/2026-12-28-refeff/input.json \
+  gradient 20260918 20 > gradient-search.json
+```
+
 ## How a move is calculated
 
 An extended X-ray absorption fine structure (EXAFS) spectrum depends on
@@ -429,20 +532,219 @@ For Cu, Cu₂O and CuO in that order, an example `models` array is
 ```
 
 These equal model weights give each phase a prior inclusion probability
-of 4/7. Omitted components receive exactly zero. A model splits its own
-prior mass equally among positive grid allocations summing to one.
-A `denominator` of 400 gives steps of 0.25 percentage points. Increase it
-and repeat until the reported quantities stabilize. Try plausible changes
-to the priors and candidate structures too. For mutually exclusive particle
-sizes and shapes, supply only single-index models. To give two sizes equal
-prior mass, divide each size's weight among its shapes. Sum the posterior
-probabilities across shapes for each discrete size.
+of 4/7. Omitted components receive exactly zero within a model. You can
+change the model weights. Within each model, reXAFS fixes a uniform prior
+over all positive grid allocations summing to one. If you expect a trace
+phase, that prior can put little mass near the small contribution you
+expect. A low `p_present` alone cannot establish absence. Inspect the
+upper confidence bound and the residual check before excluding a trace
+contribution. For mutually exclusive
+particle sizes and shapes, supply only single-index models. To give two
+sizes equal prior mass, divide each size's weight among its shapes. Sum
+the posterior model probabilities across shapes for each discrete size.
 
-For each component read `p_present`, `p_at_least_threshold`, `mean` and
-`quantiles`. A `threshold` of 0.05 asks how likely the contribution is
-to reach 5% of this edge. The 2.5%, 50% and 97.5% quantiles include the
-probability of absence. They give a median and a conditional 95% credible
-interval. A zero median can coexist with a nonzero upper endpoint.
+### Check grid resolution before varying the priors
+
+**A coarse grid can give almost zero probability to a real contribution.**
+For example, a `denominator` of 400 gives steps of 0.25 percentage points.
+The grid skips every positive fraction below that first step, even when
+measurement precision would resolve it.
+
+Read `posterior.max_whitened_grid_step`. It measures how far the prediction
+moves when one grid unit transfers between phases allowed in the same
+mixture. Let `D` be the denominator and `sᵢ` and `sⱼ` the pure spectra of
+two such phases, whitened using the measurement covariance as described
+below. Their distance per step is `‖sᵢ − sⱼ‖₂ / D`, the
+[Mahalanobis distance](https://docs.scipy.org/doc/scipy/reference/generated/scipy.spatial.distance.mahalanobis.html)
+between the predictions in units of the noise standard deviation along
+that direction. The [grid calculation](../crates/rexafs/src/xafs/rmc/phase_probability.rs)
+reports the largest value across eligible pairs, or zero for singleton
+models alone. When the distance exceeds one, the example prints a warning
+to standard error. This cutoff is a reXAFS diagnostic. Even a smaller step
+does not establish convergence.
+Increase `D` until probabilities and interval endpoints stabilize, then
+repeat with plausible model weights and alternative structures.
+
+The combined grid is limited to two million allocations. With all 15
+nonempty subsets of four phases and one library, each allocation distributes `D` integer
+units among four phases including zeros. The
+[number of allocations](https://discrete.openmathbooks.org/dmoi3/sec_stars-and-bars.html)
+is the binomial coefficient `C(D + 3, 3)`. The largest permitted denominator
+is 226 (1,975,354 allocations). At 227 there are 2,001,460. If the cap
+prevents convergence, report the limitation and avoid interpreting these
+discrete probabilities as evidence for continuous concentrations.
+
+### Allow for several plausible structures
+
+One library gives one predicted spectrum per phase. If, for example, two
+disorder models give different predictions for those same phases, specify
+both libraries before measuring the independent sample. Each allocation
+uses **one complete library**. Mixing columns from the two alternatives
+would allow phases to coexist that were meant to represent competing
+descriptions of the same material.
+
+Use `PhaseEvidence::compare_variants(&alternatives)` in Rust. For the
+[command-line example](../crates/rexafs/examples/rmc_posterior.rs), keep
+the baseline `phase_library` and add `phase_variants`. The following
+commands combine two files from `rmc_mixture` with equal prior weight.
+Use the same phase order, element, edge, k grid, normalization and dataset
+index in both files. The measurement, covariance and phase priors are
+shared across all alternatives.
+
+```sh
+python3 - <<'PY'
+import json
+from pathlib import Path
+
+def library(path):
+    return json.loads(Path(path).read_text())["phase_library"]
+
+source = {
+    "phase_library": library("reference.json"),
+    "phase_variants": [
+        {"prior_weight": 1.0, "phase_library": library("alternative.json")}
+    ],
+}
+Path("libraries.json").write_text(json.dumps(source))
+PY
+"$bin/rmc_posterior" libraries.json observation.json 0 > posterior.json
+```
+
+The baseline has weight one. A positive `prior_weight` of two makes an
+alternative twice as probable as the baseline before the measurement.
+Split a fixed weight among near-duplicate libraries to avoid giving one
+structural assumption extra influence. The two-million allocation limit
+applies to the sum over libraries.
+
+Following [Bayesian model averaging, equations 1–3](https://sites.stat.washington.edu/www/research/online/hoeting1999.pdf),
+the [implementation](../crates/rexafs/src/xafs/rmc/phase_probability.rs)
+integrates the full Gaussian likelihood over allocations and phase sets.
+It retains the residual outside each library's fitted subspace because
+that residual can differ between libraries. It pools probability masses,
+including those at zero, **before** computing quantiles. Averaging interval
+endpoints or using only the best fit in each library would give different
+answers.
+
+With alternatives, `posterior` summarizes the pooled distribution.
+`variants` lists the baseline first and gives each library's prior,
+posterior, best grid misfit, grid resolution and `confidence` checks.
+Use `confidence_union` for the per-phase measurement bounds described below.
+The single-library output keeps its original `confidence` field.
+
+### Interpret the probabilities
+
+In `posterior.components`, compare `prior_present` and `p_present` before
+interpreting a detection. If every model includes a phase, its probability
+of inclusion is one by construction. A `threshold` of 0.05 asks how likely
+the contribution is to reach 5% of this edge. Read that probability from
+`p_at_least_threshold`. For a threshold at or below one grid step it is
+the same as presence. A posterior probability of 95% does not imply a 5%
+false-positive rate on repeated measurements of samples without that phase.
+A normalized edge contribution is generally different from a sample mass or
+volume fraction.
+
+The `mean` and the 2.5%, 50% and 97.5% `quantiles` include the probability
+of absence. Each pair of endpoints encloses at least 95% of its component's
+posterior mass on this discrete grid. A zero median can coexist with a
+nonzero upper endpoint. This interval can miss a fixed true fraction more
+often than 5% in repeated measurements, especially near zero. For error bars
+with a repeated-measurement interpretation, inspect `confidence` as well.
+The [simulated measurements](validation/2026-12-28-gradient/README.md#synthetic-measurement-controls)
+test both summaries with known fractions, a mismatched library and
+underestimated measurement errors.
+
+### Check the error bars
+
+The [Rust comparison](../crates/rexafs/src/xafs/rmc/phase_probability.rs)
+returns two summaries from one measurement. Use `PhaseEvidence::compare()`
+for both, or `posterior()` for just the Bayesian result. The example writes
+both to JSON. `confidence.intervals` gives lower and upper bounds in label
+order for continuous nonnegative edge contributions summing to one.
+Every supplied spectrum is allowed, regardless of the model priors or grid.
+Under the fixed library and known Gaussian covariance assumptions, the
+intervals cover **all** true contributions simultaneously in at least 95%
+of repeated measurements. They can be wider than the Bayesian intervals.
+The two summaries answer different questions and need not overlap.
+
+**Withhold concentrations if the fit is grossly inconsistent with the
+data.** The example writes warnings to standard error and retains both
+summaries in JSON for diagnosis. Inspect both checks in `confidence`.
+
+- If `admits_unit_sum` is false, the bounds are incompatible with a mixture.
+  A null entry means that an interval missed the physical range entirely.
+  Check calibration, scale, phase choice and the error estimates. Even
+  a correctly specified experiment can occasionally fail this check.
+- Inspect `residual_p_value` even if the bounds admit a mixture. This is
+  the probability under the assumed model of a discrepancy at least as
+  large as observed **outside** the span of the spectral differences.
+  The example flags values below 0.001 as a reXAFS warning for gross
+  misfit. Extremely small values can round to zero. A null value means
+  no residual degrees of freedom remain for the check.
+
+Passing both checks cannot rule out bias along a phase difference. If
+the true spectrum of pure A equals 90% of library A plus 10% of library B,
+the fit can confidently report a spurious 10% B with no systematic
+residual. [Compare plausible libraries](#allow-for-several-plausible-structures)
+chosen independently. For each phase, `confidence_union` merges overlapping
+intervals from **every** library, including low-probability alternatives,
+and leaves gaps intact. An empty list means none supplied a physical
+interval for that phase. Values in different phases can come from different
+libraries. Check each library separately before interpreting a whole
+mixture. The union contains the correct library's bounds if at least one
+prespecified library predicts the true mean at the true contributions.
+That assumption and the correct noise model are needed for the coverage
+guarantee. Never select the narrowest interval after seeing the observation.
+
+For measurement error bars, report the simultaneous `confidence.intervals`.
+If an interval includes zero, quote its upper endpoint as an upper limit
+and leave presence unresolved. Record the library and calibration, the
+source of the covariance of the mean, scan count, preprocessing and any
+correlation assumptions. Report Bayesian probabilities separately with
+the model sets and weights, uniform allocation prior, denominator, grid
+sensitivity and reporting threshold.
+
+### How the checks work
+
+The [bounds calculation](../crates/rexafs/src/xafs/rmc/phase_probability/confidence.rs)
+is a reXAFS construction. Subtract the first spectrum, whiten by the supplied
+standard errors or the lower Cholesky factor of the covariance, then center
+the columns and measurement on the mean candidate spectrum. With these
+dimensionless quantities write `y = S f + e`. The vector `y` has one entry
+per measured k value, `S` has one column per pure phase, `f` contains the
+edge fractions, and the noise vector `e` has independent standard normal
+entries. For the singular value pseudoinverse `A` of `S`,
+
+```text
+f − A y = (I − A S) f − A e.
+```
+
+Here `I` is the phase identity matrix. The first term lies between the
+minimum and maximum of each row of `I − A S`, since `f` forms a weighted
+average. This accounts for unresolved components even when spectra are
+identical. Each noise term has standard deviation equal to the Euclidean
+length of its row of `A`. For `p` phases multiply those lengths by the
+[standard normal quantile](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3671.htm)
+at `1 − 0.05/(2p)`. Add the row extrema to `A y`, expand both ends by those
+noise margins and intersect with [0, 1]. The
+[Bonferroni inequality](https://www.itl.nist.gov/div898/handbook/prc/section4/prc473.htm)
+bounds the chance of any missed phase interval by 5% without assuming the
+estimated fractions are independent. The Gaussian quantile here assumes a
+known covariance. Estimating it from a few scans adds uncertainty.
+
+Projecting the whitened measurement orthogonally to the retained spectral
+differences removes their fitted contribution. Under the model, the
+remaining independent standard normal coordinates number `residual_df`,
+the observation count minus the retained rank. Their squared sum
+`residual_chi_square` has a
+[chi-square distribution](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3666.htm).
+The [residual check](../crates/rexafs/src/xafs/rmc/phase_probability/confidence.rs)
+evaluates its upper tail directly as the normalized upper incomplete gamma
+function `Q(residual_df / 2, residual_chi_square / 2)` using the
+[special values](https://dlmf.nist.gov/8.4) and
+[recurrence](https://dlmf.nist.gov/8.8.E6) from the NIST Digital Library
+of Mathematical Functions. This checks the whole library independently
+of the grid and priors. Do not apply this reference distribution to the
+best discrete model's `min_chi_square`.
 
 **Check reliability on controls.** The calculation assumes fixed structures,
 calibration, Gaussian errors and the stated candidates and priors. It does

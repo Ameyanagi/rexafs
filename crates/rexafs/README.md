@@ -92,9 +92,12 @@ exact local-input caching and prepared path updates at fixed potentials.
 exact caching path. Adaptive scattering is experimental, disabled by default,
 and requires explicit opt-in with exact accuracy audits. See the
 [RMC guide](../../doc/rmc.md) for Rust examples, performance measurements,
-scientific assumptions and validation limits. The desktop exposes guided
-single-spectrum RMC with live results and saved-run recovery; evolutionary and
-weighted-structure controls currently remain Rust APIs.
+scientific assumptions and validation limits. The desktop offers guided
+single-spectrum RMC, genetic and hybrid searches with live results and
+saved-run recovery. In 0.2.18, [gradient fits](../../doc/rmc-gradient.md)
+can initialize the coordinates or a population. The native Rust library
+also supports weighted structures and [phase comparisons](../../doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals)
+for an independently measured spectrum with calibrated uncertainties.
 
 Licensed under MIT OR Apache-2.0; dependency and fixture notices remain applicable.
 

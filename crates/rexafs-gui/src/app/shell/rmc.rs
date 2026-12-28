@@ -1504,7 +1504,7 @@ impl StudioApp {
                         let disabled = enabled && !available;
                         toggle = toggle.child(
                             segment(&t, id, label, seeded == enabled, !enabled)
-                                .description(format!("Gradient seeds {label}"))
+                                .description(format!("Use gradients {label}"))
                                 .disabled(disabled)
                                 .when(disabled, |d| d.opacity(0.45).cursor_default())
                                 .on_click(cx.listener(move |app, _, _, cx| {
@@ -1513,14 +1513,14 @@ impl StudioApp {
                                 })),
                         );
                     }
-                    panel = panel.child(row("Gradient seeds", toggle)).child(hint(
+                    panel = panel.child(row("Use gradients", toggle)).child(hint(
                         &t,
                         if !available {
-                            "Gradient seeds require unpolarized scattering and fixed ΔE₀."
+                            "Gradients require unpolarized scattering and fixed ΔE₀."
                         } else if seeded {
-                            "The best fits that improve the full score seed the population. The input and its mutations fill any open slots. Generations start automatically."
+                            "Checked fits seed the population. Gradients refine each new best structure."
                         } else {
-                            "Turn on gradient seeds to fit starting structures before the first generation."
+                            "Turn on gradients to fit the starting structures and refine each new best member."
                         },
                     ));
                 }
@@ -1554,7 +1554,7 @@ impl StudioApp {
                 }
                 panel = panel
                     .when(evolutionary, |panel| panel.child(hint(&t,
-                        "EA evaluates a population using selection, crossover and mutation. Hybrid adds local RMC moves per child. Both require fixed ΔE₀ and still pay the scattering cost.")))
+                        "EA combines and mutates structures. Hybrid adds local RMC moves to each child. Both use fixed ΔE₀.")))
                     .child(section_label(&t, "Run budget"))
                     .child(self.rmc.fields[if evolutionary { 35 } else { 8 }].clone())
                     .when(evolutionary, |panel| panel.child(self.rmc.fields[34].clone()).child(self.rmc.fields[36].clone()))
@@ -1879,8 +1879,8 @@ impl StudioApp {
             FitStep::Model => (
                 match self.rmc.project.draft.search {
                     engine::search::Mode::Rmc => "Run RMC →",
-                    engine::search::Mode::Genetic if seeded => "Run gradient-seeded EA →",
-                    engine::search::Mode::Hybrid if seeded => "Run gradient-seeded hybrid →",
+                    engine::search::Mode::Genetic if seeded => "Run EA with gradients →",
+                    engine::search::Mode::Hybrid if seeded => "Run hybrid with gradients →",
                     engine::search::Mode::Genetic => "Run genetic search →",
                     engine::search::Mode::Hybrid => "Run hybrid search →",
                 },
@@ -2091,7 +2091,7 @@ impl StudioApp {
             ("Population", d.evolution.population as f64),
             ("Generation budget", d.evolution.generations as f64),
             ("Elite survivors", d.evolution.elite as f64),
-            ("Local attempts per child", d.evolution.local_steps as f64),
+            ("Moves per child", d.evolution.local_steps as f64),
             (
                 "Catalogue path limit",
                 d.max_total_paths.unwrap_or(1_000_000) as f64,
@@ -2372,10 +2372,30 @@ impl StudioApp {
         // running continuation still carries its initialization record.
         let gradient = self.rmc.project.saved.as_deref().and_then(|run| {
             let report = run.gradient_report()?;
-            Some((
-                engine::gradient_summary(report, &run.request),
-                engine::gradient_spread(report),
-            ))
+            let summary = match (&run.request.evolution, &report.ensemble) {
+                (Some(settings), Some(batch)) if self.rmc.plot_tab != 3 => {
+                    let starts = batch.statistics.accepted.min(settings.population);
+                    let mut line = format!(
+                        "{} · {} of {} members from gradient fits",
+                        run.request.mode().label(),
+                        starts,
+                        settings.population,
+                    );
+                    if let Some(start) = batch.statistics.score.as_ref().map(|s| s.min) {
+                        line.push_str(&format!(" · best gradient start {start:.7}"));
+                        if p.completed > 0
+                            && p.best.evaluation.score < start
+                            && p.best.evaluation.score >= 0.
+                        {
+                            let drop = 100. * (start - p.best.evaluation.score) / start;
+                            line.push_str(&format!(" · best objective {drop:.2}% lower"));
+                        }
+                    }
+                    line
+                }
+                _ => engine::gradient_summary(report, &run.request),
+            };
+            Some((summary, engine::gradient_spread(report)))
         });
         let initial_only = only_initial_fit(p);
         let export_disabled = self.rmc.loading
@@ -3658,7 +3678,7 @@ const FIELD_LABELS: [&str; 39] = [
     "Population",
     "Generation budget",
     "Elite survivors",
-    "Local attempts per child",
+    "Moves per child",
     "Catalogue path limit",
 ];
 fn hint(t: &crate::theme::Theme, text: impl Into<gpui::SharedString>) -> gpui::Div {

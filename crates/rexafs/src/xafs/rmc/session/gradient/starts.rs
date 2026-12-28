@@ -28,11 +28,11 @@ pub struct PreparedGradient<'a> {
     session: &'a RmcSession,
     calculator: &'a mut PreparedRefeffCalculator,
     template: GradientReport,
-    search: Option<Search>,
+    pub(in crate::xafs::rmc) search: Option<RadialSearch>,
     skip: bool,
 }
 
-struct Search {
+pub(in crate::xafs::rmc) struct RadialSearch {
     model: SingleScatteringModel,
     reference: Vec<[f64; 3]>,
     prediction: Vec<f64>,
@@ -118,7 +118,7 @@ impl RmcSession {
         calculator: &mut PreparedRefeffCalculator,
         report: &mut GradientReport,
         deadline: Instant,
-    ) -> Result<Search, RmcError> {
+    ) -> Result<RadialSearch, RmcError> {
         let cp = &self.checkpoint;
         let mut reference = Vec::new();
         let mut offsets = Vec::new();
@@ -159,7 +159,7 @@ impl RmcSession {
         // P(single(reference)), freezing the omitted paths during the search.
         let prediction = model.predict(&reference).map_err(numerical)?;
         let (baseline, target) = shifted_target(residual, &prediction);
-        Ok(Search {
+        Ok(RadialSearch {
             model,
             reference,
             prediction,
@@ -311,7 +311,87 @@ impl PreparedGradient<'_> {
     }
 }
 
-impl Search {
+impl RadialSearch {
+    // Recalculate the omitted-path offset at the current elite. Returning
+    // coordinates here lets the ordinary generation batch check the full score.
+    pub(in crate::xafs::rmc) fn elite_child(
+        &self,
+        cp: &EvolutionCheckpoint,
+        prepared: &PreparedEnsemble,
+        calculator: &PreparedRefeffCalculator,
+        settings: &GradientSettings,
+    ) -> Result<(usize, Option<Vec<WeightedStructure>>), RmcError> {
+        use ::refeff::exafs_gradient::GradientError;
+        let problem = cp.problem();
+        let control = execution::Control {
+            cancellation: calculator.cancellation_token(),
+            deadline: Some(calculator.gradient_deadline(problem)),
+        };
+        let interrupted = |e: ::refeff::Interrupted| RmcError::Calculator(e.to_string());
+        control.check().map_err(interrupted)?;
+        let elite = cp.best().expect("validated population");
+        let start: Vec<_> = elite.structures[0]
+            .configuration
+            .atoms
+            .iter()
+            .map(|a| a.position)
+            .collect();
+        // Evolution can move sites outside every radial pair. Freeze them at
+        // the elite while keeping active sites bounded around the input.
+        let mut reference = self.reference.clone();
+        for (i, &active) in self.movable.iter().enumerate() {
+            if !active {
+                reference[i] = start[i];
+            }
+        }
+        let residual = prepared.objectives[0].gradient_residual(
+            &problem.datasets[0].exafs,
+            &elite.evaluation.datasets[0].chi,
+        )?;
+        let result = execution::with_control(control.clone(), || {
+            let prediction = self.model.predict(&start)?;
+            let (loss, target) = shifted_target(residual, &prediction);
+            let fit = self.model.refine(
+                &reference,
+                &start,
+                &self.movable,
+                self.bound,
+                &target,
+                &GradientOptions {
+                    max_steps: settings.max_steps,
+                    step_size: settings.step_size,
+                    target_loss: None,
+                },
+            )?;
+            Ok((fit, loss))
+        });
+        control.check().map_err(interrupted)?;
+        let (fit, loss) = match result {
+            Ok(v) => v,
+            // A legal RMC move may exceed the most restrictive active radius.
+            Err(GradientError::StartOutsideBound { .. }) => return Ok((0, None)),
+            Err(e) => return Err(RmcError::Calculator(e.to_string())),
+        };
+        if fit.loss >= loss {
+            return Ok((fit.steps, None));
+        }
+        let mut structures = elite.structures.clone();
+        for (atom, position) in structures[0]
+            .configuration
+            .atoms
+            .iter_mut()
+            .zip(fit.positions)
+        {
+            atom.position = position;
+        }
+        let session = cp.session_settings();
+        let valid =
+            session
+                .constraints
+                .allowed(&structures, &problem.structures, &session.moves, None)?;
+        Ok((fit.steps, valid.then_some(structures)))
+    }
+
     fn run(
         &self,
         session: &RmcSession,
@@ -325,7 +405,7 @@ impl Search {
         let cp = &session.checkpoint;
         let numerical =
             |e: ::refeff::exafs_gradient::GradientError| RmcError::Calculator(e.to_string());
-        let Search {
+        let RadialSearch {
             reference,
             target,
             model,

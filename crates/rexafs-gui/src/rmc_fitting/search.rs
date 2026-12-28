@@ -244,7 +244,7 @@ impl Session {
                 .step(calculator)?
                 .map(|s| (usize::from(s.accepted), usize::from(s.constraint_rejected)))),
             Self::Evolution { session, .. } => Ok(session
-                .step(calculator)?
+                .step_with_gradient(calculator)?
                 .map(|s| (s.local_accepted, s.local_constraint_rejected))),
         }
     }

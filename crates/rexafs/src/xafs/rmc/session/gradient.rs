@@ -299,8 +299,8 @@ impl RmcSession {
         count: usize,
         shell: Option<[f64; 2]>,
     ) -> Result<GradientReport, RmcError> {
-        let (report, mut states) = self.gradient_starts(settings, calculator, count, shell, 1)?;
-        Ok(self.commit_gradient(report, states.pop()))
+        let mut seeds = self.gradient_starts(settings, calculator, count, shell, 1)?;
+        Ok(self.commit_gradient(seeds.report, seeds.states.pop()))
     }
 
     // The RMC and evolutionary initializers share the same scores and
@@ -312,7 +312,7 @@ impl RmcSession {
         count: usize,
         shell: Option<[f64; 2]>,
         retain: usize,
-    ) -> Result<(GradientReport, Vec<EnsembleState>), RmcError> {
+    ) -> Result<GradientSeeds, RmcError> {
         let first_seed = self.checkpoint.settings.moves.seed;
         require(
             count > 0 && (count == 1 || settings.jitter > 0.),
@@ -361,7 +361,11 @@ impl RmcSession {
             total_steps,
             statistics: measurements.finish(),
         }));
-        Ok((report, states))
+        Ok(GradientSeeds {
+            report,
+            states,
+            search: search.search.map(Box::new),
+        })
     }
 
     fn commit_gradient(
@@ -382,4 +386,11 @@ impl RmcSession {
         cp.gradient = Some(report.clone());
         report
     }
+}
+
+#[cfg(feature = "refeff-runner")]
+pub(in crate::xafs::rmc) struct GradientSeeds {
+    pub report: GradientReport,
+    pub states: Vec<EnsembleState>,
+    pub search: Option<Box<RadialSearch>>,
 }

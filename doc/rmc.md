@@ -88,7 +88,7 @@ This includes calculations with a single absorbing site. The two levels do not
 multiply the thread count. Electronic preparation remains serial across contexts;
 identical electronic inputs can still share preparation.
 
-The unreleased [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) groups
+The 0.2.18 [scheduler](../crates/rexafs/src/xafs/rmc/accelerated.rs) groups
 sites that need new scattering work. Sites with a reusable spectrum for the
 same input geometry can travel with that group. Spare workers can evaluate
 independent paths at a busy site. The thread limit and summation order stay
@@ -129,7 +129,7 @@ when its [scattering inputs match](rmc-acceleration.md#determinism-and-resources
 The calculator uses typed ReFEFF kernels at fixed reference electronic
 potentials for the remaining paths. The default cache budget is 256 MiB.
 Adaptive training and moment approximations are disabled. Omitted JSON
-settings use these same defaults. The unreleased desktop applies
+settings use these same defaults. The 0.2.18 desktop applies
 an [automatic runtime memory policy](rmc-structural-evolution.md#cache-memory-and-responsive-preparation)
 after construction; this is separate from experimental approximate basis training.
 
@@ -434,7 +434,7 @@ its original checkpoint and use the original build to continue its sequence.
 The [desktop workflow](rmc-desktop-workflow.md#opening-an-older-checkpoint)
 can also start a separate fit from the same inputs.
 
-In the unreleased Rust API, [`RmcCheckpoint`](../crates/rexafs/src/xafs/rmc/session.rs)
+In the 0.2.18 Rust API, [`RmcCheckpoint`](../crates/rexafs/src/xafs/rmc/session.rs)
 and [`EvolutionCheckpoint`](../crates/rexafs/src/xafs/rmc/evolution.rs) expose
 `problem()`, `settings()`, `calculator_identity()`, `completed()`, `best()` and
 `history()` without cloning the saved arrays. The RMC count is in attempts and
@@ -455,9 +455,9 @@ represent accepted state after the attempt, including repeated frames on rejecti
 `distance_distribution` computes neighbor counts per selected absorber in
 user-supplied Å bins, coordination within the selected histogram range, mean
 distance and population variance in Å². Periodic images are explicit. This is a
-count histogram, **not density-normalized g(r)**. The unreleased
-`radial_distribution` adds explicit cell-density and spherical-shell-volume
-normalization for periodic cells, while preserving raw finite-cluster counts.
+count histogram. In 0.2.18, `radial_distribution` divides the counts
+by the cell number density and spherical shell volume for periodic cells.
+It preserves the raw counts for finite clusters.
 See the [normalization and interpretation guide](rmc-structural-evolution.md#structural-evolution). `retain_paths=true` retains
 backend path index, leg count, degeneracy, half length and χ contribution per
 dataset/component/absorber. Contributions already include degeneracy; average
@@ -474,6 +474,25 @@ crossover and convex weight crossover, mutates movable atoms and enabled weights
 and carries the best elite individuals forward unchanged. A fixed atom always
 retains its input position. Exhausted hard-constraint attempts retain the selected
 parent, and generation diagnostics count those fallbacks.
+
+Since 0.2.18, if a displacement exceeds an atom's limit, that atom keeps
+its inherited position. The other mutations survive this check. The
+entire child must still pass the pair distances, bond limits and other hard
+rules before scoring. This [proposal rule](../crates/rexafs/src/xafs/rmc/evolution.rs)
+helps large cells where rejecting every mutation for a single excessive
+displacement could leave the population unchanged. New checkpoints use
+version 2. Resuming a version 1 checkpoint with a matching calculator keeps
+its original whole-child rejection rule and random stream.
+
+To initialize the population with several checked coordinate fits, use
+[`EvolutionSession::new_with_gradient`](rmc-gradient.md#start-a-genetic-search-with-gradient-fits).
+The default remains ordinary mutation of the input structure. Gradient
+initialization changes the starting population and leaves the generation
+and local-refinement budgets untouched. With a prepared ReFEFF calculator,
+`step_with_gradient` also attempts a checked gradient update from each
+new best member. The [desktop algorithm](rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+combines this update with single-site mutations and an ordinary crossover
+when enough child slots are available.
 
 Mean pairwise RMS distance across movable atom displacement vectors and scaled
 fraction differences measures diversity. Coordinates stay in their unwrapped
