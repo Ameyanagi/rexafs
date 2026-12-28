@@ -5,8 +5,6 @@ use super::*;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-const ELITE_TRIALS: usize = 64;
-
 /// Evolutionary optimization settings. Individuals contain complete mixtures;
 /// their populations are never averaged to produce an EXAFS spectrum. This is
 /// optimization, not equilibrium sampling or an uncertainty estimator.
@@ -150,7 +148,7 @@ pub struct EvolutionCheckpoint {
     gradient_stalled: bool,
 }
 
-/// Unreleased. These read-only accessors inspect saved data without copying
+/// Since 0.2.18, these accessors inspect saved data without copying
 /// the population or running calculations. Use [`EvolutionSession::resume`] to
 /// validate the population and its scores before continuing a run.
 impl EvolutionCheckpoint {
@@ -187,7 +185,7 @@ impl EvolutionCheckpoint {
             require(
                 previous < update.generation
                     && update.generation <= self.completed
-                    && update.steps <= ELITE_TRIALS
+                    && update.steps <= CORRECTION_TRIALS
                     && update.score_before.is_finite()
                     && update.score_before <= upper_bound
                     && update
@@ -207,7 +205,7 @@ impl EvolutionCheckpoint {
                 .as_deref()
                 .ok_or_else(|| RmcError::Invalid("missing evolutionary gradient starts".into()))?;
             require(
-                self.version == 2 && !self.population.is_empty(),
+                self.version == 2 && !self.population.is_empty() && report.refinement.is_none(),
                 "invalid evolutionary gradient checkpoint",
             )?;
             if self.revisions.is_empty() {
@@ -229,10 +227,7 @@ impl EvolutionCheckpoint {
                         "gradient scores differ from the starting population",
                     )?;
                 } else {
-                    let best_start = report
-                        .trial_score
-                        .unwrap_or(report.score_before)
-                        .min(report.score_before);
+                    let best_start = report.best_score();
                     require(
                         self.population[0].evaluation.score <= best_start.min(upper_bound),
                         "the retained elite is worse than a checked gradient fit",
@@ -700,22 +695,24 @@ impl EvolutionSession {
         if cp.completed >= cp.settings.generations {
             return Ok(None);
         }
-        let settings = GradientSettings {
-            max_steps: ELITE_TRIALS,
-            jitter: 0.,
-            ..report.settings
-        };
         if self.radial.is_none() {
             let baseline = RmcSession::new(&cp.problem, &cp.session, calculator)?;
             self.radial = baseline
-                .prepare_gradient(&settings, calculator)?
+                .prepare_gradient(&report.settings, calculator)?
                 .search
                 .map(Box::new);
         }
         let search = self.radial.as_ref().ok_or_else(|| {
             RmcError::Invalid("gradient reference no longer matches the saved search".into())
         })?;
-        let (steps, structures) = search.elite_child(cp, &self.prepared, calculator, &settings)?;
+        let (steps, structures) = search.correction(
+            &cp.problem,
+            &cp.session,
+            &self.prepared,
+            &cp.population[0],
+            report.settings.step_size,
+            &calculator.gradient_control(&cp.problem),
+        )?;
         self.advance(calculator, true, Some(GuidedChild { steps, structures }))
     }
 

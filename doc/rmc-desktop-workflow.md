@@ -4,13 +4,18 @@
 
 For a quick coordinate fit, choose **RMC** and keep ΔE₀ fixed with
 unpolarized scattering. Select **Gradient fit** in **3 · Fit settings**.
+Start with **Gradient starts** set to **1** and **Refinement passes** off. To spend
+longer improving the best start, set **Refinement passes** to **4** or
+**32** before fitting. Each pass uses the latest checked structure.
+The app stops early when another pass fails to improve the full score.
 The app searches with a single-scattering approximation, checks the candidate
 with all configured path orders and keeps only an improvement. **Results**
 shows the original and checked scores. Zero attempts means that no Monte Carlo
 moves have run. Choose **Start RMC** only if you want to continue. The
 [gradient guide](rmc-gradient.md) explains the trial count and limitations.
 **Export result…** includes `gradient-fit.json` with the search settings,
-proposal counts and outcome.
+proposal counts and outcome. Statistics across starts precede the extra
+passes. The export lists the passes separately.
 
 To explore several structures together, select **Genetic / EA** or
 **Hybrid EA–RMC** and turn **Use gradients** on. Choose **8** starts for

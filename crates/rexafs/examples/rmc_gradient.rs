@@ -2,7 +2,10 @@
 //! empty caches. Only the saved inputs are read. The first optional argument
 //! limits gradient trials. Zero selects the original RMC session. The second
 //! limits subsequent RMC attempts and defaults to zero for a gradient-only fit.
-//! A seed and a target total score are optional. See `doc/rmc-gradient.md`.
+//! A seed, target total score and extra refinement pass limit are optional.
+//! In 0.2.18, use `16 0 42 - 4` for 16 initial trials, no RMC moves, seed
+//! 42, no target override and up to four additional checked corrections.
+//! Omitting the pass limit keeps the quick fit. See `doc/rmc-gradient.md`.
 mod rmc_input;
 use rexafs::rmc::{GradientSettings, PreparedRefeffCalculator, RmcSession};
 use rmc_input::Request;
@@ -12,7 +15,7 @@ use std::{env, fs, time::Instant};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let path = args.next().ok_or(
-        "usage: rmc_gradient REQUEST.json [GRADIENT_STEPS [RMC_ATTEMPTS [SEED [TARGET]]]]",
+        "usage: rmc_gradient REQUEST.json [GRADIENT_STEPS [RMC_ATTEMPTS [SEED [TARGET_OR_DASH [PASSES]]]]]",
     )?;
     let mut input: Value = serde_json::from_slice(&fs::read(path)?)?;
     let Request {
@@ -33,12 +36,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(seed) = args.next() {
         settings.moves.seed = seed.parse()?;
     }
-    if let Some(target) = args.next() {
+    if let Some(target) = args.next().filter(|s| s != "-") {
         settings.stopping.target_score = Some(target.parse()?);
+    }
+    let passes: usize = args.next().map(|s| s.parse()).transpose()?.unwrap_or(0);
+    if passes > 0 && gradient.max_steps == 0 {
+        return Err("refinement passes require a positive initial gradient trial limit".into());
     }
     if args.next().is_some() || problem.structures.len() != 1 || problem.datasets.len() != 1 {
         return Err(
-            "expected one dataset and structure, and at most four numeric arguments".into(),
+            "expected one dataset and structure, and at most five optional arguments".into(),
         );
     }
     let data = &problem.datasets[0];
@@ -55,7 +62,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let mut session = RmcSession::new(&problem, &settings, &mut calculator)?;
     let prepared = Instant::now();
-    if gradient.max_steps != 0 {
+    if passes > 0 {
+        session.initialize_refined_gradient(&gradient, &mut calculator, 1, None, passes)?;
+    } else if gradient.max_steps != 0 {
         session.initialize_gradient(&gradient, &mut calculator)?;
     }
     let checked = Instant::now();
@@ -68,7 +77,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let best = session.best().evaluation.score;
     eprintln!(
         "{} gradient trials, {} RMC attempts, checked score {:.9} → {:.9} in {:.3} s",
-        session.gradient_report().map_or(0, |g| g.steps),
+        session.gradient_report().map_or(0, |g| {
+            g.steps
+                + g.refinement
+                    .as_ref()
+                    .map_or(0, |r| r.passes.iter().map(|p| p.steps).sum::<usize>())
+        }),
         session.completed(),
         session.initial().evaluation.score,
         best,

@@ -139,6 +139,14 @@ impl Default for AccelerationSettings {
 /// from scientific checkpoint identity and may change after resume.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PreparedRefeffStats {
+    /// Completed independent gradient starts with this calculator, including
+    /// those that kept the original coordinates. Since 0.2.18.
+    #[serde(default)]
+    pub gradient_starts: usize,
+    /// Completed additional standalone gradient passes, including unsuccessful
+    /// checks. Evolutionary updates are counted separately. Since 0.2.18.
+    #[serde(default)]
+    pub gradient_passes: usize,
     /// Electronic contexts prepared, each containing fixed POT/XSPH results.
     pub contexts: usize,
     /// Fresh electronic preparations in this calculator (since 0.2.10).
@@ -368,6 +376,8 @@ pub struct PreparedRefeffCalculator {
     stats: PreparedRefeffStats,
     tick: u64,
     cancellation: CancellationToken,
+    #[cfg(test)]
+    pub(super) cancel_after_gradient_pass: bool,
     monitor: PreparedRefeffMonitor,
 }
 impl PreparedRefeffCalculator {
@@ -477,6 +487,8 @@ impl PreparedRefeffCalculator {
             stats: Default::default(),
             tick: 0,
             cancellation: CancellationToken::default(),
+            #[cfg(test)]
+            cancel_after_gradient_pass: false,
         };
         calculator.validate_options(&calculator.options)?;
         Ok(calculator)
@@ -773,6 +785,18 @@ impl PreparedRefeffCalculator {
         self.monitor.publish(self.stats());
         self.monitor.clone()
     }
+    pub(super) fn finished_gradient_start(&mut self) {
+        self.stats.gradient_starts += 1;
+        self.monitor.publish(self.stats());
+    }
+    pub(super) fn finished_gradient_pass(&mut self) {
+        self.stats.gradient_passes += 1;
+        self.monitor.publish(self.stats());
+        #[cfg(test)]
+        if self.cancel_after_gradient_pass {
+            self.cancellation.cancel();
+        }
+    }
     fn evict_oldest(&mut self, protect_recent: u64) -> bool {
         let Some((key, i, tick)) = self
             .snapshots
@@ -819,6 +843,16 @@ impl PreparedRefeffCalculator {
             .map(|d| d.refeff.as_ref().unwrap_or(&self.options).timeout_seconds)
             .fold(f64::INFINITY, f64::min);
         Instant::now() + Duration::from_secs_f64(seconds)
+    }
+
+    pub(super) fn gradient_control(
+        &self,
+        problem: &EnsembleProblem,
+    ) -> ::refeff::core::execution::Control {
+        ::refeff::core::execution::Control {
+            cancellation: self.cancellation_token(),
+            deadline: Some(self.gradient_deadline(problem)),
+        }
     }
     /// Drop last-geometry caches, preserving fixed contexts and representatives.
     pub fn clear_cache(&mut self) {

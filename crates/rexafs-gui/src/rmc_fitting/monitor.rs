@@ -77,6 +77,8 @@ impl MonitorGuard {
                 *telemetry.lock().unwrap_or_else(|p| p.into_inner()) = Some(CalculationProgress {
                     description,
                     elapsed_seconds: started.elapsed().as_secs_f64(),
+                    gradient_starts: progress.stats.gradient_starts,
+                    gradient_passes: progress.stats.gradient_passes,
                     cache,
                     budget,
                     cache_warning,

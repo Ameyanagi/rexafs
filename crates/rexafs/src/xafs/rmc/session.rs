@@ -220,7 +220,7 @@ pub struct RmcCheckpoint {
     diagnostics: SessionDiagnostics,
 }
 
-/// Unreleased. These read-only accessors inspect saved data without copying
+/// Since 0.2.18, these accessors inspect saved data without copying
 /// arrays or running calculations. Use [`RmcSession::resume`] to validate the
 /// checkpoint against its calculator before continuing a run.
 impl RmcCheckpoint {

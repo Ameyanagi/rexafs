@@ -45,6 +45,14 @@ impl FitMode {
         }
     }
 }
+
+/// Desktop limits on extra passes from the best improved gradient start.
+pub const GRADIENT_PASSES: [usize; 3] = [0, 4, 32];
+
+fn no_passes(passes: &usize) -> bool {
+    *passes == 0
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Draft {
@@ -53,6 +61,10 @@ pub struct Draft {
     pub search: search::Mode,
     /// Number of independent seeded starts for the optional gradient fit.
     pub gradient_starts: usize,
+    /// Upper limit on further passes from the best checked gradient start.
+    /// Zero keeps the quick fit. Only the separate RMC gradient fit uses this.
+    #[serde(default, skip_serializing_if = "no_passes")]
+    pub gradient_passes: usize,
     /// Unreleased. Use checked gradient fits to seed a new genetic or hybrid
     /// population. Off by default. Resuming always uses the saved population.
     pub seed_evolution: bool,
@@ -106,6 +118,7 @@ impl Default for Draft {
             steps: 10_000,
             search: search::Mode::Rmc,
             gradient_starts: 1,
+            gradient_passes: 0,
             seed_evolution: false,
             evolution: EvolutionSettings {
                 local_steps: 1,
@@ -156,6 +169,11 @@ impl Draft {
     pub fn enabled_gradient_starts(&self) -> Option<usize> {
         (self.gradient_available() && (self.search == search::Mode::Rmc || self.seed_evolution))
             .then_some(self.gradient_starts)
+    }
+
+    pub fn enabled_gradient_passes(&self) -> Option<usize> {
+        (self.search == search::Mode::Rmc && self.gradient_available())
+            .then_some(self.gradient_passes)
     }
 
     pub fn evolution_settings(&self) -> Result<Option<EvolutionSettings>, String> {
@@ -214,6 +232,12 @@ impl Draft {
         self.evolution_settings()?;
         if !matches!(self.enabled_gradient_starts(), None | Some(1 | 8 | 32)) {
             return Err("Choose 1, 8 or 32 gradient starts.".into());
+        }
+        if self
+            .enabled_gradient_passes()
+            .is_some_and(|p| !GRADIENT_PASSES.contains(&p))
+        {
+            return Err("Choose Off, 4 or 32 refinement passes.".into());
         }
         if spectrum.k().is_none() || spectrum.chi().is_none() {
             return Err("Prepare χ(k) in Process › Background before starting RMC.".into());
@@ -545,6 +569,8 @@ impl CacheStats {
 pub struct CalculationProgress {
     pub description: String,
     pub elapsed_seconds: f64,
+    pub gradient_starts: usize,
+    pub gradient_passes: usize,
     pub cache: CacheStats,
     pub budget: memory::CacheBudget,
     /// Recent capacity misses; normal cold preparation never triggers this.
@@ -1281,6 +1307,7 @@ pub enum Action {
     Preview,
     Gradient {
         starts: usize,
+        passes: usize,
     },
     /// Seed a fresh population and continue directly into the generation budget.
     SeedEvolution {
@@ -1759,6 +1786,38 @@ fn create_csv(directory: &Path, name: &str) -> Result<BufWriter<std::fs::File>, 
 
 /// Describe the one-time gradient search separately from later moves or generations.
 pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
+    let outcome = match report.outcome {
+        GradientOutcome::Accepted => "accepted",
+        GradientOutcome::AlreadyFit => "skipped, initial fit met the target",
+        GradientOutcome::NoDescent => "unchanged, no approximate improvement",
+        GradientOutcome::ConstraintRejected => "rejected by a structural constraint",
+        GradientOutcome::NoImprovement => "rejected, no exact improvement",
+    };
+    if let Some(refinement) = &report.refinement {
+        let starts = match &report.ensemble {
+            Some(batch) => format!(
+                " · {} of {} starts improved",
+                batch.statistics.accepted, batch.statistics.attempted
+            ),
+            None => String::new(),
+        };
+        let checked = match (report.outcome, report.trial_score) {
+            (GradientOutcome::Accepted, Some(score)) => format!("checked start {score:.7e}"),
+            (GradientOutcome::NoImprovement, Some(score)) if report.ensemble.is_none() => {
+                format!("rejected start {score:.7e}")
+            }
+            (GradientOutcome::AlreadyFit, _) => "initial target met".into(),
+            _ if report.ensemble.is_none() => outcome.into(),
+            _ => "no improved start".into(),
+        };
+        return format!(
+            "Gradient fit{starts} · input {:.7e} · {checked} · {} of {} refinement passes · retained gradient score {:.7e}",
+            report.score_before,
+            refinement.passes.len(),
+            refinement.pass_limit,
+            report.best_score(),
+        );
+    }
     if let Some(batch) = &report.ensemble {
         let stats = &batch.statistics;
         let result = match (batch.selected_seed, report.trial_score) {
@@ -1786,13 +1845,6 @@ pub fn gradient_summary(report: &GradientReport, request: &Request) -> String {
             crate::text::plural(batch.total_steps, "proposal")
         );
     }
-    let outcome = match report.outcome {
-        GradientOutcome::Accepted => "accepted",
-        GradientOutcome::AlreadyFit => "skipped, initial fit met the target",
-        GradientOutcome::NoDescent => "unchanged, no approximate improvement",
-        GradientOutcome::ConstraintRejected => "rejected by a structural constraint",
-        GradientOutcome::NoImprovement => "rejected, no exact improvement",
-    };
     let candidate = match report.trial_score {
         Some(score) => format!("exact candidate {score:.7e}"),
         None => "no exact candidate evaluation".into(),
@@ -2029,6 +2081,9 @@ pub fn export(
             "\n{}. The [gradient search](gradient-fit.json) uses single-scattering changes with higher orders held fixed. Only candidates that improve the exact initial score, including all configured paths and structural penalties, qualify. Gradient proposals count as zero Monte Carlo attempts.\n",
             gradient_summary(gradient, &saved.request),
         ));
+        if gradient.refinement.is_some() {
+            report.push_str("\nThe start scores and any spread describe the fits before refinement. Each pass starts from the best checked improvement, holds higher-order scattering fixed there for up to 64 radial proposals, and checks the candidate against the full objective. A missing trial score means no candidate reached that check. Refinement stops at the pass limit, at the target, or on the first pass without a full-score improvement. The retained gradient score precedes any RMC moves. Resuming does not repeat the fit.\n");
+        }
         if seeded {
             report.push_str("\nThe lowest-scoring qualifying structures seeded the population before generation one. Standard initialization filled any remaining slots. The initial objective and curves describe the original input. The best result includes any later improvements. Resuming uses the saved population without repeating the initial fits.\n");
             let updates = saved.gradient_updates();
@@ -2204,20 +2259,32 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "refeff-runner")]
+    fn run_gradient(request: Request, path: &Path, starts: usize, passes: usize) -> Box<SavedRun> {
+        let (_control, events) = spawn(
+            request,
+            None,
+            path.to_owned(),
+            Action::Gradient { starts, passes },
+        );
+        match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Event::Finished(saved) => saved,
+            Event::Error(e) => panic!("{e}"),
+            _ => panic!("Gradient fit must finish without entering RMC"),
+        }
+    }
+
+    #[cfg(feature = "refeff-runner")]
     #[test]
     fn gradient_ensemble_saves_checked_statistics_and_exports_spread() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ensemble.json");
         let request = request();
         let seed = request.settings.moves.seed;
-        let (_control, events) = spawn(request, None, path.clone(), Action::Gradient { starts: 8 });
-        let saved = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-            Event::Finished(saved) => saved,
-            Event::Error(e) => panic!("{e}"),
-            _ => panic!("An ensemble must finish before any RMC attempts"),
-        };
+        let saved = run_gradient(request, &path, 8, 0);
         let loaded = load_run(&path).unwrap();
         let report = saved.gradient_report().unwrap();
+        assert!(report.refinement.is_none());
+        assert_eq!(report.settings.jitter, 0.015);
         assert_eq!(loaded.gradient_report(), Some(report));
         assert_eq!(loaded.progress.completed, 0);
         let batch = report.ensemble.as_ref().unwrap();
@@ -2273,14 +2340,11 @@ pub(crate) mod tests {
         let path = directory.path().join("gradient.json");
         let mut request = request();
         request.set_limit(2);
-        let (_control, events) = spawn(request, None, path.clone(), Action::Gradient { starts: 1 });
-        let saved = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-            Event::Finished(saved) => saved,
-            Event::Error(e) => panic!("{e}"),
-            _ => panic!("Gradient fit must finish without entering RMC"),
-        };
+        let saved = run_gradient(request, &path, 1, 0);
         let loaded = load_run(&path).unwrap();
         let report = saved.gradient_report().unwrap();
+        assert!(report.refinement.is_none());
+        assert_eq!(report.settings.jitter, 0.003);
         assert_eq!(loaded.gradient_report(), Some(report));
         assert!(report.steps > 0 && report.steps <= GradientSettings::default().max_steps);
         assert_eq!(loaded.progress.completed, 0);
@@ -2311,6 +2375,115 @@ pub(crate) mod tests {
         );
         assert_eq!(resumed.progress.completed, 2);
         assert_eq!(resumed.gradient_report(), Some(report));
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn refined_gradient_survives_project_export_and_cold_rmc_continuation() {
+        for (starts, passes, jitter) in [(1, 4, 0.003), (8, 32, 0.015)] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("gradient.json");
+            let mut request = request();
+            request.set_limit(2);
+            let saved = run_gradient(request, &path, starts, passes);
+            let report = saved.gradient_report().unwrap();
+            assert_eq!(report.settings.jitter, jitter);
+            assert_eq!(report.ensemble.is_some(), starts > 1);
+            assert_eq!(
+                report
+                    .ensemble
+                    .as_ref()
+                    .map_or(1, |s| s.statistics.attempted),
+                starts
+            );
+            let refinement = report.refinement.as_ref().unwrap();
+            assert_eq!(refinement.pass_limit, passes);
+            assert!(refinement.passes.len() <= passes);
+            assert!(refinement.passes.iter().all(|p| p.steps <= 64));
+            if let Some(first) = refinement.passes.first() {
+                assert_eq!(Some(first.score_before), report.trial_score);
+            }
+            assert_eq!(saved.progress.completed, 0);
+            assert!(saved.progress.history.is_empty());
+            assert_eq!(saved.progress.current_score, report.best_score());
+            assert_eq!(saved.progress.best.evaluation.score, report.best_score());
+            let project = Project {
+                draft: Draft {
+                    gradient_starts: starts,
+                    gradient_passes: passes,
+                    ..Default::default()
+                },
+                saved: Some(Box::new(load_run(&path).unwrap())),
+                ..Default::default()
+            };
+            let bytes = serde_json::to_vec(&project).unwrap();
+            let reopened: Project = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(reopened.draft.enabled_gradient_passes(), Some(passes));
+            let loaded = reopened.saved.unwrap();
+            assert_eq!(loaded.gradient_report(), Some(report));
+            let exported = export(directory.path(), &loaded, None, None).unwrap();
+            let json = std::fs::read(exported.join("gradient-fit.json")).unwrap();
+            assert_eq!(
+                &serde_json::from_slice::<GradientReport>(&json).unwrap(),
+                report
+            );
+            let markdown = std::fs::read_to_string(exported.join("REPORT.md")).unwrap();
+            assert!(markdown.contains(&gradient_summary(report, &saved.request)));
+            assert!(markdown.contains(&format!("of {passes} refinement passes")));
+            assert!(markdown.contains(&format!(
+                "retained gradient score {:.7e}",
+                report.best_score()
+            )));
+            let resumed = run_to_completion(
+                loaded.request.clone(),
+                Some(loaded),
+                directory.path().join("continued.json"),
+            );
+            assert_eq!(resumed.progress.completed, 2);
+            assert_eq!(resumed.gradient_report(), Some(report));
+            assert_eq!(
+                gradient_summary(resumed.gradient_report().unwrap(), &resumed.request),
+                gradient_summary(report, &saved.request)
+            );
+        }
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn refined_gradient_summary_explains_why_the_start_was_not_used() {
+        let directory = tempfile::tempdir().unwrap();
+        let saved = run_gradient(request(), &directory.path().join("one.json"), 1, 4);
+        let mut report = saved.gradient_report().unwrap().clone();
+        report.refinement.as_mut().unwrap().passes.clear();
+        for (outcome, score, reason) in [
+            (
+                GradientOutcome::ConstraintRejected,
+                None,
+                "structural constraint",
+            ),
+            (
+                GradientOutcome::NoDescent,
+                None,
+                "no approximate improvement",
+            ),
+            (GradientOutcome::AlreadyFit, None, "initial target met"),
+            (
+                GradientOutcome::NoImprovement,
+                Some(report.score_before),
+                "rejected start",
+            ),
+            (
+                GradientOutcome::Accepted,
+                Some(report.score_before - 1.),
+                "checked start",
+            ),
+        ] {
+            report.outcome = outcome;
+            report.trial_score = score;
+            let summary = gradient_summary(&report, &saved.request);
+            assert!(summary.contains(reason), "{summary}");
+            assert!(summary.contains("0 of 4 refinement passes"));
+        }
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -2699,6 +2872,23 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn gradient_passes_are_optional_in_old_projects_and_omitted_when_off() {
+        let mut project: Project =
+            serde_json::from_str(r#"{"draft":{"gradient_starts":8}}"#).unwrap();
+        assert_eq!(project.draft.enabled_gradient_passes(), Some(0));
+        assert_eq!(project.draft.enabled_gradient_starts(), Some(8));
+        assert!(
+            serde_json::to_value(&project).unwrap()["draft"]
+                .get("gradient_passes")
+                .is_none()
+        );
+        project.draft.gradient_passes = 4;
+        let bytes = serde_json::to_vec(&project).unwrap();
+        let reopened: Project = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reopened.draft.enabled_gradient_passes(), Some(4));
+    }
+
+    #[test]
     fn form_validation_and_continuation_preserve_the_saved_budget() {
         let spectrum = spectrum();
         let request = request();
@@ -2717,6 +2907,17 @@ pub(crate) mod tests {
         assert!(draft.validate_form(&spectrum, configuration).is_ok());
         draft.search = search::Mode::Rmc;
         draft.gradient_starts = 1;
+        draft.gradient_passes = 8;
+        assert!(
+            draft
+                .validate_form(&spectrum, configuration)
+                .unwrap_err()
+                .contains("refinement passes")
+        );
+        draft.search = search::Mode::Hybrid;
+        assert!(draft.validate_form(&spectrum, configuration).is_ok());
+        draft.search = search::Mode::Rmc;
+        draft.gradient_passes = 4;
         draft.ranges.rmin = 0.1;
         assert!(
             draft

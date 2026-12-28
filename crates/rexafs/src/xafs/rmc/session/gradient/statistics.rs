@@ -183,9 +183,11 @@ pub fn gradient_statistics(
     for start in starts {
         start.report.validate_fields()?;
         require(
-            start.report.score_before == starts[0].report.score_before
+            start.report.refinement.is_none()
+                && start.report.ensemble.is_none()
+                && start.report.score_before == starts[0].report.score_before
                 && start.report.settings == starts[0].report.settings,
-            "starts must share a reference score and gradient settings",
+            "expected individual starts with the same reference score and gradient settings",
         )?;
         require(
             start.state.is_some() == (start.report.outcome == GradientOutcome::Accepted),
@@ -360,6 +362,7 @@ mod tests {
                 seed,
                 report: GradientReport {
                     ensemble: None,
+                    refinement: None,
                     settings: GradientSettings::default(),
                     outcome: if accepted {
                         GradientOutcome::Accepted

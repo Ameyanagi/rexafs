@@ -20,8 +20,11 @@ the same input independently for each seed. The per-axis standard deviation
 is 0.003 Å for one start and 0.015 Å for several, subject to the displacement
 cap below. The first start uses the RMC seed and each subsequent seed adds
 one. The calculator reuses its fixed electronic inputs and radial tables.
+Leave **Refinement passes** off for a quick first fit. Choose **4** for
+a short [refinement](#refine-the-best-start) or **32** for a longer one.
 Inspect the scores and structure in **Results**. Choose **Start RMC** to
 continue if desired.
+
 Saving the project preserves the outcome. Exporting the result includes
 `gradient-fit.json`. When several starts ran, the file contains their
 scores and structural measurements for all improved fits, the selected
@@ -62,6 +65,47 @@ remains the reference for displacement limits. A successful fit updates
 the current and best states and the starting trajectory frame. It consumes
 no RMC random numbers and adds no Metropolis acceptance events. Ordinary
 RMC skips the gradient search unless you explicitly request it.
+
+## Refine the best start
+
+For one structure and spectrum, you can spend more time on the best
+accepted start before any RMC moves. Additional starts explore different
+initial coordinates. Extra passes all work on the same structure. Each
+pass updates the estimate of higher-order scattering at the last checked
+coordinates and tries up to 64 radial steps without random perturbations.
+It uses the [same correction as the genetic search](#start-a-genetic-search-with-gradient-fits)
+and the original displacement limits. The app keeps a proposal only if
+it satisfies the constraints and strictly lowers the full score, including
+any structural penalties.
+
+The desktop default is **Off**. A setting of **4** or **32** sets a maximum.
+No pass runs if no start improves the input or if the target is already met.
+Refinement stops at the first pass without an improvement, at the target or
+at the pass limit. Each start and each pass has its own calculation timeout.
+The desktop reports completed starts and passes while it works. An error
+or cancellation before completion discards the entire new initialization,
+including any successful earlier passes.
+
+In Rust, replace the initializer in the previous example with
+
+```rust
+let report = session.initialize_refined_gradient(
+    &GradientSettings::default(), &mut calculator, 1, None, 4,
+)?;
+println!("Best checked score {}", report.best_score());
+```
+
+The last three arguments give the number of starts, optional shell limits
+in Å for statistics across starts, and a positive pass limit. Passing
+shell limits also records measurements for a single start. In the
+[report](../crates/rexafs/src/xafs/rmc/session/gradient.rs) and exported
+`gradient-fit.json`, `trial_score` and the ensemble statistics describe the
+starting fits **before** refinement. The `refinement.passes` array records
+the score before each pass, its trial count and the checked candidate score
+when a candidate reached full evaluation. A rejected candidate can score
+worse than its starting point. Use `best_score()` or the saved best state
+to read the retained result. The spread across starts cannot quantify
+uncertainty in the refined structure.
 
 ## Start a genetic search with gradient fits
 
@@ -151,7 +195,8 @@ the same stepping method to reproduce the trajectory.
 To compare methods on the same saved input, run the
 [search benchmark](../crates/rexafs/examples/rmc_search_benchmark.rs) in a
 fresh process for each method and seed. Replace `gradient` with `genetic`,
-`seeded`, `guided`, `hybrid`, `seeded-hybrid`, `guided-hybrid`, `corrected`
+`seeded`, `local`, `guided`, `hybrid`, `seeded-hybrid`, `local-hybrid`,
+`guided-hybrid`, `corrected`
 or `rmc`. The [comparison protocol](validation/2026-12-28-gradient/README.md#equal-time-search)
 distinguishes initialization from ongoing guidance. The last argument gives the
 time budget in seconds. It includes preparation. The trace records the
@@ -258,12 +303,17 @@ cargo build --release --locked -p rexafs --features refeff-runner --example rmc_
 input=doc/validation/2026-12-28-refeff/input.json
 target/release/examples/rmc_gradient "$input" 16 0 20260918 0.08 > copper-gradient.json
 target/release/examples/rmc_gradient "$input" 0 10000 20260918 0.08 > copper-rmc.json
+target/release/examples/rmc_gradient "$input" 16 0 20260918 - 4 > copper-refined.json
 ```
 
-The numeric arguments are the gradient trial budget, the subsequent RMC
-attempt budget, the seed and an optional target. A zero budget skips that
-stage. The value 0.08 applies to this example's weighting and fit window.
-Check that both runs reached the target before comparing `total_seconds`.
+The arguments after the input give the initial gradient trial budget, the
+subsequent RMC attempt budget, the seed, an optional target and an optional
+refinement pass limit. A zero budget skips that stage. The third run uses
+`-` to leave the request's target unchanged. This fixture has no target,
+so the run allows up to four extra passes after a single start. The value
+0.08 applies to this example's weighting and fit window.
+Check that the first two runs reached the target before comparing their
+`total_seconds`.
 This timer includes calculator preparation, the initial score, any radial
 tables, the search and its final check. It excludes file input and saving
 the checkpoint. Step counts alone do not measure elapsed time.

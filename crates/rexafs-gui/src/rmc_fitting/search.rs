@@ -72,10 +72,17 @@ impl Session {
         action: Action,
     ) -> Result<Self, RmcError> {
         let gradient = match action {
-            Action::Gradient { starts } | Action::SeedEvolution { starts } => {
+            Action::Gradient { starts, .. } | Action::SeedEvolution { starts } => {
                 if request.evolution.is_some() != matches!(action, Action::SeedEvolution { .. }) {
                     return Err(RmcError::Invalid(
                         "Choose Gradient fit for RMC or gradient seeding for a population.".into(),
+                    ));
+                }
+                if let Action::Gradient { passes, .. } = action
+                    && !GRADIENT_PASSES.contains(&passes)
+                {
+                    return Err(RmcError::Invalid(
+                        "Choose Off, 4 or 32 refinement passes.".into(),
                     ));
                 }
                 if request.problem.structures.len() != 1
@@ -122,8 +129,15 @@ impl Session {
             };
             Self::Evolution { session, initial }
         } else {
-            if let Some((options, starts, shell)) = gradient {
-                if starts == 1 {
+            if let (Some((options, starts, shell)), Action::Gradient { passes, .. }) =
+                (gradient, action)
+            {
+                if passes > 0 {
+                    // The desktop shows shell statistics across independent starts.
+                    let shell = if starts == 1 { None } else { shell };
+                    baseline
+                        .initialize_refined_gradient(&options, calculator, starts, shell, passes)?;
+                } else if starts == 1 {
                     baseline.initialize_gradient(&options, calculator)?;
                 } else {
                     baseline.initialize_gradient_ensemble(&options, calculator, starts, shell)?;

@@ -95,7 +95,7 @@ and requires explicit opt-in with exact accuracy audits. See the
 scientific assumptions and validation limits. The desktop offers guided
 single-spectrum RMC, genetic and hybrid searches with live results and
 saved-run recovery. In 0.2.18, [gradient fits](../../doc/rmc-gradient.md)
-can initialize the coordinates or a population. The native Rust library
+can refine the best start before RMC or initialize a population. The native Rust library
 also supports weighted structures and [phase comparisons](../../doc/rmc-gradient.md#estimate-phase-probabilities-and-intervals)
 for an independently measured spectrum with calibrated uncertainties.
 

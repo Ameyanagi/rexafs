@@ -235,24 +235,305 @@ fn evolution_keeps_the_best_checked_starts_and_resumes_without_reseeding(
     Ok(())
 }
 
-fn guided_search(
-    baseline: &RmcSession,
-    calc: &mut PreparedRefeffCalculator,
-) -> Result<EvolutionSession, RmcError> {
-    // A small first step leaves a known distance error for the next pass.
-    let gradient = GradientSettings {
+// A small first step leaves a known distance error for the next pass.
+fn short_gradient() -> GradientSettings {
+    GradientSettings {
         max_steps: 1,
         step_size: 0.002,
         jitter: 0.,
         ..Default::default()
-    };
+    }
+}
+
+fn guided_search(
+    baseline: &RmcSession,
+    calc: &mut PreparedRefeffCalculator,
+) -> Result<EvolutionSession, RmcError> {
     let evolution = EvolutionSettings {
         population: 2,
         elite: 1,
         generations: 3,
         ..Default::default()
     };
-    EvolutionSession::new_with_gradient(baseline, &evolution, &gradient, 1, None, calc)
+    EvolutionSession::new_with_gradient(baseline, &evolution, &short_gradient(), 1, None, calc)
+}
+
+#[test]
+fn refined_gradient_matches_guided_passes_and_resumes_cold(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let before = session.checkpoint();
+    // One elite and one guided child leave no room for crossover or mutation.
+    let mut control = guided_search(&session, &mut calc)?;
+    let start = control.best().evaluation.score;
+    control.step_with_gradient(&mut calc)?;
+    let improved = control.best().evaluation.score;
+    assert!(improved < start);
+    control.step_with_gradient(&mut calc)?;
+    assert_eq!(control.best().evaluation.score, improved);
+    let expected = control.checkpoint();
+    assert_eq!(expected.gradient_updates().len(), 2);
+
+    let monitor = calc.monitor();
+    let counts = monitor.snapshot().stats;
+    let report = session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, None, 4)?;
+    let progress = monitor.snapshot().stats;
+    assert_eq!(progress.gradient_starts - counts.gradient_starts, 1);
+    assert_eq!(progress.gradient_passes - counts.gradient_passes, 2);
+    assert!(report.ensemble.is_none());
+    assert_eq!(report.trial_score, Some(start));
+    assert_eq!(report.best_score(), improved);
+    let refinement = report.refinement.as_ref().unwrap();
+    assert_eq!(refinement.pass_limit, 4);
+    assert_eq!(refinement.passes.len(), 2);
+    for (pass, update) in refinement.passes.iter().zip(expected.gradient_updates()) {
+        assert_eq!(pass.score_before, update.score_before);
+        assert_eq!(pass.steps, update.steps);
+        assert_eq!(pass.trial_score, update.trial_score);
+    }
+    assert_eq!(session.problem(), &problem);
+    assert_eq!(session.initial(), before.initial());
+    assert_eq!(session.current(), control.best());
+    assert_eq!(session.best(), control.best());
+    assert_eq!(session.completed(), 0);
+    assert!(session.history().is_empty());
+    assert_eq!(session.diagnostics().attempts, 0);
+    assert_eq!(session.diagnostics().improvement_anchor, improved);
+    assert_eq!(session.adaptation(), &before.adaptation);
+    assert_eq!(session.checkpoint().rng, before.rng);
+    let [frame] = session.trajectory() else {
+        panic!("expected just the refined starting frame");
+    };
+    assert_eq!((frame.step, frame.score), (0, improved));
+    assert_eq!(frame.structures, session.best().structures);
+
+    let saved = serde_json::to_vec(&session.checkpoint())?;
+    let mut cold = calculator(vec![problem.structures[0].configuration.clone()], 3., 2)?;
+    let mut resumed = RmcSession::resume(serde_json::from_slice(&saved)?, &mut cold)?;
+    assert_eq!(resumed.gradient_report(), Some(&report));
+    assert!(resumed
+        .initialize_refined_gradient(&short_gradient(), &mut cold, 1, None, 1)
+        .is_err());
+    assert_eq!(serde_json::to_vec(&resumed.checkpoint())?, saved);
+    session.run(&mut calc)?;
+    resumed.run(&mut cold)?;
+    assert_eq!(resumed.completed(), settings.moves.steps);
+    assert_eq!(
+        serde_json::to_vec(&session.checkpoint())?,
+        serde_json::to_vec(&resumed.checkpoint())?
+    );
+
+    // Check the recorded links as well as the final score against step zero.
+    let passes = &refinement.passes;
+    for (path, value) in [
+        ("/pass_limit", serde_json::json!(1)),
+        ("/passes/0/steps", serde_json::json!(65)),
+        (
+            "/passes/0/score_before",
+            serde_json::json!(report.score_before),
+        ),
+        ("/passes/1/score_before", serde_json::json!(start)),
+        ("/passes/1/trial_score", serde_json::json!(improved - 1.)),
+        // Removing or repeating the stall preserves the score but violates the stop rule.
+        ("/passes", serde_json::json!(&passes[..1])),
+        (
+            "/passes",
+            serde_json::json!([passes[0], passes[1], passes[1]]),
+        ),
+    ] {
+        let mut data: serde_json::Value = serde_json::from_slice(&saved)?;
+        *data["gradient"]["refinement"].pointer_mut(path).unwrap() = value;
+        let bad: RmcCheckpoint = serde_json::from_value(data)?;
+        assert!(bad.validate_gradient_report().is_err(), "{path}");
+    }
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_keeps_ensemble_statistics_before_refinement() -> Result<(), RmcError> {
+    let (problem, settings, mut calc) = dimer()?;
+    let mut quick = RmcSession::new(&problem, &settings, &mut calc)?;
+    let mut refined = RmcSession::new(&problem, &settings, &mut calc)?;
+    let gradient = GradientSettings {
+        jitter: 0.015,
+        ..Default::default()
+    };
+    let shell = Some([2.1, 3.1]);
+    let original = quick.initialize_gradient_ensemble(&gradient, &mut calc, 8, shell)?;
+    assert!(original.ensemble.as_ref().unwrap().statistics.accepted > 1);
+    assert!(original.refinement.is_none());
+    let mut report = refined.initialize_refined_gradient(&gradient, &mut calc, 8, shell, 2)?;
+    assert_eq!(report.best_score(), refined.best().evaluation.score);
+    let passes = report.refinement.take().unwrap().passes;
+    assert_eq!(passes[0].score_before, quick.best().evaluation.score);
+    assert_eq!(report, original);
+    refined.checkpoint().validate_gradient_report()?;
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_validates_and_retains_an_explicit_single_start_shell() -> Result<(), RmcError> {
+    let (problem, settings, mut calc) = dimer()?;
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    assert!(matches!(
+        session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, Some([3., 2.]), 1),
+        Err(RmcError::Invalid(_))
+    ));
+    assert_eq!(calc.stats().gradient_starts, 0);
+    let shell = Some([2., 3.]);
+    let report = session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, shell, 1)?;
+    let measurements = &report.ensemble.as_ref().unwrap().statistics;
+    assert_eq!(measurements.shell, shell);
+    assert_eq!(measurements.attempted, 1);
+    assert_eq!(measurements.fits.len(), 1);
+    assert_eq!(Some(measurements.fits[0].score), report.trial_score);
+    session.checkpoint().validate_gradient_report()
+}
+
+#[test]
+fn refined_gradient_accepts_negative_scores_and_stops_at_one_pass() -> Result<(), RmcError> {
+    let (problem, settings, mut calc) = attractive_dimer()?;
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let report = session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, None, 1)?;
+    let refinement = report.refinement.as_ref().unwrap();
+    assert_eq!(refinement.passes.len(), 1);
+    let pass = &refinement.passes[0];
+    assert!(pass.score_before < 0.);
+    assert!(pass.trial_score.unwrap() < pass.score_before);
+    assert_eq!(pass.trial_score, Some(report.best_score()));
+    let resumed = RmcSession::resume(session.checkpoint(), &mut calc)?;
+    assert_eq!(resumed.best().evaluation.score, report.best_score());
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_honors_the_target_before_and_after_the_start() -> Result<(), RmcError> {
+    let (problem, mut settings, mut calc) = dimer()?;
+    let gradient = short_gradient();
+    let mut quick = RmcSession::new(&problem, &settings, &mut calc)?;
+    let start = quick.initialize_gradient(&gradient, &mut calc)?;
+    let trial = start.trial_score.unwrap();
+    for (target, outcome, passes) in [
+        (start.score_before, GradientOutcome::AlreadyFit, 0),
+        (trial, GradientOutcome::Accepted, 0),
+        (trial / 2., GradientOutcome::Accepted, 1),
+    ] {
+        settings.stopping.target_score = Some(target);
+        let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+        let report = session.initialize_refined_gradient(&gradient, &mut calc, 1, None, 4)?;
+        assert_eq!(report.outcome, outcome);
+        assert_eq!(report.refinement.as_ref().unwrap().passes.len(), passes);
+        assert!(report.best_score() <= target);
+        assert_eq!(session.stop_reason(), Some(StopReason::TargetScore));
+        session.checkpoint().validate_gradient_report()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_never_commits_a_constraint_violation() -> Result<(), RmcError> {
+    let (problem, mut settings, mut calc) = dimer()?;
+    // The short initial trial can move by at most 0.004 Å. A subsequent
+    // unconstrained pass would approach the synthetic target of 2.524 Å.
+    for (maximum, accepted) in [(2.5, false), (2.51, true)] {
+        settings.constraints.bonds = vec![BondRestraint {
+            structure: 0,
+            atoms: [0, 1],
+            bounds: Some([2.49, maximum]),
+            target: 2.5,
+            strength: 0.,
+        }];
+        let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+        let requests = calc.stats().requests;
+        let report =
+            session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, None, 4)?;
+        let passes = &report.refinement.as_ref().unwrap().passes;
+        if accepted {
+            assert_eq!(report.outcome, GradientOutcome::Accepted);
+            assert_eq!(passes.len(), 1);
+            assert_eq!(passes[0].trial_score, None);
+            assert_eq!(report.trial_score, Some(report.best_score()));
+        } else {
+            assert_eq!(report.outcome, GradientOutcome::ConstraintRejected);
+            assert!(passes.is_empty());
+            assert_eq!(session.current(), session.initial());
+        }
+        assert_eq!(calc.stats().requests - requests, u64::from(accepted));
+        assert_eq!(session.best().evaluation.score, report.best_score());
+        session.checkpoint().validate_gradient_report()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_rejects_a_better_spectrum_with_a_worse_full_score() -> Result<(), RmcError> {
+    let (problem, mut settings, mut calc) = dimer()?;
+    let gradient = short_gradient();
+    let mut quick = RmcSession::new(&problem, &settings, &mut calc)?;
+    quick.initialize_gradient(&gradient, &mut calc)?;
+    // Restrain the distance reached by the first checked start. The radial
+    // search still aims for 2.524 Å, but the full objective penalizes it.
+    let atoms = &quick.best().structures[0].configuration.atoms;
+    settings.constraints.bonds.push(BondRestraint {
+        structure: 0,
+        atoms: [0, 1],
+        bounds: None,
+        target: distance(atoms[0].position, atoms[1].position),
+        strength: 1e6,
+    });
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let report = session.initialize_refined_gradient(&gradient, &mut calc, 1, None, 4)?;
+    let passes = &report.refinement.as_ref().unwrap().passes;
+    assert_eq!(passes.len(), 1);
+    assert!(passes[0].trial_score.unwrap() > passes[0].score_before);
+    assert_eq!(report.trial_score, Some(report.best_score()));
+    assert_eq!(session.current().structures, quick.best().structures);
+    assert_eq!(session.best().evaluation.score, report.best_score());
+    session.checkpoint().validate_gradient_report()?;
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_rolls_back_invalid_requests_and_cancellation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let original = serde_json::to_vec(&session.checkpoint())?;
+    for (count, limit) in [(1, 0), (0, 1), (2, 1)] {
+        // Multiple starts require positive jitter.
+        assert!(matches!(
+            session.initialize_refined_gradient(&short_gradient(), &mut calc, count, None, limit),
+            Err(RmcError::Invalid(_))
+        ));
+        assert_eq!(serde_json::to_vec(&session.checkpoint())?, original);
+    }
+    calc.cancellation_token().cancel();
+    assert!(matches!(
+        session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, None, 2),
+        Err(RmcError::Calculator(_))
+    ));
+    assert_eq!(serde_json::to_vec(&session.checkpoint())?, original);
+    Ok(())
+}
+
+#[test]
+fn refined_gradient_cancels_after_an_improving_pass_without_committing(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (problem, settings, mut calc) = dimer()?;
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let before = serde_json::to_vec(&session.checkpoint())?;
+    // The first correction on this dimer improves the score. Interrupt at
+    // the boundary before the next one, independent of thread scheduling.
+    calc.cancel_after_gradient_pass = true;
+    assert!(matches!(
+        session.initialize_refined_gradient(&short_gradient(), &mut calc, 1, None, 4),
+        Err(RmcError::Calculator(_))
+    ));
+    assert_eq!(calc.stats().gradient_starts, 1);
+    assert_eq!(calc.stats().gradient_passes, 1);
+    assert_eq!(serde_json::to_vec(&session.checkpoint())?, before);
+    Ok(())
 }
 
 #[test]
@@ -860,6 +1141,59 @@ fn skew_cell() -> (Configuration, SessionSettings) {
         ..Default::default()
     };
     (reference, settings)
+}
+
+#[test]
+fn refined_gradient_refreshes_the_full_residual_at_the_displaced_structure() -> Result<(), RmcError>
+{
+    let (reference, settings) = skew_cell();
+    let mut calc = calculator(vec![reference.clone()], 3.8, 3)?;
+    let mut target = reference.clone();
+    target.atoms[0].position[2] += 0.024;
+    let data = observation(&mut calc, &target, "Cu K", 2.)?;
+    let mut problem = EnsembleProblem::single(reference, data.into());
+    let mut session = RmcSession::new(&problem, &settings, &mut calc)?;
+    let gradient = short_gradient();
+    let search = session
+        .prepare_gradient(&gradient, &mut calc)?
+        .search
+        .unwrap();
+    let report = session.initialize_refined_gradient(&gradient, &mut calc, 1, None, 4)?;
+    assert_eq!(report.outcome, GradientOutcome::Accepted);
+    let first = &report.refinement.as_ref().unwrap().passes[0];
+    assert!(first
+        .trial_score
+        .is_some_and(|score| score < first.score_before));
+    problem.structures.clone_from(&session.best().structures);
+    let checked = evaluate_ensemble(&problem, &settings, &mut calc.exact_reference()?)?;
+    assert_eq!(session.best(), &checked);
+    assert!(checked.paths[0].paths.iter().any(|p| p.legs == 3));
+
+    // Supply the exact spectrum of a different, intermediate geometry as
+    // the measurement. The residual there vanishes, even though the tables
+    // were prepared for the original target and three-leg paths have moved.
+    let mut displaced = session.problem().clone();
+    displaced.structures[0].configuration.atoms[0].position[2] += 0.008;
+    let elite = evaluate_ensemble(&displaced, &settings, &mut calc.exact_reference()?)?;
+    let control = calc.gradient_control(session.problem());
+    let propose = |input| {
+        search.correction(
+            input,
+            &settings,
+            &session.prepared,
+            &elite,
+            gradient.step_size,
+            &control,
+        )
+    };
+    assert!(propose(session.problem())?.1.is_some());
+    let mut matched = session.problem().clone();
+    matched.datasets[0]
+        .exafs
+        .chi
+        .clone_from(&elite.evaluation.datasets[0].chi);
+    assert!(propose(&matched)?.1.is_none());
+    Ok(())
 }
 
 #[test]

@@ -94,6 +94,7 @@ impl RmcSession {
             proxy_loss: None,
             trial_score: None,
             ensemble: None,
+            refinement: None,
         };
         let goal = cp.settings.stopping.target_score;
         let skip = goal.is_some_and(|t| report.score_before <= t)
@@ -307,29 +308,27 @@ impl PreparedGradient<'_> {
                 }
             }
         }
+        self.calculator.finished_gradient_start();
         Ok(result)
     }
 }
 
 impl RadialSearch {
-    // Recalculate the omitted-path offset at the current elite. Returning
-    // coordinates here lets the ordinary generation batch check the full score.
-    pub(in crate::xafs::rmc) fn elite_child(
+    // Recalculate the omitted-path offset at the current best structure.
+    // Returning coordinates lets evolution batch the full score with its
+    // other children. Standalone gradient refinement scores one at a time.
+    pub(in crate::xafs::rmc) fn correction(
         &self,
-        cp: &EvolutionCheckpoint,
+        problem: &EnsembleProblem,
+        session: &SessionSettings,
         prepared: &PreparedEnsemble,
-        calculator: &PreparedRefeffCalculator,
-        settings: &GradientSettings,
+        elite: &EnsembleState,
+        step_size: f64,
+        control: &execution::Control,
     ) -> Result<(usize, Option<Vec<WeightedStructure>>), RmcError> {
         use ::refeff::exafs_gradient::GradientError;
-        let problem = cp.problem();
-        let control = execution::Control {
-            cancellation: calculator.cancellation_token(),
-            deadline: Some(calculator.gradient_deadline(problem)),
-        };
         let interrupted = |e: ::refeff::Interrupted| RmcError::Calculator(e.to_string());
         control.check().map_err(interrupted)?;
-        let elite = cp.best().expect("validated population");
         let start: Vec<_> = elite.structures[0]
             .configuration
             .atoms
@@ -358,8 +357,8 @@ impl RadialSearch {
                 self.bound,
                 &target,
                 &GradientOptions {
-                    max_steps: settings.max_steps,
-                    step_size: settings.step_size,
+                    max_steps: CORRECTION_TRIALS,
+                    step_size,
                     target_loss: None,
                 },
             )?;
@@ -384,7 +383,6 @@ impl RadialSearch {
         {
             atom.position = position;
         }
-        let session = cp.session_settings();
         let valid =
             session
                 .constraints
