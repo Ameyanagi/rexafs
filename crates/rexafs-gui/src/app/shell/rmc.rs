@@ -10,7 +10,7 @@ use super::{
 };
 use crate::plot_ranges::plot_builder;
 use crate::{
-    accessibility::Control,
+    accessibility::{Control, readout},
     app::StudioApp,
     rmc_fitting::{self as engine, Event, FitMode, Progress, Request, Source},
     text::{noun_for, plural},
@@ -27,6 +27,9 @@ use rexafs::{
 use ruviz::prelude::Plot;
 use ruviz_gpui::RuvizPlot;
 use std::{path::PathBuf, sync::Arc, time::Duration};
+
+const CACHE_MEMORY_FIELD: usize = 28;
+const CACHE_MEMORY_TIP: &str = "Leave blank for Auto, or enter a limit in MiB for the scattering cache. Auto adapts to available memory. The app also needs memory for other data. Changes apply when starting a run or resuming a saved run. A paused worker keeps its current setting.";
 
 #[derive(Debug, Default, PartialEq, Eq)]
 enum RunPhase {
@@ -59,6 +62,17 @@ impl RunPhase {
     }
 }
 
+struct ResumeLimits {
+    total: usize,
+    cache_mib: Option<usize>,
+}
+
+enum ResumeIssue {
+    // The number field already explains malformed input and offers to restore it.
+    InvalidNumber,
+    Limit(String),
+}
+
 #[derive(Default)]
 pub(crate) struct RmcState {
     pub project: engine::Project,
@@ -89,6 +103,7 @@ pub(crate) struct RmcState {
     structural_view: usize,
     structural_settings: bool,
     plot_tab: usize,
+    details_scroll: gpui::ScrollHandle,
     fit_plot_view: usize,
     hide_initial_curve: bool,
     full_history: bool,
@@ -100,6 +115,28 @@ pub(crate) struct RmcState {
     path_page: Option<FitStep>,
 }
 impl RmcState {
+    // Validate the visible controls for both the button state and submission.
+    // Keep errors attached to these values so a correction clears them immediately.
+    fn resume_limits(&self, p: &Progress, cx: &gpui::App) -> Result<ResumeLimits, ResumeIssue> {
+        let cache_mib = self.fields[CACHE_MEMORY_FIELD]
+            .read(cx)
+            .pending_value(cx)
+            .map_err(|_| ResumeIssue::InvalidNumber)?
+            .map(|v| v as usize);
+        engine::memory::validate_manual(cache_mib).map_err(ResumeIssue::Limit)?;
+        let additional = match &self.continuation {
+            Some(field) if p.completed >= p.limit => field
+                .read(cx)
+                .pending_value(cx)
+                .map_err(|_| ResumeIssue::InvalidNumber)?
+                .unwrap_or(0.) as usize,
+            _ => 0,
+        };
+        let total = engine::continuation_limit(p.completed, p.limit, additional)
+            .map_err(ResumeIssue::Limit)?;
+        Ok(ResumeLimits { total, cache_mib })
+    }
+
     /// True while a worker can still change or hold this state.
     pub(crate) fn is_active(&self) -> bool {
         self.loading || self.control.is_some() || self.diagnostic.is_some() || self.builder_busy
@@ -139,6 +176,7 @@ impl RmcState {
     fn reset_results(&mut self) {
         self.search_start = None;
         self.plot_tab = 0;
+        self.details_scroll = gpui::ScrollHandle::new();
         self.fit_plot_view = 0;
         self.show_initial = false;
         self.hide_initial_curve = false;
@@ -371,14 +409,22 @@ impl StudioApp {
             .py_2()
             .bg(t.raised)
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(200.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(title)
-                    .when(!detail.is_empty(), |d| d.child(hint(&t, detail))),
+                Control::new(
+                    div().id("rmc-progress"),
+                    if detail.is_empty() {
+                        title.clone()
+                    } else {
+                        format!("{title} · {detail}")
+                    },
+                    accesskit::Role::Label,
+                )
+                .flex_1()
+                .min_w(px(200.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(title)
+                .when(!detail.is_empty(), |d| d.child(hint(&t, detail))),
             );
         if paused {
             let busy = self.rmc.diagnostic.is_some();
@@ -445,17 +491,22 @@ impl StudioApp {
         );
         if let Some(calc) = calculation {
             if calc.budget.automatic && calc.budget.memory.is_none() {
-                bar = bar.child(div().w_full().text_size(px(11.5)).text_color(t.warn).child(
-                    "Available memory could not be read. Auto is using the 256 MiB fallback.",
-                ));
+                bar = bar.child(
+                    readout(
+                        "rmc-memory-fallback",
+                        "Available memory could not be read. Auto is using the 256 MiB fallback.",
+                    )
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(t.warn),
+                );
             }
             if let Some(warning) = calc.cache_warning {
                 bar = bar.child(
-                    div()
+                    readout("rmc-live-cache-warning", warning)
                         .w_full()
                         .text_size(px(11.5))
-                        .text_color(t.warn)
-                        .child(warning),
+                        .text_color(t.warn),
                 );
             }
         }
@@ -512,7 +563,7 @@ impl StudioApp {
     fn begin_rmc(
         &mut self,
         prepare_only: bool,
-        resume: Option<(Box<engine::SavedRun>, usize)>,
+        resume: Option<(Box<engine::SavedRun>, ResumeLimits)>,
         cx: &mut Context<Self>,
     ) {
         if self.rmc.loading {
@@ -549,21 +600,12 @@ impl StudioApp {
             }
         }
         let request = match &resume {
-            Some((saved, total)) => (|| {
+            Some((saved, limits)) => {
                 let mut request = saved.request.clone();
-                request.set_limit(*total);
-                request.cache_mib = if let Some(field) = self.rmc.fields.get(28) {
-                    field
-                        .read(cx)
-                        .pending_value(cx)
-                        .map_err(|_| "Cache memory: enter a valid number or Auto.")?
-                        .map(|v| v as usize)
-                } else {
-                    self.rmc.project.draft.cache_mib
-                };
-                engine::memory::validate_manual(request.cache_mib)?;
+                request.set_limit(limits.total);
+                request.cache_mib = limits.cache_mib;
                 Ok(request)
-            })(),
+            }
             None => self.new_rmc_request(),
         };
         let request = match request {
@@ -751,53 +793,27 @@ impl StudioApp {
         let Some(p) = self.rmc.live.as_ref() else {
             return;
         };
-        let evolutionary = self
-            .rmc
-            .request
-            .as_ref()
-            .is_some_and(|r| r.evolution.is_some());
-        let unit = if evolutionary {
-            "generations"
-        } else {
-            "attempts"
-        };
-        let additional = self.rmc.continuation.as_ref().map_or(
-            Ok(Some(if evolutionary { 50. } else { 10_000. })),
-            |field| field.read(cx).pending_value(cx),
-        );
-        let total = if p.completed < p.limit {
-            Ok(p.limit)
-        } else {
-            additional
-                .map_err(|_| format!("Enter a valid number of additional {unit}."))
-                .and_then(|v| v.ok_or_else(|| format!("Enter the number of additional {unit}.")))
-                .and_then(|v| engine::continuation_limit(p.completed, p.limit, v as usize))
-        };
-        let total = match total {
-            Ok(total) => total,
-            Err(e) => {
-                self.rmc.error = Some(e);
-                cx.notify();
-                return;
-            }
-        };
         self.rmc.error = None;
         if let Some(c) = &self.rmc.control {
             self.rmc.project.refinement = None;
             self.rmc.refinement_plots.clear();
             self.rmc.search_start = Some((p.completed, p.elapsed_seconds));
-            c.resume(total);
+            c.resume(p.limit);
             self.rmc.phase = RunPhase::Running;
             self.status = "RMC optimization running".into();
             cx.notify();
             return;
         }
+        let Ok(limits) = self.rmc.resume_limits(p, cx) else {
+            cx.notify();
+            return;
+        };
         let Some(saved) = self.rmc.project.saved.clone() else {
             self.rmc.error = Some("Load a saved RMC checkpoint first.".into());
             cx.notify();
             return;
         };
-        self.begin_rmc(false, Some((saved, total)), cx);
+        self.begin_rmc(false, Some((saved, limits)), cx);
     }
     fn rmc_checkpoint_dialog(&mut self, cx: &mut Context<Self>) {
         let project = self.project_generation;
@@ -1129,8 +1145,8 @@ impl StudioApp {
                     .items_center()
                     .gap_2()
                     .bg(t.raised)
-                    .child(div().flex_1().min_w_0().whitespace_normal().text_color(t.warn)
-                        .child(error.replace("explicitly increase AccelerationSettings.max_total_paths", "increase Catalogue path limit in Fit settings and start a new run. Cache memory is a separate limit")))
+                    .child(readout("rmc-error", error.replace("explicitly increase AccelerationSettings.max_total_paths", "increase Catalogue path limit in Fit settings and start a new run. Cache memory is a separate limit"))
+                        .flex_1().min_w_0().whitespace_normal().text_color(t.warn))
                     .when(error.contains("max_total_paths"), |bar| bar.child(
                         button(&t, "rmc-path-settings", "Path limit…", false).flex_shrink_0()
                             .on_click(cx.listener(|app, _, _, cx| {
@@ -1185,20 +1201,22 @@ impl StudioApp {
             );
         }
         if step != FitStep::Results && self.rmc.control.is_some() {
-            out = out.child(div().px_3().py_2().text_color(t.warn).child(
+            out = out.child(readout(
+                "rmc-draft-notice",
                 "Changes here apply to the next run. Return to Results to review the active fit.",
-            ));
+            ).px_3().py_2().text_color(t.warn));
         }
         if self.rmc.request.is_some() && !self.load_running {
             if self.spectrum.is_none() {
-                out = out.child(div().px_3().py_2().child(hint(
-                    &t,
+                out = out.child(readout(
+                    "rmc-saved-input",
                     "Using the spectrum saved in this checkpoint. You can resume without importing it.",
-                )));
+                ).px_3().py_2().text_size(px(11.5)).text_color(t.text_muted));
             } else if self.rmc_source_stale() {
-                out = out.child(div().px_3().py_2().text_color(t.warn).child(
+                out = out.child(readout(
+                    "rmc-saved-input",
                     "The active spectrum or processing differs from this run. Resume keeps the saved inputs.",
-                ));
+                ).px_3().py_2().text_color(t.warn));
             }
         }
         if step == FitStep::Structure {
@@ -1360,9 +1378,8 @@ impl StudioApp {
                         format!("{} available · absorbers are distributed first", plural(engine::available_workers(), "CPU")),
                         self.rmc.fields[27].clone(),
                     ))
-                    .child(with_tip(&t, "rmc-cache-memory",
-                        "Auto adapts the scattering-cache limit to available physical memory while leaving headroom. This is a payload limit, not total app memory. A fixed MiB limit applies to new runs and cold resumes; live resumes keep the current policy.",
-                        self.rmc.fields[28].clone()))
+                    .child(with_tip(&t, "rmc-cache-memory", CACHE_MEMORY_TIP,
+                        self.rmc.fields[CACHE_MEMORY_FIELD].clone()))
                     .child(with_tip(&t, "rmc-catalogue-limit",
                         "Auto resolves a total path-count guard from available memory when starting a new run. This is separate from the scattering cache. An explicit count overrides Auto; saved runs retain their captured limit. Increasing capacity does not omit or sample any paths.",
                         self.rmc.fields[38].clone()))
@@ -1703,7 +1720,7 @@ impl StudioApp {
                 draft.workers = value.map(|v| v as usize);
                 continue;
             }
-            if index == 28 {
+            if index == CACHE_MEMORY_FIELD {
                 draft.cache_mib = value.map(|v| v as usize);
                 continue;
             }
@@ -1824,7 +1841,7 @@ impl StudioApp {
             ),
         ];
         for (index, (label, value)) in specs.into_iter().enumerate() {
-            let kind = if matches!(index, 27 | 28 | 31..=38) {
+            let kind = if matches!(index, 27 | CACHE_MEMORY_FIELD | 31..=38) {
                 FieldKind::Integer { min: Some(1) }
             } else if matches!(index, 0..=2 | 5 | 8 | 11 | 18 | 26) {
                 FieldKind::Integer { min: Some(0) }
@@ -1838,7 +1855,7 @@ impl StudioApp {
                 12 => 0.01,
                 19..=21 | 24..=25 => 0.5,
                 26 => 50.,
-                28 => 64.,
+                CACHE_MEMORY_FIELD => 64.,
                 38 => 1_000_000.,
                 22..=23 => 0.05,
                 3 | 4 | 6 | 7 | 13..=17 => 0.1,
@@ -1847,14 +1864,14 @@ impl StudioApp {
             let field = cx.new(|cx| {
                 let placeholder = if index == 27 {
                     format!("auto ({})", engine::available_workers())
-                } else if matches!(index, 28 | 38) {
+                } else if matches!(index, CACHE_MEMORY_FIELD | 38) {
                     "auto (available memory)".into()
                 } else {
                     "required".into()
                 };
                 let value = if index == 27 {
                     d.workers.map(|v| v as f64)
-                } else if index == 28 {
+                } else if index == CACHE_MEMORY_FIELD {
                     d.cache_mib.map(|v| v as f64)
                 } else if index == 38 {
                     d.max_total_paths.map(|v| v as f64)
@@ -1878,7 +1895,7 @@ impl StudioApp {
                         cx.notify();
                         return;
                     }
-                    if index == 28 {
+                    if index == CACHE_MEMORY_FIELD {
                         app.rmc.project.draft.cache_mib = value.map(|v| v as usize);
                         cx.notify();
                         return;
@@ -1909,7 +1926,8 @@ impl StudioApp {
                     app.rmc.scene_key = None;
                     cx.notify();
                 } else if index <= 2 && matches!(event, FieldEvent::Invalid(_)) {
-                    // NumericField restored its previous value after rejection.
+                    // The rejected text stays visible. Invalidate any pending
+                    // preview until the repeat count is corrected or restored.
                     app.build_rmc_supercell(cx);
                 }
             })
@@ -2025,6 +2043,11 @@ impl StudioApp {
     }
     fn rmc_results(&mut self, cx: &mut Context<Self>) -> gpui::Div {
         let t = self.theme;
+        let can_resume = self.rmc.control.is_none() && self.rmc.project.saved.is_some();
+        if can_resume {
+            // A checkpoint can open directly in Results without a structure or Fit settings.
+            self.ensure_rmc_fields(cx);
+        }
         let mut out = div().flex_1().min_h_0().min_w_0().flex().flex_col();
         let Some(p) = &self.rmc.live else {
             let (heading, text) = match self.rmc.phase {
@@ -2050,8 +2073,12 @@ impl StudioApp {
                 .items_center()
                 .gap_3()
                 .p_4()
-                .child(div().text_size(px(18.)).child(heading))
-                .child(hint(&t, text))
+                .child(readout("rmc-preparation-title", heading).text_size(px(18.)))
+                .child(
+                    readout("rmc-preparation-help", text)
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted),
+                )
                 .when_some(self.rmc.request.as_ref(), |d, request| {
                     d.child(hint(
                         &t,
@@ -2158,22 +2185,22 @@ impl StudioApp {
                     .energy_refinement
                     .as_ref()
                     .is_some_and(|policy| policy.bounds.contains(&shift));
+                let calibration = format!(
+                    "{} ΔE₀ {shift:+.2} eV · S₀² {:.3} fixed{}",
+                    if initial_only { "Initial" } else { "Best" },
+                    request.problem.datasets[0].exafs.s02,
+                    if bounded {
+                        " · energy bound reached"
+                    } else {
+                        ""
+                    }
+                );
                 out = out.child(
-                    div()
+                    readout("rmc-calibration-result", calibration)
                         .px_3()
                         .py_1()
                         .text_size(px(12.))
-                        .text_color(if bounded { t.warn } else { t.text_muted })
-                        .child(format!(
-                            "{} ΔE₀ {shift:+.2} eV · S₀² {:.3} fixed{}",
-                            if initial_only { "Initial" } else { "Best" },
-                            request.problem.datasets[0].exafs.s02,
-                            if bounded {
-                                " · energy bound reached"
-                            } else {
-                                ""
-                            }
-                        )),
+                        .text_color(if bounded { t.warn } else { t.text_muted }),
                 );
             }
         }
@@ -2194,7 +2221,7 @@ impl StudioApp {
         } else {
             "—".into()
         };
-        if self.rmc.control.is_none() && self.rmc.project.saved.is_some() {
+        if can_resume {
             let complete = p.completed >= p.limit;
             let mut resume = div()
                 .flex()
@@ -2204,14 +2231,21 @@ impl StudioApp {
                 .px_3()
                 .py_2()
                 .bg(t.raised)
-                .child(div().flex_1().child(format!(
-                    "{} · {} completed {unit}",
-                    self.rmc.phase.label(),
-                    count(p.completed)
-                )));
+                .child(
+                    readout(
+                        "rmc-saved-state",
+                        format!(
+                            "{} · {} completed {unit}",
+                            self.rmc.phase.label(),
+                            count(p.completed)
+                        ),
+                    )
+                    .flex_1()
+                    .min_w(px(155.)),
+                );
             if complete {
                 let field = self.rmc.continuation.get_or_insert_with(|| {
-                    cx.new(|cx| {
+                    let field = cx.new(|cx| {
                         NumericField::new(
                             if evolutionary {
                                 "Additional generations"
@@ -2225,10 +2259,23 @@ impl StudioApp {
                             cx,
                         )
                         .with_step(1_000.)
-                    })
+                    });
+                    cx.subscribe(&field, |_, _, _: &FieldPreview, cx| cx.notify())
+                        .detach();
+                    cx.subscribe(&field, |_, _, _: &FieldEvent, cx| cx.notify())
+                        .detach();
+                    field
                 });
                 resume = resume.child(div().w(px(320.)).flex_none().child(field.clone()));
             }
+            resume = resume.child(div().w(px(300.)).flex_none().child(with_tip(
+                &t,
+                "rmc-resume-cache",
+                CACHE_MEMORY_TIP,
+                self.rmc.fields[CACHE_MEMORY_FIELD].clone(),
+            )));
+            let limits = self.rmc.resume_limits(p, cx);
+            let disabled = self.rmc.loading || self.rmc.diagnostic.is_some() || limits.is_err();
             resume = resume.child(
                 button(
                     &t,
@@ -2242,12 +2289,17 @@ impl StudioApp {
                     },
                     true,
                 )
-                .disabled(self.rmc.loading || self.rmc.diagnostic.is_some())
-                .when(self.rmc.loading || self.rmc.diagnostic.is_some(), |d| {
-                    d.opacity(0.45).cursor_default()
-                })
+                .disabled(disabled)
+                .when(disabled, |d| d.opacity(0.45).cursor_default())
                 .on_click(cx.listener(|app, _, _, cx| app.resume_rmc(cx))),
             );
+            if let Err(ResumeIssue::Limit(message)) = limits {
+                resume = resume.child(
+                    readout("rmc-resume-limit", message)
+                        .w_full()
+                        .text_color(t.warn),
+                );
+            }
             out = out.child(resume);
         }
         let trend = if evolutionary {
@@ -2323,19 +2375,31 @@ impl StudioApp {
         if let Some(request) = &self.rmc.request {
             let data = &request.problem.datasets[0];
             if let rexafs::rmc::Objective::R(transform) = &data.objective {
-                out = out.child(div().px_3().pb_2().text_size(px(11.5)).text_color(t.text_muted).child(format!(
+                let ranges = format!(
                     "{} · R {:.2}–{:.2} Å · k {:.2}–{:.2} Å⁻¹ · k weight {} · fitting real + imaginary",
-                    request.source.label, transform.rmin, transform.rmax, transform.kmin, transform.kmax, data.exafs.kweight)));
+                    request.source.label,
+                    transform.rmin,
+                    transform.rmax,
+                    transform.kmin,
+                    transform.kmax,
+                    data.exafs.kweight
+                );
+                out = out.child(
+                    readout("rmc-fit-ranges", ranges)
+                        .px_3()
+                        .pb_2()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted),
+                );
                 if let Some(warning) =
                     engine::path_coverage_warning(transform.rmax, request.calculator.path_radius)
                 {
                     out = out.child(
-                        div()
+                        readout("rmc-path-coverage-warning", warning)
                             .px_3()
                             .pb_2()
                             .text_size(px(11.5))
-                            .text_color(t.warn)
-                            .child(warning),
+                            .text_color(t.warn),
                     );
                 }
             }
@@ -2444,9 +2508,17 @@ impl StudioApp {
                 "Awaiting moves".into()
             };
             let about_open = self.ui.sections.contains("About these numbers");
-            let section = |label: &'static str| div().mt_2().child(section_label(&t, label));
-            let mut details = div()
-                .id("rmc-run-details")
+            let section = |label: &'static str| {
+                Control::new(div().id(label), label, accesskit::Role::Heading)
+                    .mt_2()
+                    .child(section_label(&t, label))
+            };
+            let scroll = crate::accessibility::scroll(
+                div().id("rmc-run-details"),
+                "RMC run details",
+                &self.rmc.details_scroll,
+            );
+            let mut details = scroll
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -2454,7 +2526,7 @@ impl StudioApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(section_label(&t, "Optimization"))
+                .child(section("Optimization").mt(px(0.)))
                 .child(detail_row(
                     &t,
                     if evolutionary {
@@ -2471,7 +2543,7 @@ impl StudioApp {
                     } else {
                         "Accepted"
                     },
-                    format!("{acceptance:.1}% of {attempts} attempts"),
+                    format!("{acceptance:.1}% of {} attempts", count(attempts)),
                 ))
                 .child(detail_row(
                     &t,
@@ -2480,12 +2552,16 @@ impl StudioApp {
                 ))
                 .child(detail_row(
                     &t,
-                    "Active time",
+                    "Total active time",
                     format!("{:.1} s", p.elapsed_seconds),
                 ))
                 .child(detail_row(
                     &t,
-                    "Setup this session",
+                    if can_resume {
+                        "Last setup time"
+                    } else {
+                        "Setup this session"
+                    },
                     format!("{:.1} s", p.setup_seconds),
                 ))
                 .child(detail_row(
@@ -2497,12 +2573,78 @@ impl StudioApp {
                     },
                     sec,
                 ))
-                .child(section("Exact scattering cache"))
+                .child(section(if can_resume {
+                    "Exact scattering cache · last session"
+                } else {
+                    "Exact scattering cache"
+                }))
                 .when_some(p.cache.warning(), |details, warning| {
-                    details.child(div().text_color(t.warn).child(warning))
+                    details.child(readout("rmc-cache-advice", warning).text_color(t.warn))
                 })
+                .child(detail_row(
+                    &t,
+                    "Cache used",
+                    format!(
+                        "{:.1} MiB of {} MiB",
+                        p.cache.bytes as f64 / engine::memory::MIB as f64,
+                        count(p.cache.limit_bytes / engine::memory::MIB),
+                    ),
+                ))
+                .child(detail_row(
+                    &t,
+                    "One snapshot per absorber",
+                    format!("{} MiB estimated", count(p.cache.minimum_mib())),
+                ))
+                .child(detail_row(&t, "Active path reuse", reuse))
+                .child(detail_row(
+                    &t,
+                    "Reused active paths",
+                    count(p.cache.reused_active as usize),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Exact path calculations",
+                    count(p.cache.exact as usize),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Retained snapshots",
+                    format!(
+                        "{} · {} prepared contexts",
+                        p.cache.snapshots, p.cache.contexts
+                    ),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Site lookups",
+                    format!(
+                        "{} hits · {} cold misses · {} repeat misses",
+                        count(p.cache.snapshot_hits as usize),
+                        count(p.cache.cold_misses as usize),
+                        count(p.cache.repeat_misses as usize)
+                    ),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Cache pressure",
+                    format!(
+                        "{} evictions · {} oversized results",
+                        count(p.cache.evictions as usize),
+                        count(p.cache.oversized as usize)
+                    ),
+                ))
+                .child(detail_row(
+                    &t,
+                    "Electronic setups",
+                    format!(
+                        "{} calculated · {} shared",
+                        count(p.cache.electronic_preparations),
+                        count(p.cache.shared_electronic_contexts)
+                    ),
+                ))
                 .when_some(self.rmc.request.as_ref(), |details, request| {
                     details
+                        .child(section("Calculator settings"))
                         .child(detail_row(&t, "CPU workers", request.workers.to_string()))
                         .child(detail_row(
                             &t,
@@ -2520,65 +2662,6 @@ impl StudioApp {
                             request.calculator.threads.to_string(),
                         ))
                 })
-                .child(detail_row(&t, "Active path reuse", reuse))
-                .child(detail_row(
-                    &t,
-                    "Reused active paths",
-                    count(p.cache.reused_active as usize),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Exact path calculations",
-                    count(p.cache.exact as usize),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Cache limit",
-                    format!(
-                        "{:.0} MiB",
-                        p.cache.limit_bytes as f64 / engine::memory::MIB as f64
-                    ),
-                ))
-                .child(detail_row(
-                    &t,
-                    "One snapshot per absorber",
-                    format!("{} MiB estimated", p.cache.minimum_mib()),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Retained snapshots",
-                    format!(
-                        "{} · {} prepared contexts",
-                        p.cache.snapshots, p.cache.contexts
-                    ),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Site hits / cold misses / repeat misses",
-                    format!(
-                        "{} / {} / {}",
-                        p.cache.snapshot_hits, p.cache.cold_misses, p.cache.repeat_misses
-                    ),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Memory evictions / oversized results",
-                    format!("{} / {}", p.cache.evictions, p.cache.oversized),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Cached",
-                    format!("{:.1} MiB", p.cache.bytes as f64 / 1048576.),
-                ))
-                .child(detail_row(
-                    &t,
-                    "Electronic setups",
-                    format!(
-                        "{} calculated · {} shared",
-                        count(p.cache.electronic_preparations),
-                        count(p.cache.shared_electronic_contexts)
-                    ),
-                ))
                 .child(section("Objective"));
             for fit in &p.best.evaluation.datasets {
                 details = details
@@ -2647,11 +2730,13 @@ impl StudioApp {
                             .flex_col()
                             .gap_2()
                             .pl_2()
-                            .child(hint(&t, "Time includes preparation and calculation but excludes pauses. Inclusive time per attempt is not an isolated scattering benchmark."))
-                            .child(hint(&t, "Active path reuse is the share of active paths served without a new calculation. Even a site miss can reuse matching paths. Cache counters restart on a cold resume."))
-                            .child(hint(&t, "The objective is the normalized R-space real + imaginary residual plus a structural penalty. R magnitude and k-space curves are diagnostic views."))
-                            .child(hint(&t, "Checkpoints are saved after preparation, every 30 seconds at move boundaries, and on pause, stop or completion. Resume keeps the saved spectrum, preprocessing, structure, calibration and random sequence. Draft edits apply to a new run."))
-                            .child(hint(&t, "Pause before exporting the latest completed state. Export includes the checkpoint, initial/best structures, k/R curves and a convergence report.")),
+                            .text_size(px(11.5))
+                            .text_color(t.text_muted)
+                            .child(readout("rmc-about-time", "Time includes preparation and calculation across all sessions and excludes pauses. Time per attempt includes setup."))
+                            .child(readout("rmc-about-cache", "Active path reuse is the share of active paths served without a new calculation. Even a site miss can reuse matching paths. Cache counters restart when the calculator is rebuilt."))
+                            .child(readout("rmc-about-score", "The objective is the normalized R-space real + imaginary residual plus a structural penalty. R magnitude and k-space curves are diagnostic views."))
+                            .child(readout("rmc-about-saves", "Checkpoints are saved after preparation, about every 30 seconds at move boundaries, and on pause, stop or completion. A saved run keeps the original spectrum, preprocessing, structure, calibration and random sequence. The cache setting applies when rebuilding the calculator."))
+                            .child(readout("rmc-about-export", "Pause before exporting the latest completed state. Export includes the checkpoint, initial/best structures, k/R curves and a convergence report.")),
                     )
                 });
             return out.child(details);
@@ -3240,38 +3325,47 @@ fn describe(t: &crate::theme::Theme, control: Control, text: &'static str) -> Co
         .into()
     })
 }
-/// One label/value line of the Run details table.
+/// Keep each value with its label when reading the Run details table.
 fn detail_row(
     t: &crate::theme::Theme,
     label: &'static str,
     value: impl Into<gpui::SharedString>,
-) -> gpui::Div {
-    div()
-        .flex()
-        .items_start()
-        .gap_3()
-        .text_size(px(11.5))
-        .child(
-            div()
-                .w(px(170.))
-                .flex_none()
-                .text_color(t.text_muted)
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(value.into()))
+) -> Control {
+    let value = value.into();
+    Control::new(
+        div().id(label),
+        format!("{label} · {value}"),
+        accesskit::Role::Label,
+    )
+    .flex()
+    .items_start()
+    .gap_3()
+    .text_size(px(11.5))
+    .child(
+        div()
+            .w(px(170.))
+            .flex_none()
+            .text_color(t.text_muted)
+            .child(label),
+    )
+    .child(div().flex_1().min_w_0().child(value))
 }
-fn metric(t: &crate::theme::Theme, label: &str, value: String, detail: String) -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .p_2()
-        .rounded_md()
-        .border_1()
-        .border_color(t.border)
-        .bg(t.surface)
-        .child(hint(t, label.to_string()))
-        .child(div().text_size(px(17.)).child(value))
-        .child(hint(t, detail))
+fn metric(t: &crate::theme::Theme, label: &'static str, value: String, detail: String) -> Control {
+    Control::new(
+        div().id(label),
+        format!("{label} · {value} · {detail}"),
+        accesskit::Role::Label,
+    )
+    .flex_1()
+    .min_w_0()
+    .p_2()
+    .rounded_md()
+    .border_1()
+    .border_color(t.border)
+    .bg(t.surface)
+    .child(hint(t, label.to_string()))
+    .child(div().text_size(px(17.)).child(value))
+    .child(hint(t, detail))
 }
 fn count(n: usize) -> String {
     let digits = n.to_string();
@@ -3322,7 +3416,7 @@ fn set_draft_field(d: &mut engine::Draft, index: usize, v: f64) {
         24..=25 => d.energy_refinement.bounds[index - 24] = v,
         26 => d.energy_refinement.interval = v as usize,
         27 => d.workers = Some(v as usize),
-        28 => d.cache_mib = Some(v as usize),
+        CACHE_MEMORY_FIELD => d.cache_mib = Some(v as usize),
         29..=30 => d.structural.range[index - 29] = v,
         31 => d.structural.bins = v as usize,
         32 => d.structural.stride = v as usize,

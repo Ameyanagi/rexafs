@@ -721,6 +721,13 @@ impl Element for Root {
     }
 }
 
+/// Expose the same read-only text visually and to assistive technology,
+/// without adding a keyboard tab stop.
+pub(crate) fn readout(id: impl Into<ElementId>, text: impl Into<SharedString>) -> Control {
+    let text = text.into();
+    Control::new(div().id(id), text.clone(), Role::Label).child(text)
+}
+
 pub(crate) fn scroll(
     inner: Stateful<Div>,
     name: impl Into<SharedString>,

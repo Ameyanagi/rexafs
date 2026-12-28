@@ -464,7 +464,7 @@ impl CacheStats {
     /// caused by moving many atoms. Historical misses remain visible in details.
     pub fn warning(&self) -> Option<String> {
         (self.minimum_bytes > self.limit_bytes).then(|| format!(
-            "The fit can continue with the current {} MiB cache. Keeping one snapshot per absorber needs about {} MiB. Raise the limit only if memory is available.",
+            "The fit can continue with a {} MiB cache. Keeping one snapshot per absorber needs about {} MiB. Raise the limit only if memory is available.",
             self.limit_bytes / memory::MIB,
             self.minimum_mib(),
         ))
@@ -1055,8 +1055,7 @@ pub fn continuation_limit(
         .checked_add(additional)
         .filter(|total| additional > 0 && *total <= 1_000_000_000)
         .ok_or_else(|| {
-            "Additional attempts must be positive and keep the total at or below 1,000,000,000."
-                .into()
+            "Enter a positive increase that keeps the total at or below 1,000,000,000.".into()
         })
 }
 

@@ -605,21 +605,6 @@ impl TextInput {
         cx.notify()
     }
 
-    fn offset_from_utf16(&self, offset: usize) -> usize {
-        let mut utf8_offset = 0;
-        let mut utf16_count = 0;
-
-        for ch in self.content.chars() {
-            if utf16_count >= offset {
-                break;
-            }
-            utf16_count += ch.len_utf16();
-            utf8_offset += ch.len_utf8();
-        }
-
-        utf8_offset
-    }
-
     fn offset_to_utf16(&self, offset: usize) -> usize {
         let mut utf16_offset = 0;
         let mut utf8_count = 0;
@@ -640,7 +625,7 @@ impl TextInput {
     }
 
     fn range_from_utf16(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        self.offset_from_utf16(range_utf16.start)..self.offset_from_utf16(range_utf16.end)
+        utf16_range_to_bytes(&self.content, 0, range_utf16)
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -789,22 +774,13 @@ impl EntityInputHandler for TextInput {
         } else {
             self.marked_range = None;
         }
-        if self.style.multiline {
-            self.selected_range = new_selected_range_utf16
-                .as_ref()
-                .map(|selected| {
-                    let start = utf16_to_byte(new_text, selected.start);
-                    let end = utf16_to_byte(new_text, selected.end);
-                    range.start + start..range.start + end
-                })
-                .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-        } else {
-            self.selected_range = new_selected_range_utf16
-                .as_ref()
-                .map(|range_utf16| self.range_from_utf16(range_utf16))
-                .map(|new_range| new_range.start + range.start..new_range.end + range.end)
-                .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
-        }
+        // Both selection offsets are relative to the newly composed text.
+        // The old selection may have a different byte length on every keystroke.
+        let end = range.start + new_text.len();
+        self.selected_range = new_selected_range_utf16
+            .as_ref()
+            .map(|selected| utf16_range_to_bytes(new_text, range.start, selected))
+            .unwrap_or(end..end);
         cx.emit(InputEvent::Edited(self.content.clone()));
         cx.notify();
     }
@@ -884,6 +860,12 @@ fn paragraph_ranges(text: &str) -> Vec<Range<usize>> {
             range
         })
         .collect()
+}
+
+/// Convert a UTF-16 selection within `text` to byte offsets in the document.
+/// `base` is the starting byte of the text in the document.
+fn utf16_range_to_bytes(text: &str, base: usize, selected: &Range<usize>) -> Range<usize> {
+    base + utf16_to_byte(text, selected.start)..base + utf16_to_byte(text, selected.end)
 }
 
 fn utf16_to_byte(text: &str, offset: usize) -> usize {
@@ -1809,5 +1791,16 @@ mod tests {
         assert_eq!(utf16_to_byte(text, 4), 7);
         assert_eq!(utf16_to_byte(text, 5), 10);
         assert_eq!(utf16_to_byte(text, 99), text.len());
+    }
+
+    #[test]
+    fn replacing_marked_digits_keeps_the_caret_inside_the_new_text() {
+        // Replace the marked “２” in “k=２” with “２７”. The field prefix
+        // uses one byte per code unit and the new digits use three.
+        let start = "k=".len();
+        assert_eq!(utf16_range_to_bytes("２７", start, &(2..2)), 8..8);
+        assert_eq!(utf16_range_to_bytes("２７", start, &(1..2)), 5..8);
+        assert_eq!(utf16_range_to_bytes("７", start, &(1..1)), 5..5);
+        assert_eq!(utf16_range_to_bytes("k=２７", 0, &(3..4)), 5..8);
     }
 }
