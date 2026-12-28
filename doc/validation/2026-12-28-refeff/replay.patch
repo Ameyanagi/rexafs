@@ -1,0 +1,250 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 623e63f9..523b2198 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2,6 +2,12 @@
+ # It is not intended for manual editing.
+ version = 4
+ 
++[[package]]
++name = "accelerate-src"
++version = "0.3.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "415ed64958754dbe991900f3940677e6a7eefb4d7367afd70d642677b0c7d19d"
++
+ [[package]]
+ name = "accesskit"
+ version = "0.25.2"
+@@ -1146,6 +1152,15 @@ dependencies = [
+  "toml 0.8.23",
+ ]
+ 
++[[package]]
++name = "cblas-sys"
++version = "0.1.4"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b6feecd82cce51b0204cf063f0041d69f24ce83f680d87514b004248e7b0fa65"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "cc"
+ version = "1.16.0"
+@@ -5444,6 +5459,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d"
+ dependencies = [
+  "approx",
++ "cblas-sys",
++ "libc",
+  "matrixmultiply",
+  "num-complex",
+  "num-integer",
+@@ -7276,9 +7293,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "refeff"
+-version = "0.4.0"
++version = "0.5.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "8fffc0b4b5dd4973a76a1441b9ae44423ae3da697bb0fe273fafaf834aa523bb"
++checksum = "c987d42dcb0604379659fd7fa2ef7b7e114990a166a6790d341c81be494295cb"
+ dependencies = [
+  "refeff-core",
+  "refeff-engine",
+@@ -7289,9 +7306,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "refeff-core"
+-version = "0.3.0"
++version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "d01f9b2c4cde247d58951d44e875db9bf0a96c63bfbaeff9cb3d60005ff2700b"
++checksum = "792bdddf342b034622fb7a69d6403be3ebf66c27f9cd59576e0303b6b63c6109"
+ dependencies = [
+  "ndarray",
+  "num-complex",
+@@ -7303,9 +7320,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "refeff-engine"
+-version = "0.3.0"
++version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "1c9a363cc3d035f9021be6be50a03049b20be869a5432b42507c616420ee4208"
++checksum = "9c0ef53c2258318bb56c132d0dfaaa155727905bd804e7b4c608b509d07b33c5"
+ dependencies = [
+  "anyhow",
+  "ndarray",
+@@ -7316,16 +7333,16 @@ dependencies = [
+  "refeff-linalg",
+  "serde",
+  "serde_json",
+- "sha2 0.10.9",
++ "sha2 0.11.3",
+  "tempfile",
+  "thiserror 2.0.24",
+ ]
+ 
+ [[package]]
+ name = "refeff-io"
+-version = "0.3.0"
++version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c8cdb7336c8589ecd6048ec1671f82bad97965a4f9e8df5b0e5b67409635cda4"
++checksum = "5fb2c05b43180110659c660f32ebb3cbc0c1f622a6cc86c500086e8b0877d808"
+ dependencies = [
+  "ndarray",
+  "num-complex",
+@@ -7336,10 +7353,12 @@ dependencies = [
+ 
+ [[package]]
+ name = "refeff-linalg"
+-version = "0.3.0"
++version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "6161e5158f925d0b22a222618df43faf4852a05fdc2bb0a3dc3eb2a22f7a7209"
++checksum = "cc24edbdac7a80060bb09652c9fcbd1b1a9109da53d832e0318413750c598894"
+ dependencies = [
++ "accelerate-src",
++ "bytemuck",
+  "faer",
+  "ndarray",
+  "num-complex",
+diff --git a/Cargo.toml b/Cargo.toml
+index 853f8cde..23b2da87 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -67,7 +67,8 @@ ruviz = { version = "0.15.2", default-features = false }
+ gpui = "0.2.2"
+ # 0.16 requires GPUI 0.3 and Rust 1.100.
+ ruviz-gpui = { version = "0.15.2", features = ["gpu", "3d"] }
+-refeff = { version = "0.4.0", default-features = false, features = ["exafs"] }
++# RMC checkpoints record the exact scattering backend. Update REFEFF_VERSION with this pin.
++refeff = { version = "=0.5.0", default-features = false, features = ["exafs"] }
+ feff10 = { version = "0.2.4", features = ["prebuilt"] }
+ 
+ rexafs = { version = "0.2.17", path = "crates/rexafs" }
+diff --git a/crates/rexafs/examples/rmc_benchmark.rs b/crates/rexafs/examples/rmc_benchmark.rs
+index b6b85b68..2707bae2 100644
+--- a/crates/rexafs/examples/rmc_benchmark.rs
++++ b/crates/rexafs/examples/rmc_benchmark.rs
+@@ -124,9 +124,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+     }
+     println!(
+         "{}",
+-        serde_json::to_string_pretty(
+-            &json!({"benchmark_version":1,"rexafs_version":env!("CARGO_PKG_VERSION"),"refeff_facade_version":"0.3.0","refeff_engine_version":"0.2.0","profile":"run with --release","trial_count":steps,"options":options,"problem":problem,"results":rows})
+-        )?
++        serde_json::to_string_pretty(&json!({
++            "benchmark_version": 1,
++            "rexafs_version": env!("CARGO_PKG_VERSION"),
++            "refeff_facade_version": REFEFF_VERSION,
++            "refeff_engine_version": "0.4.0",
++            "profile": "run with --release",
++            "trial_count": steps,
++            "options": options,
++            "problem": problem,
++            "results": rows,
++        }))?
+     );
+     Ok(())
+ }
+diff --git a/crates/rexafs/examples/rmc_cu2o.rs b/crates/rexafs/examples/rmc_cu2o.rs
+index d7349e10..7e12bb37 100644
+--- a/crates/rexafs/examples/rmc_cu2o.rs
++++ b/crates/rexafs/examples/rmc_cu2o.rs
+@@ -389,7 +389,7 @@ fn run(
+     write(out.join("distances.json"), &distributions)?;
+     write(
+         out.join("summary.json"),
+-        &json!({"backend":calc.identity(),"refeff_version":"0.4.0","setup_seconds":setup_seconds,"sampling_seconds":sampling_start.elapsed().as_secs_f64(),"completed_before":completed_before,"attempts_this_invocation":session.completed()-completed_before,"stop_reason":session.stop_reason(),"steps":session.completed(),"initial_score":session.initial().evaluation.score,"best_score":session.best().evaluation.score,"final_score":session.current().evaluation.score,"accepted":accepted,"uphill_accepted":uphill,"seconds":start.elapsed().as_secs_f64(),"stats":calc.stats(),"diagnostics":calc.diagnostics()}),
++        &json!({"backend":calc.identity(),"refeff_version":REFEFF_VERSION,"setup_seconds":setup_seconds,"sampling_seconds":sampling_start.elapsed().as_secs_f64(),"completed_before":completed_before,"attempts_this_invocation":session.completed()-completed_before,"stop_reason":session.stop_reason(),"steps":session.completed(),"initial_score":session.initial().evaluation.score,"best_score":session.best().evaluation.score,"final_score":session.current().evaluation.score,"accepted":accepted,"uphill_accepted":uphill,"seconds":start.elapsed().as_secs_f64(),"stats":calc.stats(),"diagnostics":calc.diagnostics()}),
+     )?;
+     Ok(())
+ }
+diff --git a/crates/rexafs/src/xafs/fitting/runner.rs b/crates/rexafs/src/xafs/fitting/runner.rs
+index 70cceceb..6ee0b6b7 100644
+--- a/crates/rexafs/src/xafs/fitting/runner.rs
++++ b/crates/rexafs/src/xafs/fitting/runner.rs
+@@ -537,10 +537,8 @@ fn run_refeff_pipeline(request: &FeffRunRequest) -> Result<FeffRunResult, Fittin
+         })?;
+     let prepared_input = prepare_refeff_input(&original_input, request.use_sfconv);
+ 
+-    // Refeff executes in-process and does not bundle or spawn FEFF executables.
+-    // Its memory facade uses a private temporary compatibility workspace; only
+-    // the path files needed by rexafs are materialized for the caller.
+-    // ReFEFF 0.3 checks a cooperative deadline throughout the calculation.
++    // ReFEFF 0.5 keeps intermediate artifacts in memory and checks its
++    // deadline cooperatively. The caller chooses which outputs to write.
+     let mut runner = refeff::Runner::new();
+     if let Some(seconds) = request.timeout_sec {
+         let deadline = Instant::now()
+diff --git a/crates/rexafs/src/xafs/rmc/accelerated.rs b/crates/rexafs/src/xafs/rmc/accelerated.rs
+index 72d0f1a6..97c9c44a 100644
+--- a/crates/rexafs/src/xafs/rmc/accelerated.rs
++++ b/crates/rexafs/src/xafs/rmc/accelerated.rs
+@@ -444,7 +444,7 @@ impl PreparedRefeffCalculator {
+             .iter()
+             .map(|v| format!("{v:02x}"))
+             .collect();
+-        let identity = format!("rexafs-prepared-refeff-0.4.0-v1/{hash}");
++        let identity = format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/{hash}");
+         let pool = rayon::ThreadPoolBuilder::new()
+             .num_threads(settings.workers)
+             .build()
+diff --git a/crates/rexafs/src/xafs/rmc/mod.rs b/crates/rexafs/src/xafs/rmc/mod.rs
+index 78b7def6..d873d407 100644
+--- a/crates/rexafs/src/xafs/rmc/mod.rs
++++ b/crates/rexafs/src/xafs/rmc/mod.rs
+@@ -107,6 +107,14 @@ pub use workflows::*;
+ use crate::structure::Edge;
+ use serde::{Deserialize, Serialize};
+ 
++/// Version of the ReFEFF library pinned for native scattering calculations.
++///
++/// Available with `refeff-runner`. RMC records this version in calculator
++/// identities because a change in the potentials can change move acceptance.
++/// Continue an existing checkpoint with the same build that created it.
++#[cfg(feature = "refeff-runner")]
++pub const REFEFF_VERSION: &str = "0.5.0";
++
+ /// Validation or calculation failure. Calculator failures abort the run instead
+ /// of being counted as rejected moves, which would bias the proposal process.
+ /// Stateful sessions preserve their accepted/best states and RNG on failure.
+diff --git a/crates/rexafs/src/xafs/rmc/prepared.rs b/crates/rexafs/src/xafs/rmc/prepared.rs
+index a95532eb..49111b7c 100644
+--- a/crates/rexafs/src/xafs/rmc/prepared.rs
++++ b/crates/rexafs/src/xafs/rmc/prepared.rs
+@@ -425,7 +425,7 @@ impl PreparedRefeffContext {
+             .iter()
+             .map(|v| format!("{v:02x}"))
+             .collect();
+-        let identity = format!("refeff-0.4.0/typed-path-v1/{hash}");
++        let identity = format!("refeff-{REFEFF_VERSION}/typed-path-v1/{hash}");
+         let mut stats = calculator.stats();
+         stats.full_calculations = 1;
+         Ok(Self {
+@@ -704,6 +704,9 @@ mod tests {
+                 },
+             )
+             .unwrap();
++            assert!(context
++                .identity()
++                .starts_with(&format!("refeff-{REFEFF_VERSION}/typed-path-v1/")));
+             let curves = CurveIndex::for_grid(&k, None);
+             let mut sampled = Vec::new();
+             for (moved, geometry) in [(false, &c), (true, &trial)] {
+diff --git a/crates/rexafs/src/xafs/rmc/refeff.rs b/crates/rexafs/src/xafs/rmc/refeff.rs
+index 659fcf70..2dd53345 100644
+--- a/crates/rexafs/src/xafs/rmc/refeff.rs
++++ b/crates/rexafs/src/xafs/rmc/refeff.rs
+@@ -211,7 +211,7 @@ impl RefeffCalculator {
+             .iter()
+             .map(|b| format!("{b:02x}"))
+             .collect();
+-        self.identity = format!("rexafs-rmc-v2/refeff-0.4.0/{digest}");
++        self.identity = format!("rexafs-rmc-v2/refeff-{REFEFF_VERSION}/{digest}");
+     }
+     /// Set the byte limit for each of the spectrum and reference caches, clearing
+     /// both. Default 64 MiB each. Zero disables reuse; oversized entries are not kept.

@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
 const base = (process.env.SITE_BASE || '/rexafs').replace(/\/$/, '');
-const fixtureRoot = new URL('../fixtures/refeff-0.4.0/', import.meta.url);
+const fixtureRoot = new URL('../fixtures/refeff-0.5.0/', import.meta.url);
 const referenceRecord = JSON.parse(readFileSync(new URL('provenance.json', fixtureRoot), 'utf8'));
 const minimal = 'TITLE Browser input contract\nCONTROL 0 0 0 0 0 0\nPOTENTIALS\n0 29 Cu\nATOMS\n0 0 0 0 Cu\nEND\n';
 const hash = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -43,7 +43,7 @@ function spectrumRows(bytes: Uint8Array) {
 // matches the published upstream release evidence; provenance.json records the
 // exact input, executable and output hashes. Do not regenerate from the browser.
 function compareNativeSpectrum(name: 'chi.dat' | 'xmu.dat', bytes: Uint8Array) {
-  const native = readFileSync(new URL(name, fixtureRoot));
+  const native = readFileSync(new URL(referenceRecord.outputs[name].path, fixtureRoot));
   expect(hash(native)).toBe(referenceRecord.outputs[name].sha256);
   const actual = spectrumRows(bytes), expected = spectrumRows(native);
   expect(actual.length).toBe(referenceRecord.outputs[name].numericRows);
@@ -113,7 +113,7 @@ test('released ReFEFF runs the complete ZnSe example locally and exports native-
   const manifestResponse = await page.request.get(base + '/refeff/manifest.json');
   expect(manifestResponse.ok()).toBe(true);
   const engineManifest = await manifestResponse.json();
-  expect(engineManifest).toMatchObject({ version: '0.4.0', sourceCommit: referenceRecord.refeff.sourceCommit });
+  expect(engineManifest).toMatchObject({ version: referenceRecord.refeff.version, sourceCommit: referenceRecord.refeff.sourceCommit });
   expect(provenance.engine).toMatchObject(engineManifest);
   const wasmResponse = await page.request.get(base + '/refeff/refeff.wasm');
   expect(wasmResponse.ok()).toBe(true);

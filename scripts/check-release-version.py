@@ -21,6 +21,7 @@ MEMBERS = {
     "crates/rexafs-wasm": "rexafs-wasm",
     "py-rexafs": "py-rexafs",
 }
+REFEFF_PACKAGES = ("refeff", "refeff-core", "refeff-engine", "refeff-io", "refeff-linalg")
 NUMBER = r"(?:0|[1-9][0-9]*)"
 VERSION = re.compile(rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-(?:alpha|beta|rc)\.{NUMBER})?")
 
@@ -38,6 +39,8 @@ def validate(root: Path, tag: str | None = None) -> str:
     All four Rust members must inherit the workspace version, and the Python
     project must derive its version from that workspace's binding crate. Cargo's
     local package entries and both npm lockfile version fields must agree.
+    The native ReFEFF pin and the identities recorded in RMC checkpoints and
+    benchmark reports must match the unique packages in the workspace lock.
     If supplied, tag must equal ``v`` plus the version. Missing or inconsistent
     metadata raises ValueError, KeyError or the corresponding file/parse error.
     This does not validate dependency resolution or published artifact contents;
@@ -73,13 +76,38 @@ def validate(root: Path, tag: str | None = None) -> str:
         )
 
     locked = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))["package"]
-    for name in MEMBERS.values():
+
+    def locked_package(name: str) -> dict:
         entries = [package for package in locked if package["name"] == name]
         require_equal(len(entries), 1, f"Cargo.lock {name} package count")
-        require_equal(entries[0]["version"], version, f"Cargo.lock {name} version")
+        return entries[0]
+
+    for name in MEMBERS.values():
+        package = locked_package(name)
+        require_equal(package["version"], version, f"Cargo.lock {name} version")
         require_equal(
-            entries[0].get("source"), None, f"Cargo.lock {name} source (must be local)"
+            package.get("source"), None, f"Cargo.lock {name} source (must be local)"
         )
+
+    native = {name: locked_package(name)["version"] for name in REFEFF_PACKAGES}
+    require_equal(
+        workspace["dependencies"]["refeff"]["version"],
+        "=" + native["refeff"],
+        "Cargo.toml workspace.dependencies.refeff.version",
+    )
+    core = root / "crates/rexafs"
+    rmc = (core / "src/xafs/rmc/mod.rs").read_text(encoding="utf-8")
+    benchmark = (core / "examples/rmc_benchmark.rs").read_text(encoding="utf-8")
+    require_equal(
+        re.findall(r'^pub const REFEFF_VERSION:\s*&str\s*=\s*"([^"]+)";', rmc, re.M),
+        [native["refeff"]],
+        "RMC REFEFF_VERSION",
+    )
+    require_equal(
+        re.findall(r'^\s*"refeff_engine_version":\s*"([^"]+)"', benchmark, re.M),
+        [native["refeff-engine"]],
+        "rmc_benchmark.rs refeff_engine_version",
+    )
 
     npm = json.loads((root / "js-rexafs/package.json").read_text(encoding="utf-8"))
     npm_lock = json.loads(

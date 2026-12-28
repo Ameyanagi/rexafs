@@ -67,7 +67,8 @@ ruviz = { version = "0.15.2", default-features = false }
 gpui = "0.2.2"
 # 0.16 requires GPUI 0.3 and Rust 1.100.
 ruviz-gpui = { version = "0.15.2", features = ["gpu", "3d"] }
-refeff = { version = "0.4.0", default-features = false, features = ["exafs"] }
+# RMC checkpoints record the exact scattering backend. Update REFEFF_VERSION with this pin.
+refeff = { version = "=0.5.0", default-features = false, features = ["exafs"] }
 feff10 = { version = "0.2.4", features = ["prebuilt"] }
 
 rexafs = { version = "0.2.17", path = "crates/rexafs" }

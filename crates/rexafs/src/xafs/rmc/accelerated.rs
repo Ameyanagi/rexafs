@@ -444,7 +444,7 @@ impl PreparedRefeffCalculator {
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        let identity = format!("rexafs-prepared-refeff-0.4.0-v1/{hash}");
+        let identity = format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/{hash}");
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(settings.workers)
             .build()

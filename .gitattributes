@@ -5,14 +5,16 @@ crates/rexafs/tests/fixtures/xas/** -text -whitespace
 crates/rexafs/tests/fixtures/sessions/** -text -whitespace
 crates/rexafs/tests/fixtures/analysis/** -text -whitespace
 crates/rexafs-gui/tests/fixtures/** -text -whitespace
+# Keep the spaces that identify context lines in the archived benchmark patch.
+doc/validation/2026-12-28-refeff/replay.patch -text -whitespace
 
 # Retained upstream license bytes and their byte-offset inventory are immutable.
-website/vendor/refeff-0.4.0/RUST-NOTICES.txt -text -whitespace
-website/vendor/refeff-0.4.0/rust-dependencies.json -text
-website/vendor/refeff-0.4.0/TOOLCHAIN-NOTICES.txt -text -whitespace
-website/vendor/refeff-0.4.0/rust-COPYRIGHT-library.html -text -whitespace
-website/vendor/refeff-0.4.0/toolchain-provenance.json -text
-website/tests/fixtures/refeff-0.4.0/** -text -whitespace
+website/vendor/refeff-*/RUST-NOTICES.txt -text -whitespace
+website/vendor/refeff-*/rust-dependencies.json -text
+website/vendor/refeff-*/TOOLCHAIN-NOTICES.txt -text -whitespace
+website/vendor/refeff-*/rust-COPYRIGHT-library.html -text -whitespace
+website/vendor/refeff-*/toolchain-provenance.json -text
+website/tests/fixtures/refeff-*/** -text -whitespace
 website/third-party/refeff/NOTICE.md -text -whitespace
 
 # Preserve the upstream citationberg workflow and locale fixture byte for byte.

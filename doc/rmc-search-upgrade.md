@@ -1,7 +1,8 @@
 # Hybrid search, adaptive stages and population caching
 
-Unreleased development API, implemented on `feature/rmc-refeff` on 2026-09-17.
-ReFEFF 0.4.0 remains the primary calculator. The native REXAFS complex-R residual,
+This work was implemented on `feature/rmc-refeff` on 2026-09-17 with ReFEFF
+0.4.0. For the current calculator and checkpoint rules, see the
+[prepared-path guide](rmc-acceleration.md). The native REXAFS complex-R residual,
 including both real and imaginary components, is unchanged. These additions
 address the follow-up EVAX source audit; they do not reproduce EVAX's entire
 optimizer or establish a converged experimental structure.

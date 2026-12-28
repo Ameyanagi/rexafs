@@ -104,8 +104,9 @@ historical binaries and qualification unchanged.
 
 ## Browser scope
 
-ReFEFF 0.4.0 now supplies the upstream WASI browser engine. The website loads it
-separately from spectrum processing, with cancellation and downloadable outputs.
+ReFEFF 0.4.0 introduced the upstream WASI browser engine. The website now
+loads 0.5.0 separately from spectrum processing, with cancellation and
+downloadable outputs.
 Next, broaden retained native/browser cases and expose fitting of supplied paths
 through the rexafs bindings. The [WASM assessment](webassembly.md) separates
 the current integration from historical compilation barriers.

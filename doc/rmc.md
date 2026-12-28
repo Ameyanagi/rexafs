@@ -423,6 +423,12 @@ fingerprints default settings and pinned references; the checkpoint stores each
 dataset's overrides. Custom calculators must include all scientific settings in
 `identity()` and be deterministic.
 
+The native ReFEFF calculators include [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)
+in their identities. A run saved with 0.4.0 cannot resume under 0.5.0. Preserve
+its original checkpoint and use the original build to continue its sequence.
+The [desktop workflow](rmc-desktop-workflow.md#opening-an-older-checkpoint)
+can also start a separate fit from the same inputs.
+
 In the unreleased Rust API, [`RmcCheckpoint`](../crates/rexafs/src/xafs/rmc/session.rs)
 and [`EvolutionCheckpoint`](../crates/rexafs/src/xafs/rmc/evolution.rs) expose
 `problem()`, `settings()`, `calculator_identity()`, `completed()`, `best()` and
@@ -496,7 +502,7 @@ EVAX job compatibility, uncertainty quantification or desktop workflow is added.
 
 ## Prepared paths and new workflows (0.2.10)
 
-The [prepared-path guide](rmc-acceleration.md) documents ReFEFF 0.4.0 contexts,
+The [prepared-path guide](rmc-acceleration.md) documents the ReFEFF contexts,
 exact affected-path updates, optional representative tables and controlled moments,
 population batches, cooling and collective proposals, calibration, local Fourier
 maps, structural restraints, and streaming trajectories. The

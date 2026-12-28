@@ -211,7 +211,7 @@ impl RefeffCalculator {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        self.identity = format!("rexafs-rmc-v2/refeff-0.4.0/{digest}");
+        self.identity = format!("rexafs-rmc-v2/refeff-{REFEFF_VERSION}/{digest}");
     }
     /// Set the byte limit for each of the spectrum and reference caches, clearing
     /// both. Default 64 MiB each. Zero disables reuse; oversized entries are not kept.

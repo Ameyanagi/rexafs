@@ -30,6 +30,7 @@ class ReleaseVersionTests(unittest.TestCase):
 version = "{version}"
 [workspace.dependencies]
 rexafs = {{ version = "{version}", path = "crates/rexafs" }}
+refeff = {{ version = "=0.5.0" }}
 ''',
         )
         for directory, name in release.MEMBERS.items():
@@ -43,7 +44,25 @@ rexafs = {{ version = "{version}", path = "crates/rexafs" }}
             + "".join(
                 f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
                 for name in release.MEMBERS.values()
+            )
+            + "".join(
+                f'\n[[package]]\nname = "{name}"\nversion = "{value}"\n'
+                for name, value in (
+                    ("refeff", "0.5.0"),
+                    ("refeff-core", "0.4.0"),
+                    ("refeff-engine", "0.4.0"),
+                    ("refeff-io", "0.4.0"),
+                    ("refeff-linalg", "0.4.0"),
+                )
             ),
+        )
+        write(
+            "crates/rexafs/src/xafs/rmc/mod.rs",
+            'pub const REFEFF_VERSION: &str = "0.5.0";\n',
+        )
+        write(
+            "crates/rexafs/examples/rmc_benchmark.rs",
+            '    "refeff_engine_version": "0.4.0",\n',
         )
         package = {"name": "rexafs", "version": version}
         write("js-rexafs/package.json", json.dumps(package))
@@ -167,6 +186,35 @@ manifest-path = "py-rexafs/Cargo.toml"
                         path.read_text().replace(entry, replacement), encoding="utf-8"
                     )
                     with self.assertRaisesRegex(ValueError, f"Cargo.lock {name}"):
+                        release.validate(root)
+
+    def test_rejects_stale_or_missing_native_engine_labels(self):
+        for file, old, new, message in [
+            ("Cargo.toml", "=0.5.0", "0.5.0", "dependencies.refeff.version"),
+            ("crates/rexafs/src/xafs/rmc/mod.rs", "0.5.0", "0.4.0", "REFEFF_VERSION"),
+            ("crates/rexafs/examples/rmc_benchmark.rs", "0.4.0", "0.3.0", "refeff_engine_version"),
+        ]:
+            with self.subTest(file=file), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root)
+                path = root / file
+                path.write_text(path.read_text().replace(old, new), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    release.validate(root)
+
+    def test_each_native_package_has_exactly_one_locked_version(self):
+        for name in release.REFEFF_PACKAGES:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root)
+                path = root / "Cargo.lock"
+                lock = path.read_text()
+                for changed in (
+                    lock.replace(f'name = "{name}"', 'name = "absent"'),
+                    lock + f'\n[[package]]\nname = "{name}"\nversion = "0.1.0"\n',
+                ):
+                    path.write_text(changed, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"Cargo.lock {name} package count"):
                         release.validate(root)
 
     def test_rejects_each_stale_npm_manifest_and_lockfile_version(self):

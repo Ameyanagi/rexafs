@@ -249,11 +249,9 @@ impl Draft {
         Ok(())
     }
 
-    /// Cover the native fitting window (half a dk beyond each bound), with
-    /// one grid point of interpolation margin. Reject unresolved shifted k
-    /// before scattering; do not silently clip a nonzero Fourier window.
-    fn k_support(&self, spectrum: &Spectrum) -> Result<[f64; 2], String> {
-        use rexafs::xafs::xafsutils::constants::ETOK;
+    /// Measured endpoints and the low-k margin in Å⁻¹, before any energy
+    /// shift. Include the half-taper and one sample for interpolation.
+    fn measured_k_window(&self, spectrum: &Spectrum) -> Result<([f64; 2], f64), String> {
         let k = spectrum
             .k()
             .filter(|k| k.len() >= 2)
@@ -263,13 +261,27 @@ impl Draft {
         let lo = (transform.kmin - transform.dk / 2. - step).max(k[0]);
         let hi = (transform.kmax + transform.dk2.unwrap_or(transform.dk) / 2. + step)
             .min(k[k.len() - 1]);
-        let selected: Vec<_> = k.iter().copied().filter(|x| *x >= lo && *x <= hi).collect();
+        // The processed k grid is increasing. Borrow its inclusive window so
+        // that editing a field does not copy the selected spectrum on each frame.
+        let selected = k
+            .get(k.partition_point(|&x| x < lo)..k.partition_point(|&x| x <= hi))
+            .unwrap_or_default();
         if selected.len() < 2
             || selected[0] > transform.kmin
             || selected[selected.len() - 1] < transform.kmax
         {
             return Err("The k fit range must lie inside the measured spectrum.".into());
         }
+        Ok((
+            [selected[0], selected[selected.len() - 1]],
+            transform.dk / 2. + step,
+        ))
+    }
+
+    /// Check the requested shifts against the entire sampled window.
+    fn k_support(&self, spectrum: &Spectrum) -> Result<[f64; 2], String> {
+        use rexafs::xafs::xafsutils::constants::ETOK;
+        let ([first, last], margin) = self.measured_k_window(spectrum)?;
         let [shift_min, shift_max] = if self.refine_energy {
             self.energy_refinement
                 .validate()
@@ -278,18 +290,18 @@ impl Draft {
         } else {
             [self.delta_e0; 2]
         };
-        let shifted = selected[0].powi(2) - ETOK * shift_max;
+        let shifted = first.powi(2) - ETOK * shift_max;
         if shifted < 0. {
-            let minimum = (ETOK * shift_max).max(0.).sqrt() + transform.dk / 2. + step;
+            let minimum = (ETOK * shift_max).max(0.).sqrt() + margin;
             return Err(format!(
                 "This ΔE₀ needs k min above {minimum:.2} Å⁻¹ to retain the Fourier taper. Increase k min or review the calibration."
             ));
         }
-        let required = (selected[selected.len() - 1].powi(2) - ETOK * shift_min).sqrt();
+        let required = (last.powi(2) - ETOK * shift_min).sqrt();
         if !required.is_finite() || required > 30. {
             return Err("The fit window and ΔE₀ require ReFEFF support above 30 Å⁻¹. Reduce k max or review ΔE₀.".into());
         }
-        Ok([lo, hi])
+        Ok([first, last])
     }
 
     /// Copy the spectrum's Transform bounds, windows, widths and forward sampling.
@@ -384,6 +396,41 @@ pub struct Project {
     pub saved: Option<Box<SavedRun>>,
     pub calibration: Option<Box<diagnostics::CalibrationPreview>>,
     pub refinement: Option<Box<LocalRefinementResult>>,
+}
+impl Project {
+    /// Choose feasible starting shifts once, before the user edits a new fit.
+    /// Copying Transform settings later must preserve explicit search bounds.
+    pub fn use_spectrum_ranges(
+        &mut self,
+        spectrum: &Spectrum,
+        recipe: &PipelineParams,
+    ) -> Result<(), String> {
+        use rexafs::xafs::xafsutils::constants::ETOK;
+        self.draft.use_spectrum_ranges(spectrum, recipe)?;
+        if !self.spectrum_defaults_applied && self.calibration.is_none() {
+            let ([first, last], _) = self.draft.measured_k_window(spectrum)?;
+            // Keep every shifted sample within the calculator's 0–30 Å⁻¹
+            // support, including the taper and the interpolation margin.
+            let defaults = Draft::default();
+            let step = defaults.calibration_step;
+            let lower = ((last * last - 30. * 30.) / ETOK / step).ceil() * step;
+            let upper = (first * first / ETOK / step).floor() * step;
+            let bounds = [
+                defaults.calibration_range[0].max(lower),
+                defaults.calibration_range[1].min(upper),
+            ];
+            if self.draft.calibration_range == defaults.calibration_range
+                && self.draft.calibration_step == step
+            {
+                self.draft.calibration_range = bounds;
+            }
+            if self.draft.energy_refinement == defaults.energy_refinement {
+                self.draft.energy_refinement.bounds = bounds;
+            }
+        }
+        self.spectrum_defaults_applied = true;
+        Ok(())
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Source {
@@ -521,7 +568,45 @@ pub struct SavedRun {
     pub progress: Progress,
     pub status: String,
 }
+
+// Checkpoints and calibration estimates both record the prepared calculator's
+// identity. Only show a version in reports if the stored value parses as one.
+fn prepared_refeff_version(identity: &str) -> Option<&str> {
+    let (version, digest) = identity
+        .strip_prefix("rexafs-prepared-refeff-")?
+        .split_once("-v1/")?;
+    semver::Version::parse(version).ok()?;
+    (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(version)
+}
+
 impl SavedRun {
+    /// Reuse the scientific inputs without mutating the saved run. Cache
+    /// capacity is local to the machine that will prepare the calculator.
+    pub fn request_with_cache(&self, cache_mib: Option<usize>) -> Request {
+        let mut request = self.request.clone();
+        request.cache_mib = cache_mib;
+        request
+    }
+
+    /// Read the version used to score this run, even when exporting it from a
+    /// newer desktop. The full identity and numerical checks still govern resume.
+    pub fn refeff_version(&self) -> Option<&str> {
+        let identity = match self.checkpoint.as_ref() {
+            search::Checkpoint::Rmc(cp) => cp.calculator_identity(),
+            search::Checkpoint::Evolution { evolution } => evolution.calculator_identity(),
+        };
+        prepared_refeff_version(identity)
+    }
+
+    pub fn incompatible_refeff(&self) -> Option<&str> {
+        #[cfg(feature = "refeff-runner")]
+        {
+            self.refeff_version().filter(|&v| v != REFEFF_VERSION)
+        }
+        #[cfg(not(feature = "refeff-runner"))]
+        None
+    }
+
     /// Check result dimensions before displaying/exporting untrusted project files.
     /// Numerical checkpoint validation is also performed by RmcSession::resume.
     pub fn validate(&self) -> Result<(), String> {
@@ -755,7 +840,9 @@ pub fn latest_recovery(root: &Path) -> Result<PathBuf, String> {
 pub enum Event {
     Progress(Box<Progress>),
     Saved(Box<SavedRun>),
-    Paused,
+    /// Publish a paused result and its recovery state together. The desktop
+    /// can now switch from Cancel preview to Start optimization in one update.
+    Paused(Box<SavedRun>),
     /// An explicit stop interrupted preparation before a new state was committed.
     Stopped,
     Finished(Box<SavedRun>),
@@ -1383,17 +1470,19 @@ fn drive(
         version: session.version(),
         request: request.clone(),
         checkpoint: Arc::new(session.checkpoint()),
-        progress: initial.clone(),
+        progress: initial,
         status: if paused { "Prepared" } else { "Running" }.into(),
     };
     if !save_run(path, &saved, Some(stopping))? {
         let _ = events.send(Event::Stopped);
         return Ok(());
     }
-    let _ = events.send(Event::Saved(Box::new(saved)));
-    let _ = events.send(Event::Progress(Box::new(initial)));
     if paused {
-        let _ = events.send(Event::Paused);
+        let _ = events.send(Event::Paused(Box::new(saved)));
+    } else {
+        let initial = saved.progress.clone();
+        let _ = events.send(Event::Saved(Box::new(saved)));
+        let _ = events.send(Event::Progress(Box::new(initial)));
     }
     loop {
         let command = if paused {
@@ -1440,8 +1529,7 @@ fn drive(
                     status: "Paused".into(),
                 };
                 save_run(path, &saved, None)?;
-                let _ = events.send(Event::Saved(Box::new(saved)));
-                let _ = events.send(Event::Paused);
+                let _ = events.send(Event::Paused(Box::new(saved)));
                 continue;
             }
         } else if paused {
@@ -1765,6 +1853,9 @@ pub fn export(
         p.elapsed_seconds,
         p.setup_seconds
     );
+    if let Some(version) = saved.refeff_version() {
+        report.push_str(&format!("\nThis run used ReFEFF {version}.\n"));
+    }
     if let Objective::R(transform) = &data.objective {
         report.push_str(&format!(
             "\nThe fit covers k = {:.3}–{:.3} Å⁻¹ with k weight {} and R = {:.3}–{:.3} Å. The curve files may cover a wider interval.\n",
@@ -1777,7 +1868,7 @@ pub fn export(
         - [Search history](search-history.csv) contains {retained} retained {unit}. The first column keeps the original step numbers.\n\
         - [Curves in k](fit-k.csv) and [curves in R](fit-r.csv) compare the experiment with the initial and best fits.\n\
         - [Best configuration](best-configuration.json) and [initial configuration](initial-configuration.json) preserve any periodic cell. Use the XYZ files for Cartesian coordinates in Å.\n\
-        - Open [checkpoint.json](checkpoint.json) in the RMC workspace to resume with the saved input, settings, random stream and structures.\n",
+        - To resume with the saved inputs, settings, random stream and structures, open [checkpoint.json](checkpoint.json) in the RMC workspace of the original app build.\n",
         data.exafs.s02, initial_shift[0], best_shift[0]
     ));
     if let Some(settings) = &saved.request.evolution {
@@ -1799,6 +1890,8 @@ pub fn export(
         report.push_str("\nThe [local refinement](local-refinement.json) starts from the best structure and leaves the resumable checkpoint unchanged. Compare the [refined curves](refined-fit-k.csv) separately.\n");
     }
     if let Some(preview) = calibration
+        && let Some(version) = saved.refeff_version()
+        && preview.refeff_version() == Some(version)
         && {
             let input = diagnostics::input_key(&saved.request)?;
             preview.input == input || preview.applied_input.as_ref() == Some(&input)
@@ -1891,22 +1984,28 @@ pub(crate) mod tests {
         .unwrap()
     }
     #[cfg(feature = "refeff-runner")]
-    #[test]
-    fn evolutionary_and_hybrid_workers_resume_the_exact_population_and_rng() {
-        fn run(request: Request, previous: Option<Box<SavedRun>>, path: PathBuf) -> Box<SavedRun> {
-            let (control, events) = spawn(request, previous, path, false);
-            loop {
-                match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-                    Event::Finished(saved) => {
-                        drop(control);
-                        saved.validate().unwrap();
-                        return saved;
-                    }
-                    Event::Error(error) => panic!("{error}"),
-                    _ => {}
+    fn run_to_completion(
+        request: Request,
+        previous: Option<Box<SavedRun>>,
+        path: PathBuf,
+    ) -> Box<SavedRun> {
+        let (control, events) = spawn(request, previous, path, false);
+        loop {
+            match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Finished(saved) => {
+                    drop(control);
+                    saved.validate().unwrap();
+                    return saved;
                 }
+                Event::Error(error) => panic!("{error}"),
+                _ => {}
             }
         }
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn evolutionary_and_hybrid_workers_resume_the_exact_population_and_rng() {
         let directory = tempfile::tempdir().unwrap();
         for local_steps in [0, 1] {
             let mut request = request();
@@ -1919,17 +2018,22 @@ pub(crate) mod tests {
             });
             request.structural.as_mut().unwrap().stride = 1;
             request.structural.as_mut().unwrap().generations = true;
-            let all = run(request.clone(), None, directory.path().join("all.json"));
+            let all = run_to_completion(request.clone(), None, directory.path().join("all.json"));
             let mut partial = request.clone();
             partial.set_limit(2);
-            let first = run(partial, None, directory.path().join("first.json"));
+            let first = run_to_completion(partial, None, directory.path().join("first.json"));
             assert_eq!(first.progress.completed, 2);
             assert_eq!(first.progress.local_attempts, 2 * 2 * local_steps);
             let restored = load_run(&directory.path().join("first.json")).unwrap();
+            assert_eq!(restored.refeff_version(), Some(REFEFF_VERSION));
+            assert!(restored.incompatible_refeff().is_none());
+            let legacy = as_previous_refeff(&restored);
+            assert_eq!(legacy.incompatible_refeff(), Some("0.4.0"));
+            legacy.validate().unwrap();
             let mut continuation = restored.request.clone();
             continuation.set_limit(4);
             continuation.cache_mib = Some(128);
-            let resumed = run(
+            let resumed = run_to_completion(
                 continuation,
                 Some(Box::new(restored)),
                 directory.path().join("resumed.json"),
@@ -2280,6 +2384,56 @@ pub(crate) mod tests {
                 .contains("k min above")
         );
     }
+    #[test]
+    fn new_energy_scans_fit_the_taper_and_preserve_user_ranges() {
+        let spectrum = spectrum();
+        let mut project = Project::default();
+        let mut recipe = PipelineParams {
+            fft_kmin: Some(2.),
+            fft_kmax: Some(15.),
+            fft_dk: Some(1.),
+            fft_kstep: Some(0.05),
+            ..Default::default()
+        };
+        project.use_spectrum_ranges(&spectrum, &recipe).unwrap();
+        assert_eq!(project.draft.calibration_range, [-15., 8.]);
+        assert_eq!(project.draft.energy_refinement.bounds, [-15., 8.]);
+        let scan = diagnostics::calibration_settings(&project.draft).unwrap();
+        let template = request();
+        let built = Request::new(
+            &spectrum,
+            template.problem.structures[0].configuration.clone(),
+            &project.draft,
+            template.source,
+        )
+        .unwrap();
+        let mut data = built.problem.datasets[0].exafs.clone();
+        for &shift in &scan.delta_e0 {
+            data.delta_e0 = shift;
+            assert!(data.theoretical_k().is_ok());
+        }
+        data.delta_e0 = 8.5;
+        assert!(data.theoretical_k().is_err());
+        // Fit settings can be edited before importing the first spectrum.
+        let mut refining = Project::default();
+        refining.draft.refine_energy = true;
+        refining.use_spectrum_ranges(&spectrum, &recipe).unwrap();
+        assert_eq!(refining.draft.calibration_range, [-15., 8.]);
+        assert_eq!(refining.draft.energy_refinement.bounds, [-15., 8.]);
+        assert!(refining.draft.k_support(&spectrum).is_ok());
+
+        project.draft.calibration_range = [-6., 7.];
+        project.draft.energy_refinement.bounds = [-5., 5.];
+        recipe.fft_kmin = Some(3.);
+        project.use_spectrum_ranges(&spectrum, &recipe).unwrap();
+        assert_eq!(project.draft.calibration_range, [-6., 7.]);
+        assert_eq!(project.draft.energy_refinement.bounds, [-5., 5.]);
+        let mut wide = Project::default();
+        wide.use_spectrum_ranges(&spectrum, &recipe).unwrap();
+        assert_eq!(wide.draft.calibration_range, [-15., 15.]);
+        assert_eq!(wide.draft.energy_refinement.bounds, [-15., 15.]);
+    }
+
     #[test]
     fn spectrum_defaults_and_live_builder_preserve_data_and_bound_resources() {
         let spectrum = spectrum();
@@ -2691,7 +2845,7 @@ pub(crate) mod tests {
         let (control, events) = spawn(request(), None, path.clone(), true);
         loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-                Event::Paused => break,
+                Event::Paused(_) => break,
                 Event::Error(e) => panic!("{e}"),
                 _ => {}
             }
@@ -2727,7 +2881,7 @@ pub(crate) mod tests {
         request.structural = None;
         let (control, events) = spawn(request, None, directory.path().join("prepared.json"), true);
         let saved = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-            Event::Saved(saved) => saved,
+            Event::Paused(saved) => saved,
             Event::Error(e) => panic!("{e}"),
             _ => panic!("Expected an initial checkpoint"),
         };
@@ -2738,6 +2892,102 @@ pub(crate) mod tests {
             }
         }
         saved
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    fn as_previous_refeff(saved: &SavedRun) -> SavedRun {
+        // Isolate the version check by keeping the request, digest, numerical
+        // states and random stream identical to a current checkpoint.
+        let json = serde_json::to_string(saved).unwrap().replace(
+            &format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/"),
+            "rexafs-prepared-refeff-0.4.0-v1/",
+        );
+        serde_json::from_str(&json).unwrap()
+    }
+
+    #[cfg(feature = "refeff-runner")]
+    #[test]
+    fn earlier_refeff_runs_can_be_exported_and_previewed_without_relabeling_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let current = run_to_completion(request(), None, directory.path().join("run.json"));
+        assert!(current.progress.completed > 0);
+        assert!(!current.progress.history.is_empty());
+        assert_eq!(current.refeff_version(), Some(REFEFF_VERSION));
+        assert!(current.incompatible_refeff().is_none());
+        let old = as_previous_refeff(&current);
+        let folder = export(directory.path(), &old, None, None).unwrap();
+        let path = folder.join("checkpoint.json");
+        let original = std::fs::read(&path).unwrap();
+        let loaded = load_run(&path).unwrap();
+        assert_eq!(loaded.incompatible_refeff(), Some("0.4.0"));
+        let mut project = Project {
+            saved: Some(Box::new(loaded.clone())),
+            ..Default::default()
+        };
+        project
+            .use_spectrum_ranges(
+                &spectrum(),
+                &PipelineParams {
+                    fft_kmin: Some(2.),
+                    fft_dk: Some(1.),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(project.draft.calibration_range, [-15., 8.]);
+        assert_eq!(project.draft.energy_refinement.bounds, [-15., 8.]);
+        assert_eq!(
+            project.saved.unwrap().request.problem,
+            loaded.request.problem
+        );
+        let report = std::fs::read_to_string(folder.join("REPORT.md")).unwrap();
+        assert!(report.contains("ReFEFF 0.4.0"));
+        assert!(report.contains("original app build"));
+        let (_refinement, updates) = diagnostics::spawn_refinement(
+            Box::new(loaded.clone()),
+            LocalRefinementSettings::default(),
+        );
+        let Err(error) = updates.recv_timeout(Duration::from_secs(60)).unwrap() else {
+            panic!("An old run must not be refined using different potentials");
+        };
+        assert!(error.contains("ReFEFF 0.4.0"));
+        let original_cache = loaded.request.cache_mib;
+        let request = loaded.request_with_cache(Some(128));
+        assert_eq!(loaded.request.cache_mib, original_cache);
+        assert_eq!(loaded.request_with_cache(None).cache_mib, None);
+        let mut calculator = PreparedRefeffCalculator::new(
+            request.calculator.clone(),
+            vec![request.problem.structures[0].configuration.clone()],
+            request.acceleration_settings().unwrap(),
+        )
+        .unwrap();
+        let Err(error) = search::Session::resume(loaded, &mut calculator) else {
+            panic!("An older calculator identity must not resume");
+        };
+        assert!(error.to_string().contains("ReFEFF 0.4.0"));
+        let new_path = directory.path().join("new.json");
+        let (control, events) = spawn(request, None, new_path.clone(), true);
+        loop {
+            match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Paused(_) => break,
+                Event::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+        let preview = load_run(&new_path).unwrap();
+        assert_eq!(preview.refeff_version(), Some(REFEFF_VERSION));
+        assert_eq!(preview.request.cache_mib, Some(128));
+        assert_eq!(preview.progress.completed, 0);
+        assert!(preview.progress.history.is_empty());
+        assert_eq!(preview.request.problem, old.request.problem);
+        assert_eq!(preview.request.settings, old.request.settings);
+        control.stop();
+        for event in events {
+            if let Event::Error(e) = event {
+                panic!("{e}");
+            }
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -2795,6 +3045,14 @@ pub(crate) mod tests {
         preview.applied_input = Some(diagnostics::input_key(&saved.request).unwrap());
         let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
         assert!(path.join("calibration-preview.json").is_file());
+        assert!(!preview.needs_refresh());
+        preview.result.calculator = preview.result.calculator.replace(REFEFF_VERSION, "0.4.0");
+        assert!(preview.needs_refresh());
+        let path = export(directory.path(), &saved, None, Some(&preview)).unwrap();
+        assert!(!path.join("calibration-preview.json").exists());
+        let old = as_previous_refeff(&saved);
+        let path = export(directory.path(), &old, None, Some(&preview)).unwrap();
+        assert!(path.join("calibration-preview.json").is_file());
     }
 
     #[cfg(feature = "refeff-runner")]
@@ -2804,21 +3062,14 @@ pub(crate) mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("recovery.json");
         let (control, events) = spawn(request.clone(), None, path.clone(), true);
-        let mut saw_initial = false;
-        loop {
-            match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-                Event::Progress(p) => {
-                    assert_eq!(p.completed, 0);
-                    saw_initial = true;
-                }
-                Event::Paused => break,
-                Event::Error(e) => panic!("{e}"),
-                _ => {}
-            }
-        }
-        assert!(saw_initial);
+        let initial = match events.recv_timeout(Duration::from_secs(60)).unwrap() {
+            Event::Paused(saved) => saved,
+            Event::Error(e) => panic!("{e}"),
+            _ => panic!("Preview must report the initial checkpoint and pause together"),
+        };
         let prepared = load_run(&path).unwrap();
         assert_eq!(prepared.progress.completed, 0);
+        assert_eq!(initial.progress.best, prepared.progress.best);
         control.resume(4);
         let saved = loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
@@ -2997,7 +3248,7 @@ pub(crate) mod tests {
         control.pause();
         loop {
             match events.recv_timeout(Duration::from_secs(60)).unwrap() {
-                Event::Paused => break,
+                Event::Paused(_) => break,
                 Event::Error(e) => panic!("{e}"),
                 _ => {}
             }

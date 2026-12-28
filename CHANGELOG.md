@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Desktop scattering, reverse Monte Carlo (RMC) fitting and the browser
+  scattering preview now use [ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0).
+  In **Results**, you can inspect and export a fit saved with ReFEFF 0.4.0
+  or choose **Preview new fit** to recalculate its starting model. Use the
+  original desktop build to continue the old run or refine its best structure.
+  The [0.2.17 release](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.17)
+  shipped with ReFEFF 0.4.0. You can adjust the cache before a new preview.
+  Cancelling a preview keeps the previous run available for recovery.
+  See [opening an older checkpoint](doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
+- RMC shows saved calibration estimates and their search-limit warnings even
+  when the engine has changed. New fits start with energy search bounds that
+  respect the spectrum's Fourier window. Saved settings remain unchanged.
+- New ReFEFF paths retain their engine version. The exported Methods draft
+  reports that version and flags older ReFEFF paths whose version is unknown.
 - Desktop numeric fields accept full-width input such as `２７` and the
   minus sign copied from plot labels. Single-line fields keep the cursor
   inside the new text when an input method replaces a selection.
@@ -18,7 +32,7 @@
   metrics and **Run details** are available to assistive technology. Failed
   checkpoint writes no longer present unsaved progress as a saved run.
 
-## 0.2.17 (release preparation)
+## 0.2.17 (2026-11-02)
 
 - Projects saved with **Link source files** now embed their FEFF calculation
   (path files, `feff.inp`, crystal and engine records), so reopening no longer

@@ -425,7 +425,7 @@ impl PreparedRefeffContext {
             .iter()
             .map(|v| format!("{v:02x}"))
             .collect();
-        let identity = format!("refeff-0.4.0/typed-path-v1/{hash}");
+        let identity = format!("refeff-{REFEFF_VERSION}/typed-path-v1/{hash}");
         let mut stats = calculator.stats();
         stats.full_calculations = 1;
         Ok(Self {
@@ -704,6 +704,9 @@ mod tests {
                 },
             )
             .unwrap();
+            assert!(context
+                .identity()
+                .starts_with(&format!("refeff-{REFEFF_VERSION}/typed-path-v1/")));
             let curves = CurveIndex::for_grid(&k, None);
             let mut sampled = Vec::new();
             for (moved, geometry) in [(false, &c), (true, &trial)] {

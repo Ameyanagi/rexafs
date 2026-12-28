@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "description": "A serial native ReFEFF 0.5.0 run of the unchanged upstream ZnSe EXAFS input reproduced the retained 0.4.0 outputs byte for byte. The paths below reuse those exact files. The comparison tests software agreement for this workflow only.",
+  "generatedAt": "2026-12-28T04:37:50.484930+00:00",
+  "host": "macOS-27.0.1-arm64-arm-64bit",
+  "refeff": {
+    "release": "https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0",
+    "version": "0.5.0",
+    "sourceCommit": "2ad69cc20bf601a2f51df5722f68beddbf4c1653",
+    "nativeBinarySha256": "407ac307845bfc389dda7cd90ab97914e041553dbbd1e56782ae70bba5a46857",
+    "rustCompiler": "rustc 1.95.0 (59807616e 2026-04-14)"
+  },
+  "identityEvidence": {
+    "url": "https://github.com/Ameyanagi/refeff/releases/download/v0.5.0/release-parity-evidence.zip",
+    "sha256": "06aed9c12f643710da7f2352c450425dc23de8d57aa803ebf307d1f5b4695cef",
+    "entry": "evidence.json",
+    "fields": [
+      "commit",
+      "provenance.rustBinarySha256",
+      "provenance.rustCompiler"
+    ],
+    "verification": "The executable SHA-256 matched the published evidence before execution. A fresh temporary directory held the input and output files."
+  },
+  "input": {
+    "url": "https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/crates/refeff/tests/data/znse.inp",
+    "sha256": "c2b4494b9a39306a8429d432990dd5e354ea87ba6abd999f23cefdccf6045576",
+    "attribution": "Unmodified ReFEFF test input. Preserve the upstream licensing and FEFF10 port notices; see the linked license. This historical ZnSe input includes one Kr scatterer in the first coordination shell.",
+    "license": "https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/LICENSE"
+  },
+  "command": [
+    "refeff",
+    "--threads",
+    "1",
+    "--json",
+    "run",
+    "--input",
+    "feff.inp",
+    "--output",
+    "native"
+  ],
+  "effectiveThreads": 1,
+  "comparison": {
+    "absoluteTolerance": 5e-08,
+    "relativeTolerance": 5e-05,
+    "rule": "abs(actual - reference) <= absoluteTolerance + relativeTolerance * abs(reference)",
+    "scope": "Every numeric column in chi.dat and xmu.dat; headers and elapsed times are excluded.",
+    "source": "https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/wasm/tests/runtime.test.mjs"
+  },
+  "outputs": {
+    "chi.dat": {
+      "sha256": "5c8e115fbd713973c239424ba8b10361b380235ffccd6dd06f71a988d2c6ae91",
+      "numericRows": 401,
+      "path": "../refeff-0.4.0/chi.dat"
+    },
+    "xmu.dat": {
+      "sha256": "0d02e9984067932e34063a0e60c1bd8c879b62ded100a8675751f9a3738ab3b7",
+      "numericRows": 401,
+      "path": "../refeff-0.4.0/xmu.dat"
+    }
+  }
+}

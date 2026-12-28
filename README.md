@@ -30,7 +30,7 @@ series.
 |---|---|---|
 | Desktop analysis, fitting and plots | [Download the latest release](https://github.com/Ameyanagi/rexafs/releases/latest) | [Desktop installation](#install-the-desktop) |
 | Spectrum processing in the browser | [Analyze a spectrum](https://rexafs.com/app/) | [WASM scope and limitations](website/src/content/docs/docs/libraries/webassembly.md) |
-| ReFEFF in the browser | [Calculate scattering](https://rexafs.com/app/scattering/) | [ReFEFF 0.4.0 integration](doc/webassembly.md#refeff-040-integration) |
+| ReFEFF in the browser | [Calculate scattering](https://rexafs.com/app/scattering/) | [ReFEFF 0.5.0 integration](doc/webassembly.md#refeff-050-integration) |
 | Python / Jupyter with NumPy | `uv add rexafs` | [Python guide](py-rexafs/README.md) |
 | TypeScript / JavaScript, Node or browser | `bun add rexafs` | [TypeScript guide](js-rexafs/README.md) |
 | Rust applications | `cargo add rexafs` | [Rust API](https://docs.rs/rexafs) |
@@ -38,7 +38,7 @@ series.
 Python supports CPython 3.10–3.14. Node requires version 22 or newer.
 Prebuilt Python wheels and the npm Wasm package do not require a Rust compiler.
 Browser processing uses the source-checkout engine; scattering loads ReFEFF
-0.4.0 separately. Both operate on local files without uploading them. Website
+0.5.0 separately. Both operate on local files without uploading them. Website
 deployment is separate from the versioned packages.
 Use a Python virtual environment to keep project dependencies separate:
 

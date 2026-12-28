@@ -42,7 +42,7 @@ Sponsorship supports ongoing development and maintenance; stars help others disc
   developer record of reviewed areas, corrections, checks and scope limits.
 - [Documentation and API priorities](documentation-api-roadmap.md): concise
   website ownership, binding improvements and ARM64 distribution work.
-- [WebAssembly assessment](webassembly.md): browser processing and ReFEFF 0.4.0,
+- [WebAssembly assessment](webassembly.md): browser processing and ReFEFF 0.5.0,
   historical compile probes and remaining portability work.
 
 ## Release and migration

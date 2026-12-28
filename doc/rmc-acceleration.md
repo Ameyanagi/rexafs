@@ -12,17 +12,21 @@ reported by `RefeffCacheStats`.
 reference absorber. It retains typed phase tensors, radial transition factors,
 Legendre normalization and the GENFMT driver setup. Later explicit paths call
 the public ReFEFF numerical kernels directly, without rerunning those stages or
-creating intermediate files. This uses locked ReFEFF facade 0.4.0 and core/engine/I/O
-0.3.0; it does not require modifications to the dependency or registry sources.
+creating intermediate files. The source checkout uses the published
+[ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0)
+library and 0.4.0 component crates.
 
 The adapter is implemented in
 [`prepared.rs`](../crates/rexafs/src/xafs/rmc/prepared.rs). It calls
 `genfmt_ordinary_path_evaluation_from_driver_setup`, the I/O handoff adapters,
 `remove_phase_jump`, and `terp1` from [ReFEFF](https://github.com/Ameyanagi/refeff).
-The dependency was checked against the live registry on 2026-09-17 and updated
-to [ReFEFF 0.4.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.4.0), published
-2026-09-13. Older 0.3.0 checkpoints intentionally fail the backend identity check.
-It implements ordinary EXAFS summation with S₀²=1, no extra Debye–Waller factor,
+The earlier [0.4.0 integration](https://github.com/Ameyanagi/refeff/releases/tag/v0.4.0)
+replaced 0.3.0 in September 2026. Each upgrade changes the calculator identity.
+The [0.5.0 potential corrections](https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/README.md#L421-L424)
+can change calculated spectra, so exact continuation requires the original
+backend. See [opening an older checkpoint](rmc-desktop-workflow.md#opening-an-older-checkpoint).
+
+The adapter implements ordinary EXAFS summation with S₀²=1, no extra Debye–Waller factor,
 and no FF2X energy corrections. RMC applies calibrated S₀² and ΔE₀ outside this
 adapter. Linear polarization is retained in the prepared context.
 
@@ -163,6 +167,10 @@ Preparation remains a separate cost;
 do not report a warm cache hit as end-to-end RMC performance.
 
 ## Validation and reproducible timing
+
+The [ReFEFF 0.5.0 release comparison](validation/2026-12-28-refeff/README.md)
+reports setup and search times, CPU time and memory use. It checks all
+10,000 copper attempts, the calculator identity and recovery from disk.
 
 [`rmc_path_benchmark.rs`](../crates/rexafs/examples/rmc_path_benchmark.rs) constructs
 a 48-atom, 2×2×2 Cu₂O cell, selects a Cu absorber, displaces one neighboring O,

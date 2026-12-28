@@ -92,6 +92,11 @@ impl Session {
         saved: SavedRun,
         calculator: &mut PreparedRefeffCalculator,
     ) -> Result<Self, RmcError> {
+        if let Some(version) = saved.incompatible_refeff() {
+            return Err(RmcError::Invalid(format!(
+                "This run used ReFEFF {version}. Use the original app version to resume or refine it."
+            )));
+        }
         // A live session needs mutable state. Move a uniquely owned snapshot
         // and copy only when another owner retains the recovery checkpoint.
         Ok(match Arc::unwrap_or_clone(saved.checkpoint) {

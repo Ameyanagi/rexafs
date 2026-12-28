@@ -5,6 +5,32 @@ The December 27, 2026 refresh used Cargo's Rust-compatible resolution and
 retained the shared Zed revision. See the [manifest](../Cargo.toml) and
 [lockfile](../Cargo.lock) for package requirements and resolved versions.
 
+## ReFEFF update on 28 December 2026
+
+The native `refeff-runner` feature uses the published
+[ReFEFF 0.5.0](https://github.com/Ameyanagi/refeff/releases/tag/v0.5.0)
+library with the `exafs` feature and 0.4.0 component crates. On Apple Silicon,
+[ReFEFF's linear algebra library](https://github.com/Ameyanagi/refeff/blob/2ad69cc20bf601a2f51df5722f68beddbf4c1653/crates/refeff-linalg/Cargo.toml#L29-L34)
+links Apple Accelerate. The optional ReFEFF GPU solver stays disabled.
+The [browser integration](webassembly.md#refeff-050-integration) verifies the
+separate WebAssembly archive from the same release.
+
+When updating the native pin, keep [`REFEFF_VERSION`](../crates/rexafs/src/xafs/rmc/mod.rs)
+and the [benchmark component version](../crates/rexafs/examples/rmc_benchmark.rs)
+in sync with Cargo. Run `python scripts/check-release-version.py` to check
+the labels, the exact pin and the presence of one locked version of each
+of the five ReFEFF packages. Rust CI and the release-version pre-commit
+hook run the same check. Check [saved fit compatibility](rmc-desktop-workflow.md#opening-an-older-checkpoint)
+before changing calculator identities.
+
+The exact `=0.5.0` requirement selects the public Rust package. Its
+[manifest](https://docs.rs/crate/refeff/0.5.0/source/Cargo.toml) allows
+compatible updates of the component crates. An application that embeds
+rexafs resolves those dependencies in its own lockfile. Keep that file
+and build with `cargo build --locked` to repeat the resolution. A direct
+dependency that requires a different 0.5.x release can conflict with the
+exact pin. Review and update the requirements together in that case.
+
 ## Compatibility constraints
 
 | Dependency | Selected line | Reason |

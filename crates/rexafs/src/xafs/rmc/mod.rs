@@ -107,6 +107,14 @@ pub use workflows::*;
 use crate::structure::Edge;
 use serde::{Deserialize, Serialize};
 
+/// Version of the ReFEFF library pinned for native scattering calculations.
+///
+/// Available with `refeff-runner`. RMC records this version in calculator
+/// identities because a change in the potentials can change move acceptance.
+/// Continue an existing checkpoint with the same build that created it.
+#[cfg(feature = "refeff-runner")]
+pub const REFEFF_VERSION: &str = "0.5.0";
+
 /// Validation or calculation failure. Calculator failures abort the run instead
 /// of being counted as rejected moves, which would bias the proposal process.
 /// Stateful sessions preserve their accepted/best states and RNG on failure.

@@ -129,11 +129,17 @@ fn absorber_and_path_parallelism_preserve_exact_sums_and_rejected_trial_recovery
     assert!(!legacy.parallel_paths);
     let restored = PreparedRefeffCalculator::new(options, vec![original], legacy).unwrap();
     assert_eq!(restored.identity(), serial.identity());
+    assert!(restored
+        .identity()
+        .starts_with(&format!("rexafs-prepared-refeff-{REFEFF_VERSION}-v1/")));
 }
 
 #[test]
 fn real_refeff_changes_with_geometry_and_returns_to_original() {
     let mut calc = calculator();
+    assert!(calc
+        .identity()
+        .starts_with(&format!("rexafs-rmc-v2/refeff-{REFEFF_VERSION}/")));
     let mut config = dimer();
     let k: Vec<_> = (0..21).map(|i| 3.0 + i as f64 * 0.3).collect();
     let first = calc.calculate(&config, 0, Edge::K, &k).unwrap();

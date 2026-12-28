@@ -16,6 +16,12 @@ Use **Publish** to adjust figures and captions, save individual PNG/SVG files, o
 | `batch-results.csv` | Batch results when available; the manifest flags stale results |
 | `README.md`, `manifest.json` | Figure index and any incomplete exports |
 
+In the unreleased desktop build, [new ReFEFF calculations](../crates/rexafs-gui/src/feffgen.rs)
+record the engine version in `engine.txt`. The [Methods draft](../crates/rexafs-gui/src/publication/methods.rs)
+reads that record from the path directory. For older paths labeled only
+`ReFEFF`, it reports that the version was unrecorded. Check the original
+calculation records before citing a version.
+
 Scope is the current spectrum, marked spectra, assigned fit spectra and recorded results. In the unreleased composer export, all named recipes follow the single figures with their names and captions. Recipe samples resolve from the current workspace, including unmarked or uncached groups and groups absent from the saved project. This does not expand the saved project's normal source scope; static figures and matplotlib data retain those plotted curves. Failed recipes and missing panels appear in export notices while other recipes continue. See the [publication editor guide](publication.md) for file naming and source requirements. **Copy Markdown** copies the analysis record without exporting figures. These assets also provide context that an external LLM can read.
 
 An existing destination is never overwritten. The project uses the selected storage mode. **Include source files** is the default in the Save dialog and embeds compressed original spectra. **Link source files** keeps relative links to spectra. Both modes retain the FEFF calculation. Its metadata header records sources and checksums. Full processed arrays are included. Archived fit statistics remain exportable when their plot arrays are unavailable; the manifest reports the missing figures. Auto requests and historical settings are explicitly distinguished from current, resolved values. The methods text is a draft, not an invented experimental record.
