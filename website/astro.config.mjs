@@ -4,6 +4,7 @@ import starlight from '@astrojs/starlight';
 import remarkMath from 'remark-math';
 import rehypeKatex from 'rehype-katex';
 import baseLinks from './scripts/base-links.mjs';
+import packageVersions from './scripts/package-versions.mjs';
 
 const site = process.env.SITE_URL || 'https://ameyanagi.github.io';
 const base = process.env.SITE_BASE || '/rexafs';
@@ -30,5 +31,5 @@ export default defineConfig({
       { label: 'Stable API reference', collapsed:true, items:[{autogenerate:{directory:'docs/reference/stable',collapsed:true}}] },
       { label: 'Next API · unreleased', collapsed:true, items:[{autogenerate:{directory:'docs/reference/next',collapsed:true}}] },
     ],
-  })],
+  }), packageVersions],
 });

@@ -248,6 +248,15 @@ Pull requests build and test; only `main` deploys to the `github-pages` environm
 The Pages publishing source must be **GitHub Actions**. No generated `dist/` or
 `gh-pages` branch is committed.
 
+## Package versions on the public site
+
+Cloudflare can mistake a package name followed by `@` and a version for an
+email address. The [build hook](scripts/package-versions.mjs) marks the
+published package specifier with [Cloudflare's HTML comments](https://developers.cloudflare.com/waf/tools/scrape-shield/email-address-obfuscation/#prevent-cloudflare-from-obfuscating-email).
+This keeps the commands readable without JavaScript and preserves the text
+used by copy buttons. After deployment, check the commands on the download
+page and in the installation guide with JavaScript disabled.
+
 ## Domain and deployment paths
 
 The repository's Pages custom domain is `rexafs.com`; its Actions variables are
