@@ -9,7 +9,7 @@ fast X-ray absorption spectroscopy (XAS) analysis in a small package. It support
 text/XDI spectra, CIF/XYZ structures and CSV/SVG/PNG exports, with desktop tools
 for scattering calculations, joint fits and measurement series.
 
-This manual covers **stable 0.2.18** on the desktop and in Python, TypeScript and
+This manual covers **stable 0.3.0** on the desktop and in Python, TypeScript and
 Rust. The browser previews offer [spectrum processing](/app/) from the
 source checkout and [ReFEFF 0.6.0 scattering](/app/scattering/) through
 a separate WebAssembly engine.
@@ -71,8 +71,9 @@ capabilities below, with optional features where indicated.
 | Optional analysis assistant | Yes | — | — | — |
 
 In Rust, enable `refeff-runner` for [ReFEFF calculations](/docs/libraries/rust/#optional-features)
-in RMC. For a desktop gradient fit, use one unpolarized spectrum and a fixed
-theoretical energy shift.
+in RMC. For a [desktop gradient fit](/docs/desktop/rmc/#try-a-gradient-fit),
+use one unpolarized spectrum. New fits refine the theoretical energy
+shift ΔE₀. Choose **Fixed** if you already have a calibration.
 
 Use the [API version guide](/docs/reference/) to select documentation matching
 your installed package. **Next** documents the source checkout.

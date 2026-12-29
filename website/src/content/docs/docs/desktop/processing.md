@@ -4,7 +4,7 @@ description: "Use normalization, AUTOBK, forward and inverse transforms."
 audience: user
 ---
 
-This guide describes **rexafs 0.2.18**. Screenshots use public Cu measurements
+This guide describes **rexafs 0.3.0**. Screenshots use public Cu measurements
 and identify the version that produced them. Captures from 0.2.14 and earlier
 show separate Normalize, Background and Transform stages. Select an image
 for the full, unedited window. See
@@ -32,7 +32,7 @@ committed value remains in use until a valid entry is committed. Choose
 **Restore previous value** to cancel the edit, or **Use Auto** when an automatic
 value is available.
 
-In 0.2.18, [numeric fields](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs-gui/src/widgets/numeric_field.rs)
+In 0.3.0, [numeric fields](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/widgets/numeric_field.rs)
 accept full-width digits such as `２７` and the minus sign `−` copied from a
 plot. Enter the number alone, without a unit or thousands separator.
 
@@ -69,9 +69,11 @@ the Fourier magnitude
 $|\chi(R)|$. The **norm/flat** toggle switches the normalized plot between
 normalized and flattened absorption. All four plots come from the same
 processing result and update together after any edit, so the effect of a
-normalization or background change on $\chi(R)$ is visible immediately. To
-enlarge a plot, choose the enlarge button in its header or double-click its
-title; the same button, a double-click or Esc restores the grid.
+normalization or background change on $\chi(R)$ is visible immediately.
+
+If the axis labels overlap in a narrow window, double-click the plot title
+or choose [**Enlarge this plot**](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/app/shell/center.rs#L1196-L1204)
+in its header. Press **Esc** to return to the grid.
 
 The view selector in the plot bar offers **Linked plots**, **χ(q)**, which shows
 the back-transformed signal alone, and **Wavelet**. Other plot bar controls set
@@ -361,7 +363,7 @@ refines the displayed R grid without increasing experimental resolution. For
 Kaiser–Bessel, $dk$ also affects the window shape, so it is not only a taper width.
 The [processing equations](/docs/science/processing/) define the units and scaling.
 
-In 0.2.18, a [Kaiser–Bessel window](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fourier_window.rs)
+In 0.3.0, a [Kaiser–Bessel window](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fourier_window.rs)
 with zero width gives every sample inside the selected interval, including
 its endpoints, a weight of one. Samples outside receive zero weight. This
 applies to the forward width $dk$ in Å⁻¹ and the inverse width $dR$ in Å.
@@ -424,7 +426,7 @@ labels and independent x/y coordinates. Different grids are not interpolated to
 a shared grid. Zoom does not trim the exported curves. A sampled preview exports
 only its plotted subset. For a complete comparison, choose **Plot all**, wait for
 loading to finish and check that every requested spectrum appears on that plot.
-In 0.2.18, [comparison limits](/docs/desktop/import/) cap **Plot all** at
+In 0.3.0, [comparison limits](/docs/desktop/import/) cap **Plot all** at
 2,048 spectra. If a plot reports missing curves, inspect the reasons and
 export smaller selections as needed.
 CSV uses a long table (`series_index`, `series`, `point`, `x_label`, `y_label`, `x`, `y`), with blank

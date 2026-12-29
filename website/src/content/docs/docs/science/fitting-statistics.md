@@ -4,7 +4,7 @@ description: "Interpret residuals, independent information, covariance and R-fac
 audience: user
 ---
 
-In rexafs 0.2.18, Rust and the desktop can fit a scattering-path model to
+In rexafs 0.3.0, Rust and the desktop can fit a scattering-path model to
 the processed extended X-ray absorption fine structure (EXAFS) signal
 $\chi(k)$. The statistics below apply to these path fits. The
 [RMC workspace](/docs/desktop/rmc/) uses a separate score for atomic
@@ -20,7 +20,7 @@ scattering, it is half the full closed path length. Changing a path parameter
 adjusts this reference calculation; it does not recalculate the electronic
 structure or relax atomic coordinates. The scattering interpretation follows
 [Rehr and Albers (2000)](https://doi.org/10.1103/RevModPhys.72.621); the exact
-expression below is traced to [path_model.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/path_model.rs).
+expression below is traced to [path_model.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/path_model.rs).
 
 | Path parameter | Meaning and units | Loaded-path default |
 |---|---|---|
@@ -83,7 +83,7 @@ for at most three samples) and extrapolates the end polynomial pieces
 outside tabulated coverage. Keep the shifted wave numbers within the
 tabulated range when possible. Near zero, numerical guards regularize the
 energy, momentum, mean-free-path and distance denominators. The
-[path calculation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/path_model.rs#L225-L288)
+[path calculation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/path_model.rs#L225-L288)
 sets the first real sample $\chi_0$ to $2\chi_1-\chi_2$ even on a grid that
 starts above zero. The indices count samples from zero. These are numerical
 conventions. `FeffFlavor::Feff85L` selects the supported
@@ -108,17 +108,17 @@ parameter appears in several datasets' models; a local parameter appears only
 where assigned. Concatenating the residuals couples datasets through their
 shared parameters. Independent batch fits instead solve separate problems.
 The implementation is in
-[solver.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/solver.rs) and
-[transform.rs](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs); the
-[multiple-spectrum guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/joint-fitting.md) describes the user controls.
+[solver.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/solver.rs) and
+[transform.rs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs); the
+[multiple-spectrum guide](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/joint-fitting.md) describes the user controls.
 
 With the trust-region dog-leg solver, rexafs applies each independent
 parameter's bounds to the starting cost, trial residuals and returned fit.
 For example, if the initial amplitude is 0.5 and the allowed range is
 0.7–1.0, the solver starts at 0.7 while `init_value` remains 0.5.
-See the [bounded amplitude example](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/solver.rs#L1251-L1284).
+See the [bounded amplitude example](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/solver.rs#L1251-L1284).
 
-In 0.2.18 the [solver](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/solver.rs#L87-L123)
+In 0.3.0 the [solver](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/solver.rs#L87-L123)
 evaluates dependent parameters at the final fitted values. Each retains
 its formula in `expr` and its result in `value`. Its `stderr` is absent
 because the covariance matrix covers only independently varied parameters.
@@ -132,26 +132,26 @@ convention is implemented by `larch_chiq`; it differs from the processing
 library's real, Hermitian `ifft()`. A magnitude-only R-space comparison is not
 the objective used by `FitSpace::R`.
 
-The [default `FeffFitTransform`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/types.rs)
+The [default `FeffFitTransform`](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/types.rs)
 has k = 0–20 Å⁻¹, R = 1–3 Å, $w=2$ and 2048 FFT points. Set the ranges to
 the usable measured interval. Fitting accepts a nonnegative real weight
 directly. The processing FFT floors its weight to an integer. Multiple weights
 add residual blocks without multiplying the independent-information estimate.
 
-In 0.2.18, leave `kstep=None` (the default) to infer each dataset's spacing
+In 0.3.0, leave `kstep=None` (the default) to infer each dataset's spacing
 in Å⁻¹, including in joint fits. The
-[fit transform](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs#L150-L191)
+[fit transform](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs#L150-L191)
 divides the difference between the last and first k values by the number
 of intervals. Supply finite, nonnegative, uniformly increasing samples.
 Each interval and any explicit `kstep` must match that spacing within one
 part per million. The fit does not resample $\chi(k)$.
 
 For a first sample $k_0$ in Å⁻¹, the
-[fit FFT](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs#L252-L276)
+[fit FFT](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs#L252-L276)
 applies the phase factor $\exp(-2ik_0R)$ at Fourier distance $R$ in Å,
 where $i^2=-1$. This accounts for a nonzero origin. The back-transform
 starts at zero and uses the measured k spacing. The
-[R interval](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs#L314-L373)
+[R interval](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs#L314-L373)
 includes bins at both limits and can extend beyond the usual 10 Å plot
 range. An interval outside the Fourier grid or containing no bins raises
 an error.
@@ -197,12 +197,12 @@ scale is a calibrated uncertainty with units appropriate to every weighted
 representation. Positive floors of $10^{-12}$ prevent zero divisors, but do
 not make arbitrary scales a measurement-noise model. Fits, residuals and
 `estimate_noise()` use the prepared grid spacing. The
-[standalone helpers](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs#L446-L485)
+[standalone helpers](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs#L446-L485)
 `epsilon_r_for_kweight()` and `epsilon_r_from_epsilon_k()` receive no grid.
 Set `kstep` explicitly for these helpers whenever the spacing differs from
 their 0.05 Å⁻¹ fallback.
 
-[`estimate_noise()`](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/fitting/transform.rs#L682-L730)
+[`estimate_noise()`](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/fitting/transform.rs#L682-L730)
 measures the root mean square per real/imaginary component using available
 bins in the high-R interval 15–30 Å, corrected by the mean k-window. If
 there are no usable bins, supply noise separately or prepare a finer k grid.
@@ -290,7 +290,7 @@ The implementation scales the inverse normal matrix by **raw** $S$, not by
 $\chi^2_{\mathrm{reported}}$. Covariance element $C_{ij}$ has units equal to
 the product of the units of parameters $i$ and $j$; a standard error has the
 same units as its parameter. It is not automatically a 95% confidence interval.
-The [least-squares derivation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/supportinginfo/uncertainty.md) explains the
+The [least-squares derivation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/supportinginfo/uncertainty.md) explains the
 Jacobian approximation and its assumptions. SciPy likewise distinguishes an
 inverse-curvature estimate from variance-scaled covariance in its
 [`leastsq` documentation](https://docs.scipy.org/doc/scipy/reference/generated/scipy.optimize.leastsq.html).
@@ -306,7 +306,7 @@ estimates can compensate for each other locally. In rexafs, rows and columns
 follow `varying_names`. Covariance can be absent when the inverse cannot be
 formed; a finite matrix can still be poorly conditioned. Bounds, nonlinear
 parameter dependence and systematic errors can make local symmetric errors
-misleading. See [likelihood and limitations](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/supportinginfo/uncertainty2.md).
+misleading. See [likelihood and limitations](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/supportinginfo/uncertainty2.md).
 
 ## R-factor
 

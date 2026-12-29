@@ -7,13 +7,13 @@ audience: user
 [Try the browser workspace](/app/) for local processing without installation.
 
 All three libraries use the Rust numerical engine. These guides cover
-**rexafs 0.2.18**.
+**rexafs 0.3.0**.
 
 | Library | Best for | Install |
 |---|---|---|
-| [Python](/docs/libraries/python/) | NumPy, Jupyter and analysis scripts | `uv add rexafs==0.2.18` |
-| [TypeScript / JavaScript](/docs/libraries/typescript/) | Node applications and browser tools | `bun add rexafs@0.2.18` |
-| [Rust](/docs/libraries/rust/) | Native applications, parallel groups, structures and fitting | `cargo add rexafs@0.2.18` |
+| [Python](/docs/libraries/python/) | NumPy, Jupyter and analysis scripts | `uv add rexafs==0.3.0` |
+| [TypeScript / JavaScript](/docs/libraries/typescript/) | Node applications and browser tools | `bun add rexafs@0.3.0` |
+| [Rust](/docs/libraries/rust/) | Native applications, parallel groups, structures and fitting | `cargo add rexafs@0.3.0` |
 
 The commands assume an existing project. The Python and TypeScript guides
 show how to process the same measured copper spectrum.

@@ -15,7 +15,7 @@ Open **Fit**. In the **Method** menu, choose **Path fitting**. Open
 In **Calculate**, select Cu as absorber, the K edge, an 8 Å radius
 and **ReFEFF**. Choose **Calculate paths** and wait for completion.
 
-The 0.2.18 desktop offers ReFEFF 0.6.0 and FEFF10. See the
+The 0.3.0 desktop offers ReFEFF 0.6.0 and FEFF10. See the
 [Windows ARM64 requirement](/docs/getting-started/install/#arm64-availability).
 Record the engine and version with your calculation.
 

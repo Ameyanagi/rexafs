@@ -4,7 +4,7 @@ description: "Fit atomic coordinates, inspect the spectrum and continue with rev
 audience: user
 ---
 
-In **rexafs 0.2.18**, choose **Fit → Method → RMC** to fit the positions of
+In **rexafs 0.3.0**, choose **Fit → Method → RMC** to fit the positions of
 atoms in a structure. Start with a processed spectrum and a periodic model.
 For a first try, select **Open Cu example**, then choose **Cu · Copper** in
 **1 · Structure**.
@@ -30,42 +30,83 @@ spectrum processing. Atomic refinement runs in the desktop app or Rust.
 ## Try a gradient fit
 
 1. Choose **Use structure →** and check the atom count in **2 · Supercell**.
-   In **3 · Fit settings**, check the absorber, edge, fit ranges, constraints
-   and calibration. Keep **ΔE₀** fixed and use unpolarized scattering.
-2. Select **RMC**, **Gradient starts → 1** and **Refinement passes → Off**.
-   Choose **Gradient fit**. The app checks the proposed coordinates against
-   all configured paths and penalties before it keeps an improvement.
-3. In **4 · Results**, compare the experimental and fitted curves.
-   The gradient fit ends before the first Monte Carlo move. **Start RMC →**
-   continues from the retained structure. **Run RMC →** in **Fit settings**
-   begins a separate fit from the input.
+   In **3 · Fit settings**, select **RMC** and use unpolarized scattering.
+   Check the absorber, edge, fit ranges, constraints and calibration.
+2. For a first fit, keep the new desktop defaults of **Gradient paths → Single + double**,
+   **Gradient starts → 1**, **Structure passes → 4** and **ΔE₀ → Refine**.
+   If you know the theoretical energy shift, enter it in **Fit ΔE₀ (eV)**
+   and choose [**Fixed**](#energy-refinement).
+3. Choose **Gradient fit**. In **4 · Results**, compare the measured spectrum
+   with the best calculation. Each proposed structure must satisfy the
+   constraints and lower the full score, including structural penalties,
+   before the app keeps it.
+4. You can [export this fit](#export-a-result) with zero Monte Carlo attempts.
+   To explore random moves from the retained structure and shift, choose
+   **Start RMC →** in **Fit plots**. **Run RMC →** in **Fit settings** starts
+   a new run from the input structure.
 
-For more refinement before RMC, select **4** or **32** additional passes
-and run the gradient fit again. Each pass updates the scattering estimate
-at the latest improvement, tries up to 64 steps and checks the full score.
-The fit stops at the target, at the limit, or when a pass fails to improve
-the score. Increasing the limit can fit measurement noise. Compare the
-prediction with an independent scan and check the pair distances.
+### Follow the full checks
 
-For the [measured copper example](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/validation/2026-12-28-gradient/README.md#how-many-passes-should-i-try),
+The measured Fourier magnitude appears first. Check 0 scores the starting
+structure after any initial energy calibration. The run bar then counts
+**Derivatives** (how the signal changes as atoms move), **Trial moves**
+using that estimate and absorber sites during a **Full check**. Only full
+checks add scores to the plot. A shorter retry can add another check in
+the same pass. The spectrum and shift stay with the best score even when
+the latest score is worse.
+
+[![Live copper fit showing the fall in objective through check 4 and the measured and fitted Fourier magnitudes](/screenshots/0.3.0/desktop-progress.png)](/screenshots/0.3.0/desktop-progress.png)
+
+*In this [development build](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-path-gradients/README.md#desktop-progress-through-5-å),
+the fourth extra pass is calculating derivatives. The 11.29% residual
+covers only 4–5 Å. This example held ΔE₀ at 0 eV and predates the separate
+[residuals](#check-the-outer-fit) and energy readout in 0.3.0.
+[Capture details](/licenses/#desktop-030-captures).*
+
+**Cancel gradient fit** discards the preview and restores the previous
+saved result, if any. Before starting RMC, use **Results → Gradient progress**
+to review a completed fit, including one reopened from a checkpoint.
+The live plot covers all starts. The saved plot shows the selected start
+and extra passes, or the first start if none improved the score.
+Once Monte Carlo moves begin, use **Convergence** to follow the chain.
+
+### Choose the gradient paths
+
+Use **Gradient paths** to choose which scattering paths guide changes
+to the coordinates. Keep the same input, seed and scoring limits when
+comparing these choices.
+
+| Choice | How it guides a move |
+|---|---|
+| **Single + double** | The default uses distances from two-leg paths and adds sensitivity to bond angles through three-leg triangles. |
+| **Single** | Use distances alone, as in 0.2.18. Longer paths stay fixed during each approximate search. |
+| **Top 95%** | Keep all pairs and select longer paths per absorber to cover 95% of estimated distance sensitivity, including ties. This can miss angular effects. |
+| **All** | Use every varying path within the limits. Expect more work per pass, especially for large radii. |
+
+Every full check still scores all configured paths. **Path radius R_eff (Å)**
+limits half the total length of a closed path and defaults to 4 Å.
+**Maximum path legs** defaults to **4**. Reducing it to **3** removes
+four-leg paths even from the score. At **2**, only single scattering is
+available, whatever gradient option you choose. See the
+[path calculations and limits](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-gradient.md#choose-the-gradient-paths).
+
+### Choose starts and structure passes
+
+Choose **8** or **32** starts to try different small perturbations of the
+same input. Their spread measures sensitivity to initialization. To assess
+measurement uncertainty, use [independent scans](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-gradient.md#estimate-variability-from-repeated-data).
+
+Extra **Structure passes** refine only the best accepted start. Choose **Off**
+for a quick fit or allow up to **4** or **32** extra passes. Each pass
+updates the scattering estimate and tries up to 64 approximate steps.
+The fit stops at the target, at the limit or when a pass fails to improve
+the full score. Increasing the limit can fit noise. Check the pair distances
+and compare the prediction with another scan.
+
+In a [0.2.18 copper comparison](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/validation/2026-12-28-gradient/README.md#how-many-passes-should-i-try),
 one start with four passes gave a lower score in less time than eight
 starts without extra passes on all six seeds. This comparison used one
-spectrum. A different structure can benefit from exploring more starts.
-
-[![Measured copper data, the input model and the retained fit after four passes](/screenshots/0.2.18/refined-results.png)](/screenshots/0.2.18/refined-results.png)
-
-*Packaged 0.2.18 development build on Apple Silicon. The measured 150 K
-copper foil example uses 256 sites. The checked score fell from 3.333 to
-0.0612 after one start and to 0.0389 after four extra passes. This is a
-workflow example. The run has no Monte Carlo history yet.*
-
-Choose **8** or **32** starts to try different starting positions. Additional
-passes refine only the best accepted start. The variation between these
-starts measures sensitivity to initialization. For measurement uncertainty
-use [independent scans](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md#estimate-variability-from-repeated-data).
-The export includes the start and pass history in `gradient-fit.json`.
-See the [gradient guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md)
-for the approximation, bounds and stopping rules.
+spectrum and the earlier **Single** model.
 
 ## Prepare the spectrum and structure
 
@@ -77,27 +118,26 @@ for the approximation, bounds and stopping rules.
 3. In **Supercell**, edit repeat counts and inspect the live preview. **Use
    suggested size** accounts for cluster radius and the allowed displacement.
    Larger cells cost more to calculate. Invalid edits preserve the last valid
-   preview and block a new run; preview updates do not calculate scattering.
+   preview and block a new run. Preview updates do not calculate scattering.
 4. Check absorber, edge, cluster/path radii, maximum path legs and constraints.
    Blank absorber indices use all atoms of the selected element. Fixed atom
    indices are zero based. Pair minimum distances accept entries such as
    `Cu-O=1.5, Cu-Cu=2.0`, in Å.
 5. In **Fit settings**, inspect calibration, k/R ranges, k weight and the
-   attempt budget. Select **Preview initial fit** and compare its curves with
-   experiment before choosing **Run RMC**.
+   attempt budget. Select **Preview initial fit** to compare the initial
+   curves with experiment. Choose **Start optimization** to continue from
+   the preview, or return to **Fit settings** to revise the inputs.
 
 New jobs start with 10,000 attempts, automatic moves beginning at 0.05 Å,
 numerical Metropolis tolerance 0.001, a 0.2 Å displacement envelope, 1 Å global
 minimum distance and atom 0 as an anchor. These are editable starting values,
-not a physical model or a convergence guarantee. S₀² stays fixed during RMC;
-ΔE₀ can remain fixed or be refined periodically. Calibrate both for the sample.
-The Metropolis tolerance controls acceptance of worse trial scores; it is not a
-measured thermodynamic temperature. Older saved runs retain their settings.
+so check that the distances and constraints suit your sample. The Metropolis
+tolerance controls acceptance of worse trial scores. It has no direct
+interpretation as a thermodynamic temperature. Older runs retain their settings.
 
-The signed-release example below uses public room-temperature Cu data,
+The signed 0.2.12 example below uses public room-temperature Cu data,
 32 periodic Cu sites, k = 2–12 Å⁻¹ and R = 1.5–3.5 Å. Auto resolves to ten
-workers on the capture machine. Its short run tests the workflow; it does not
-establish a calibrated structure.
+workers on the capture machine. Its short run illustrates the workflow.
 
 ## Fit ranges and the background
 
@@ -105,33 +145,27 @@ The upper right of each RMC page shows the next available action.
 **Preview initial fit** checks the input. **Gradient fit** can move atoms.
 Inspect the result before you continue or run the full search at once.
 
-New jobs copy the Process › Transform windows, widths and forward sampling as well as k bounds
-and weight. Explicit Back FT R bounds are used; otherwise the starting R range
-is Rbkg + 0.15 Å to max(4 Å, Rbkg + 1.15 Å). **Use spectrum ranges** copies these
-settings again after processing edits. It does not retarget a saved run. ReFEFF
-coverage expands for the fit window and ΔE₀, up to the adapter's 30 Å⁻¹ limit,
-with actual returned support checked. Missing theory is rejected rather than
-extrapolated. The [workflow guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-desktop-workflow.md)
-explains these settings.
+New jobs copy the spectrum’s **Process → Transform** windows, widths,
+sampling, wave number (k) bounds and weight. Choose one integer k weight
+from 0 through 3. The desktop uses explicit **Back FT** distance (R) bounds
+when available. Otherwise the interval starts **0.15 Å above the saved
+AUTOBK background cutoff (Rbkg)** and ends at the larger of 4 Å and
+Rbkg + 1.15 Å. R minimum must be at least Rbkg because background removal
+can introduce artifacts at shorter distances.
 
-The default objective minimizes the normalized sum of squared **real and
-imaginary R-space residuals**, using the same Fourier mapping as native path
-fitting. The magnitude plot is a diagnostic; matching magnitude alone is not
-the objective. Configured structural penalties are added separately.
+After processing edits, choose **Use spectrum ranges** to copy the settings
+again. This preserves S₀², ΔE₀ and any saved run. The desktop extends
+theory coverage for the fit window and shift up to 30 Å⁻¹ and rejects
+missing values. See the [workflow guide](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-desktop-workflow.md)
+for the limits.
 
-Starting k limits follow the spectrum's Process › Transform settings within valid measured
-and calculator support, including the window. Without an explicit Back FT lower
-bound, R minimum starts **0.15 Å above the saved AUTOBK Rbkg**. The desktop
-rejects R minimum below Rbkg, where background removal can produce artifacts.
-**Use spectrum ranges** reapplies the suggested
-ranges without changing S₀² or ΔE₀. One integer k weight from 0 through 3 is
-supported; automatic noise estimation and multiple k weights are not connected.
+The objective includes the normalized sum of squared **real and imaginary
+R-space residuals** and any structural penalties. A match in Fourier
+magnitude alone can hide [phase differences](#check-the-outer-fit).
 
 The desktop uses **ReFEFF 0.6.0**. With fixed reference electronic
 potentials, the worker can reuse an unchanged path even after another atom
-moves. In 0.2.18 the gradient uses single scattering from every shell
-inside the effective radius. The final check includes all configured paths,
-including multiple scattering through four legs when selected. The [method and limitations](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md#how-a-move-is-calculated)
+moves. The [method and limitations](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-gradient.md#how-a-move-is-calculated)
 explain which quantities stay fixed. Experimental adaptive scattering is
 available separately in Rust.
 
@@ -146,7 +180,7 @@ and their explicit paths are retained. **Run details** shows calculated and shar
 electronic contexts. Sorting can change numerical summation and the representative
 atom for a potential when nearest sites tie. Old checkpoints retain their original
 ordering; restarting a new job opts into the improved preparation. See the
-[startup profiling method](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-startup-profiling.md)
+[startup profiling method](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-startup-profiling.md)
 for reproducible timing and numerical-agreement checks.
 
 
@@ -174,26 +208,40 @@ The ten-attempt check used ten workers; its timings are not a performance benchm
 
 ## Energy refinement
 
-For ordinary RMC, choose **Fit settings → ΔE₀ → Refine** to update
-the theoretical energy shift while keeping S₀² fixed. **Fixed** remains the default,
-including for older projects. Use **Fixed** for gradient fitting and population
-searches. Set S₀² from an appropriate reference calibration.
+New desktop RMC fits use **Fit settings → ΔE₀ → Refine**. Enter the
+initial theoretical energy shift in **Fit ΔE₀ (eV)**. Choose **Fixed** to
+hold a known shift throughout the run. Either choice keeps the amplitude
+factor S₀² fixed, so set it from a suitable reference. These controls leave
+the measured energy alignment and preprocessing unchanged.
 
-A new run searches the starting shift before moving atoms. Further local searches
-run every 250 attempts by default. Change the interval and energy bounds under
-**Advanced → Energy refinement**. The default bounds are −15 to +15 eV.
-When first applying a spectrum's settings, the desktop narrows untouched
-defaults if needed to keep the whole window within the calculator's
-0–30 Å⁻¹ range. If you edit the bounds later, include the Fourier taper
-when checking coverage. The initial search uses 0.5 eV spacing and local
-searches use ±1 eV at 0.1 eV spacing. Grid spacing sets the numerical
-resolution of the search. Only a full-objective improvement is accepted.
+With **Refine**, a new fit searches for a shift on the input structure.
+The next checks depend on how you proceed.
 
-Results show ΔE₀ for the best structure and warn when it reaches a bound. Saved
-runs keep each structure's matching shift; exports include these values in
-`fit-parameters.json` and the report. Experimental energy alignment and spectrum
-preprocessing stay unchanged. This is alternating structural/energy optimization;
-a small residual alone does not establish a unique structure.
+- **Gradient fit** holds ΔE₀ steady during approximate moves. Each full
+  check, including a shorter retry, searches nearby shifts. The app keeps
+  a structure and its matching shift together only if the full score falls.
+  This applies even with **Structure passes → Off**.
+- **Start RMC →** continues from that pair. **Run RMC →** starts with a
+  fresh input calibration. During Monte Carlo sampling, the app checks
+  ΔE₀ every 250 attempts by default, including rejected attempts. Change
+  **RMC interval (attempts)** in **Advanced settings → Energy refinement**.
+- **Genetic / EA** and **Hybrid EA–RMC** automatically use **Fixed**.
+  Switching back to **RMC** restores your choice.
+
+Check the bounds in **Advanced settings**. Before a spectrum supplies
+its transform settings, new drafts use −15 to +8 eV. On first applying
+the spectrum, the app sets untouched bounds within −15 to +15 eV so
+the shifted wave numbers stay within 0–30 Å⁻¹, including the Fourier
+taper and interpolation margin. Review the bounds again if you edit the
+fit window. If the maximum shift requires more low-k coverage, lower
+that bound or raise **k min**. The [initial scan](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-gradient.md#refine-the-energy-shift)
+uses 0.5 eV steps, then searches within ±1 eV of the best shift in
+0.1 eV steps. Later checks use the local grid. These steps set numerical
+resolution. A result at a bound warrants checking your calibration.
+
+**Results** shows the best structure’s shift. The export records the
+initial and best shifts, fixed S₀² and refinement settings in
+`fit-parameters.json`.
 
 <span id="calibration-and-local-refinement-in-the-source-checkout"></span>
 
@@ -210,10 +258,10 @@ reference is needed to interpret these correlated parameters physically.
 
 After pausing or finishing, choose **Refine best…** to try local coordinate
 improvements. This uses numerical gradients, with full scattering verification
-and the original constraints. It preserves the RMC checkpoint. **Refinement**
-compares the previous and refined spectra; **Export result…** includes both,
-refined XYZ coordinates and a separate JSON audit. A smaller residual does not
-establish a unique structure. Local refinement uses numerical derivatives.
+and the original constraints. It holds the calibration fixed and leaves
+the RMC checkpoint intact. **Refinement** compares the previous and
+refined spectra. **Export result…** includes both, the refined coordinates
+and a separate `local-refinement.json` record.
 
 ## Read the live results
 
@@ -239,6 +287,59 @@ A completed gradient fit by itself has no RMC convergence history.
 S₀² = 1 and ΔE₀ = 0 eV fixed. The objective fell from 6.4641 to 5.3341, but amplitude
 mismatch remains and convergence is not assessed. It is a software check, not a
 calibrated scientific fit. [Capture and input provenance](/licenses/#desktop-0212-release-captures).*
+
+### Check the outer fit
+
+Use **Fit plots → High R** to check the far end of the fitted interval.
+The left plot compares Fourier magnitudes. The right shows the magnitude
+of the complex difference. If the peaks look alike but the difference is
+large, choose **R real + imaginary** to inspect the phase mismatch.
+
+- **Fit range residual** covers the whole fitted interval.
+- **Outer 1 Å residual** covers its last ångström when the interval is
+  wider than 1 Å. For a 1.15–5 Å fit, this means 4–5 Å. The outer error
+  can rise even as the full-range error falls.
+- The **phase share** is the fraction of that outer squared error that
+  would disappear if the phases matched while both magnitudes stayed
+  fixed. The share is undefined for a perfect match and cannot identify
+  the physical cause of a mismatch.
+
+Both [residual percentages](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/rmc_fitting/range_residual.rs)
+divide the sum of squared real and imaginary differences by the measured
+power in the same interval and multiply by 100. In `fit-r.csv`, include the
+lower endpoint and exclude the upper one. Weak measured signals can make
+a ratio noisy or unavailable. The objective separately applies the R window,
+normalization and structural penalties.
+
+To extend the fit through 5 Å, set **R max** to 5 Å and review
+[**Path radius**](#choose-the-gradient-paths). Increasing the path radius
+alone leaves the fit interval unchanged. If many atoms reach **Maximum
+displacement (Å)**, check short distances and repeat the fit with other
+seeds before relaxing the limit. In a [copper example](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-path-gradients/README.md#displacement-limits),
+larger displacements lowered the objective but worsened agreement at 4–5 Å.
+
+#### Why do similar peaks give a large residual?
+
+In a [150 K copper fit](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-path-gradients/README.md#energy-shift-and-phase-error),
+the fixed shift gave a 23.50% residual at 4–5 Å. The magnitudes accounted
+for 4.74 percentage points. The phase difference accounted for the other
+18.76. Switch to **R real + imaginary** to see what the magnitude plot
+leaves out.
+
+These fits started at +7 eV with one 256-atom cell, a 5.2 Å path radius,
+up to four legs in the score and no subsequent Monte Carlo moves.
+
+| Energy setting | Extra passes tried | Best ΔE₀ | 1.15–5 Å | 4–5 Å |
+|---|---:|---:|---:|---:|
+| Fixed | 4 | +7.0 eV | 4.71% | 23.50% |
+| Refine | 4 | +5.0 eV | 2.11% | 9.56% |
+| Refine | 8 | +4.9 eV | 1.42% | 6.10% |
+
+The last fit allowed 32 passes. It stopped when pass eight and its
+shorter retries failed to improve the score, keeping pass seven.
+Check both intervals on your own data. In a separate pair starting at
+0 eV, refinement improved the full residual but increased the outer
+residual from 8.11% to 8.98%.
 
 ## Pause, save and resume
 
@@ -277,6 +378,12 @@ preprocessing, stop the old worker and prepare a new run.
 
 ### Open a project from an earlier version
 
+Saved fits keep their path, pass and energy choices. Projects without a
+gradient path choice retain **Single**. Missing extra passes default to
+**Off**, and a missing energy refinement choice defaults to **Fixed**.
+To try the new defaults, save a copy, select [the 0.3.0 settings](#try-a-gradient-fit)
+and start a new fit. Resuming continues the saved calculation.
+
 Check **Run details** to see which calculator produced the curves. A saved
 fit from ReFEFF 0.4.0 or 0.5.0 still opens for inspection and export. To
 resume its trajectory or use **Refine best…**, save a copy and use the
@@ -288,7 +395,54 @@ original starting structure with the saved inputs and ReFEFF 0.6.0. A
 successful preview replaces the active result. The original checkpoint
 on disk stays intact. **Cancel preview** restores the earlier result.
 Check the initial spectrum before running the new search. See
-[opening an older checkpoint](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
+[opening an older checkpoint](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-desktop-workflow.md#opening-an-older-checkpoint).
+
+### Measure a shell and its bond angles
+
+After pausing or finishing, open **Results → Shell and angles**.
+Select the neighbor element. The middle atom in **Cu–O–Cu**, for example,
+is the absorbing oxygen, and both neighbors must be copper. Set **Neighbor
+cutoff** in Å and choose **Measure shell**. For a first shell, check the
+first minimum after the first distance peak. If the app suggests a cutoff
+from a gap in the best structure’s histogram, check that it isolates the
+neighbors you want.
+Only distances strictly below the cutoff count. Changing it leaves the fit
+and scattering paths unchanged.
+
+Compare coordination (neighbors per absorber) with the mean distance in Å
+and population variance in Å² across all included distances. Each pair of
+neighbors contributes one angle at the absorber, grouped in 5° bins.
+Root mean square displacement covers all atoms relative to the input after
+subtracting their mean translation. The fit applies its displacement limit
+to each atom before this subtraction.
+
+[![Cu–Cu–Cu angle distributions and shell measurements for the initial, best and current structures at a 3.1 Å cutoff](/screenshots/0.3.0/shell-angles.png)](/screenshots/0.3.0/shell-angles.png)
+
+*This [development build](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-structures/README.md#measured-copper-at-150-k)
+shows a separate 150 K copper fit over 1.15–4 Å. All three structures
+average 12 neighbors per absorber, but their distance variances and
+angle distributions differ. [Capture details](/licenses/#desktop-030-captures).*
+
+A single fitted structure cannot separate [thermal motion from static
+disorder](https://journals.iucr.org/s/issues/2015/05/00/hf5286/index.html).
+The [shell calculation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs-gui/src/rmc_fitting/shell.rs)
+uses the saved coordinates. Measure again after changing the element or
+cutoff. With a current measurement, **Export result…** includes
+`shell-summary.csv`, `shell-angles.csv` and `shell-method.json`.
+
+### Save a structure
+
+Pause or finish the run and choose **Results → Structure**. Compare
+**Initial** with **Best**, the structure with the lowest objective.
+For an RMC chain, **Current** shows where sampling resumes. A separately
+refined fit adds **Refined**. Choose a frame and click **Save structure…**.
+
+Keep the default Extended XYZ (`.extxyz`) to preserve the periodic cell,
+atom order and Cartesian coordinates in Å. Unwrapped positions can lie
+outside the cell. Plain `.xyz` omits the cell. In **ReShiki 0.18.0**, use
+**3D Studio → Import** and check the atom count and cell in the inspector.
+The general Open command can lead to a drawing instead. See the
+[verified copper import](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/validation/2026-12-28-structures/README.md#measured-copper-at-150-k).
 
 ### Export a result
 
@@ -297,6 +451,10 @@ Pause, stop or finish the run and choose **Export result…**. Open
 saved files. See `fit-parameters.json` for applied parameters.
 `search-history.csv` lists retained attempts for RMC or generations
 for population searches. A gradient fit alone has no Monte Carlo attempts.
+See `gradient-fit.json` for gradient settings, starts and passes when used.
+The export includes `initial.extxyz` and `best.extxyz`, plus `current.extxyz`
+for a single chain and `refined.extxyz` for a separate local refinement.
+Use `checkpoint.json` to resume in the original build.
 
 ## Decide whether to continue
 
@@ -313,10 +471,10 @@ history. A plateau does not stop the run automatically or prove a unique,
 physically complete structure. Inspect both spectral components, constraints and
 structural distributions, and compare independent seeds when drawing conclusions.
 
-The [workflow and implementation record](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-desktop-workflow.md)
+The [workflow and implementation record](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-desktop-workflow.md)
 explains persistence, numerical conventions and software checks. Its short Cu₂O
 verification run remained **StillChanging**, not converged. The
-[Rust guide](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc.md) covers
+[Rust guide](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc.md) covers
 Spectrum inputs and the broader RMC and evolutionary APIs.
 
 <span id="new-in-the-0212-release-candidate"></span>
@@ -359,7 +517,7 @@ path radius, maximum legs or absorbing sites changes the calculation. All
 selected absorbers remain explicit; the program does not silently sample them.
 The memory fractions and path-size allowance are empirical resource policies,
 not allocation guarantees. See the
-[policy and implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-structural-evolution.md#cache-memory-and-responsive-preparation).
+[policy and implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-structural-evolution.md#cache-memory-and-responsive-preparation).
 
 [![Genetic and hybrid search choices beside Auto memory and catalogue controls](/screenshots/0.2.12/rmc-search-memory.jpg)](/screenshots/0.2.12/rmc-search-memory.jpg)
 
@@ -398,7 +556,7 @@ Select a shell-specific interval before interpreting these as first-shell
 quantities. Radii above half the smallest cell-plane spacing repeat cell
 correlations; finite-cluster boundaries reduce neighbor counts. These histories
 are not an equilibrium ensemble, a uniqueness test or an uncertainty estimate.
-The [analysis implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/crates/rexafs/src/xafs/rmc/analysis.rs)
+The [analysis implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/crates/rexafs/src/xafs/rmc/analysis.rs)
 defines the counting conventions.
 
 [![Initial, current and best normalized Cu–Cu pair distributions from the periodic Cu example](/screenshots/0.2.12/structural-overlays.jpg)](/screenshots/0.2.12/structural-overlays.jpg)
@@ -426,9 +584,9 @@ crossover, mutation and elite survivors. Start with 12 individuals, 50 generatio
 and two elites. Pure genetic search has no local Metropolis attempts; hybrid
 starts with one per nonelite child. These are editable rexafs defaults.
 
-Both population modes require fixed ΔE₀. If you previously selected
-**Refine**, choose **Fixed** before starting. The app preserves your
-calibration when switching methods. Large populations and local search
+Both population modes hold ΔE₀ fixed automatically. Check the value in
+**Fit ΔE₀ (eV)** before starting. Returning to RMC restores your earlier
+energy refinement choice. Large populations and local search
 budgets can increase the time and memory needed per generation.
 
 With unpolarized data you can turn **Use gradients** on. Try **8** starts
@@ -438,10 +596,11 @@ population. If slots remain, it uses the input and mutations of it.
 This starts from the original input even if you just inspected a
 standalone gradient fit.
 
-After the first generation is prepared, a new best structure gets another
-gradient proposal. Each generation still uses mutations and crossover.
+The same **Gradient paths** choice guides the starting fits and later
+proposals from each new best structure. Only a standalone gradient
+fit uses **Structure passes**. Each generation still uses mutations and crossover.
 Hybrid mode adds local RMC moves. See the
-[population workflow](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
+[population workflow](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-gradient.md#start-a-genetic-search-with-gradient-fits)
 for the exact generation rules and the
 [measured comparison](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/validation/2026-12-28-gradient/README.md#which-search-gave-the-lowest-score)
 for a copper test at equal elapsed time.
@@ -458,4 +617,4 @@ compares population mean and best objective; the single-chain plateau diagnostic
 does not apply. Structural Current and Best both show the best member of the
 current elitist population, not averaged coordinates. The Initial curve remains
 the input structure. See the
-[search description and implementation](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/rmc-structural-evolution.md#genetic-and-hybrid-search).
+[search description and implementation](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/rmc-structural-evolution.md#genetic-and-hybrid-search).

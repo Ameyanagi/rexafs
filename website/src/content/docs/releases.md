@@ -8,9 +8,30 @@ Published changes and migration notes are listed below. Back up projects before
 updating. Source-checkout APIs are documented in the [Next API
 reference](/docs/reference/).
 
-## Stable 0.2.18
+## Stable 0.3.0
 
-[Download 0.2.18](/download/) or read the
+[Download 0.3.0](/download/) or read the
+[release notes](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/release-notes-0.3.0.md).
+
+- A [gradient fit](/docs/desktop/rmc/#try-a-gradient-fit) shows the
+  measured spectrum immediately and updates the best calculated spectrum
+  after a full check. You can save the result before starting Monte Carlo
+  moves.
+- New desktop fits use pair distances and bond angles to propose moves.
+  They refine the energy shift by default and allow four extra structure
+  passes. The full check includes four-leg paths when enabled.
+- Inspect the residual in the last 1 Å, measure neighbor distances and
+  angles, and [export a fitted structure](/docs/desktop/rmc/#export-a-result)
+  as Extended XYZ.
+- [Older projects](/docs/getting-started/updates/#saved-projects-and-rmc-fits)
+  keep their path choices. If you use Rust, review the
+  [RMC API changes](/docs/libraries/rust/#upgrade-from-02) before upgrading.
+
+<span id="stable-0218"></span>
+
+## Previous stable 0.2.18
+
+[Download 0.2.18](https://github.com/Ameyanagi/rexafs/releases/tag/v0.2.18) or read the
 [release notes](https://github.com/Ameyanagi/rexafs/blob/v0.2.18/doc/release-notes-0.2.18.md).
 
 - In [Fit → RMC](/docs/desktop/rmc/#try-a-gradient-fit), **Gradient fit**

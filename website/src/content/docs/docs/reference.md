@@ -4,7 +4,7 @@ description: "Generated signatures and source documentation for stable and upcom
 audience: user
 ---
 
-The tutorials and stable reference cover **rexafs 0.2.18**. Choose Next
+The tutorials and stable reference cover **rexafs 0.3.0**. Choose Next
 when working from the source checkout.
 
 ## Choose your language
@@ -25,12 +25,14 @@ Use the table to find the relevant classes and modules in **Stable**.
 | Refine atomic coordinates by reverse Monte Carlo (RMC) | — | — | [RMC](/api/rust/rexafs/xafs/rmc/index.html) |
 | Initialize WebAssembly | — | [Browser init](/docs/reference/stable/typescript/init-browser/) · [Node init](/docs/reference/stable/typescript/init-node/) | — |
 
-For TypeScript import in 0.2.18, use
+For TypeScript import in 0.3.0, use
 [`preview()`](/docs/reference/stable/typescript/measurement/#preview) to inspect
 samples or [`diagnostics(0)`](/docs/reference/stable/typescript/measurement/#diagnostics)
 to read the format and first scan's warnings. For a Rust
 [gradient fit](/docs/libraries/rust/#gradient-fits), enable `refeff-runner`
 and call `RmcSession::initialize_gradient` before the first RMC attempt.
+When upgrading from 0.2, check the [new fields on five RMC structs](https://github.com/Ameyanagi/rexafs/blob/v0.3.0/doc/release-notes-0.3.0.md#update-rust-code)
+if your code constructs those types or matches every field.
 
 The [full Rust reference](/api/rust/rexafs/index.html) also covers groups, data
 treatment, analysis, structures, fitting and optional plotting.
