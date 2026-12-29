@@ -24,6 +24,24 @@ function files(dir){return readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.is
 const pages=files(dist).filter(p=>p.endsWith('.html')&&!/\/api\/rust(?:-next)?\//.test(p));
 const parsed=new Map();
 const parse=file=>{if(!parsed.has(file))parsed.set(file,load(readFileSync(file,'utf8')));return parsed.get(file);};
+test('published package commands are readable without Cloudflare JavaScript', () => {
+  const spec = `rexafs@${release.version}`;
+  const marked = `<!--email_off-->${spec}<!--/email_off-->`;
+  for (const file of pages) {
+    const text = parse(file)('main').text();
+    if (!text.includes(spec)) continue;
+    const html = readFileSync(file, 'utf8');
+    assert.equal(html.split(marked).length, text.split(spec).length, relative(dist, file));
+  }
+  for (const [language, command] of [['typescript', 'bun add'], ['rust', 'cargo add']]) {
+    const expected = `${command} ${spec}`;
+    const download = parse(resolve(dist, 'download/index.html'));
+    assert(download('.packages code').toArray().some(node => download(node).text() === expected));
+    const guide = parse(resolve(dist, `docs/libraries/${language}/index.html`));
+    assert(guide(`button[data-code="${expected}"]`).length, `Copy button for ${expected}`);
+  }
+});
+
 test('public pages have working internal links, images and anchors at the deployment base',()=>{
  const failures=[];
  for(const file of pages){
